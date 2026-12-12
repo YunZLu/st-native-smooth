@@ -1,0 +1,11 @@
+{
+    "display_name": "原生流畅优化 (Native Smooth)",
+    "loading_order": 2,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "Antigravity",
+    "version": "1.0.0",
+    "description": "针对移动端输入法卡顿/输入框缩小死循环、数据库等插件引起的长列表渲染卡顿、毛玻璃GPU掉帧进行原生级流畅度优化。"
+}
