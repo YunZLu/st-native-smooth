@@ -523,7 +523,10 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             const genType = jobSnap.genType || 'normal';
             const baseLen = Number(jobSnap.baseChatLength);
             let targetMes = null;
-            let mesId = Array.isArray(chat) ? chat.length : 0;
+            let mesId = Math.max(
+                Array.isArray(chat) ? chat.length : 0,
+                Number.isInteger(baseLen) && baseLen >= 0 ? baseLen : 0,
+            );
 
             if (genType === 'swipe' || genType === 'continue' || genType === 'regenerate') {
                 const allBot = chatEl.querySelectorAll('.mes[is_user="false"]:not(.st-ns-attach-mes)');

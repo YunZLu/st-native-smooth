@@ -2597,17 +2597,22 @@ function installTailCacheInstantLoad() {
                     globalThis.__stNsTailReprint = tailChanged;
 
                     if (chatEl) {
-                        const renderedMes = Array.from(chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"])'));
+                        const renderedMes = Array.from(chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"]):not(.st-ns-attach-mes)'));
                         const count = renderedMes.length;
                         if (!tailChanged && count > 0 && fullMessages.length >= count) {
                             const startIdx = fullMessages.length - count;
                             renderedMes.forEach((el, idx) => {
                                 const newId = startIdx + idx;
                                 el.setAttribute('mesid', String(newId));
+                                if (el.dataset) el.dataset.mesid = String(newId);
                                 const idDisplay = el.querySelector('.mesIDDisplay');
                                 if (idDisplay) {
                                     idDisplay.textContent = `#${newId}`;
                                 }
+                            });
+                            chatEl.querySelectorAll(':scope > .mes.st-ns-attach-mes').forEach((el) => {
+                                el.setAttribute('mesid', String(fullMessages.length));
+                                if (el.dataset) el.dataset.mesid = String(fullMessages.length);
                             });
                             if (startIdx > 0 && !document.getElementById('show_more_messages')) {
                                 const btn = document.createElement('div');
