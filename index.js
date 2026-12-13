@@ -2164,16 +2164,17 @@ function getJsonWorker() {
             try {
                 const res = await fetch(url, fetchInit);
                 if (!res.ok) throw new Error('HTTP ' + res.status);
+                const chatRev = res.headers.get('X-ST-NS-Chat-Rev') || '';
                 const data = await res.json();
                 if (!Array.isArray(data) || data.length === 0) {
-                    self.postMessage({ reqId, type: 'done', empty: true });
+                    self.postMessage({ reqId, type: 'done', empty: true, chatRev });
                     return;
                 }
                 const header = data[0];
                 const total = data.length - 1;
                 if (mode === 'tail') {
                     const tail = data.slice(1).slice(-(tailCount || 6));
-                    self.postMessage({ reqId, type: 'tail', header, tail, totalCount: total });
+                    self.postMessage({ reqId, type: 'tail', header, tail, totalCount: total, chatRev });
                     return;
                 }
                 // 全量模式：分片回传，每片短暂让出主线程渲染帧，防止连续 structuredClone 掉帧
@@ -2188,7 +2189,7 @@ function getJsonWorker() {
                     return arr;
                 };
                 if (total <= CHUNK) {
-                    self.postMessage({ reqId, type: 'chunk', header, messages: normalizeSlice(data.slice(1)), isLast: true });
+                    self.postMessage({ reqId, type: 'chunk', header, messages: normalizeSlice(data.slice(1)), isLast: true, chatRev });
                     return;
                 }
                 for (let i = 1; i < data.length; i += CHUNK) {
@@ -2200,6 +2201,7 @@ function getJsonWorker() {
                         header: i === 1 ? header : null,
                         messages: slice,
                         isLast,
+                        chatRev: i === 1 ? chatRev : '',
                     });
                     if (!isLast) {
                         await new Promise((r) => setTimeout(r, 8));
@@ -2227,11 +2229,16 @@ function getJsonWorker() {
                 cb.reject(new Error(msg.message));
             } else if (msg.type === 'done' && msg.empty) {
                 jsonWorkerCallbacks.delete(msg.reqId);
-                cb.resolve(msg.mode === 'tail' ? null : []);
+                const emptyArr = msg.mode === 'tail' ? null : [];
+                if (emptyArr && msg.chatRev) {
+                    Object.defineProperty(emptyArr, '__stNsChatRev', { value: msg.chatRev, enumerable: false });
+                }
+                cb.resolve(emptyArr);
             } else if (msg.type === 'tail') {
                 jsonWorkerCallbacks.delete(msg.reqId);
-                cb.resolve({ header: msg.header, tail: msg.tail, totalCount: msg.totalCount });
+                cb.resolve({ header: msg.header, tail: msg.tail, totalCount: msg.totalCount, chatRev: msg.chatRev || '' });
             } else if (msg.type === 'chunk') {
+                if (msg.chatRev && !cb.chatRev) cb.chatRev = msg.chatRev;
                 if (msg.header && !cb.header) cb.header = msg.header;
                 if (Array.isArray(msg.messages)) {
                     for (let i = 0; i < msg.messages.length; i++) {
@@ -2240,7 +2247,11 @@ function getJsonWorker() {
                 }
                 if (msg.isLast) {
                     jsonWorkerCallbacks.delete(msg.reqId);
-                    cb.resolve(cb.header ? [cb.header, ...cb.messages] : cb.messages);
+                    const resultArr = cb.header ? [cb.header, ...cb.messages] : cb.messages;
+                    if (cb.chatRev) {
+                        Object.defineProperty(resultArr, '__stNsChatRev', { value: cb.chatRev, enumerable: false });
+                    }
+                    cb.resolve(resultArr);
                 }
             }
         };
@@ -2523,10 +2534,21 @@ function installTailCacheInstantLoad() {
                 }
             }
 
+            let loadedRev = '';
             if (!fullData) {
                 const res = await origFetch(input, init);
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                loadedRev = res.headers.get('X-ST-NS-Chat-Rev') || '';
                 fullData = await res.json();
+            } else {
+                loadedRev = String(fullData.__stNsChatRev || '');
+            }
+
+            if (loadedRev && loadInfo?.avatar && loadInfo?.file) {
+                const mapRef = globalThis.__stNsChatRevMap;
+                if (mapRef instanceof Map) {
+                    mapRef.set(`char:${String(loadInfo.avatar)}:${String(loadInfo.file)}`, loadedRev);
+                }
             }
 
             if (Array.isArray(fullData) && fullData.length > 0) {
@@ -2673,6 +2695,15 @@ function installTailCacheInstantLoad() {
             }
         }
     };
+
+    const chatRevMap = globalThis.__stNsChatRevMap instanceof Map
+        ? globalThis.__stNsChatRevMap
+        : (globalThis.__stNsChatRevMap = new Map());
+    const setChatRev = (revKey, rev) => {
+        if (revKey && rev) chatRevMap.set(revKey, String(rev));
+    };
+    const getChatRev = (revKey) => (revKey ? (chatRevMap.get(revKey) || '') : '');
+    let lastConflictToastAt = 0;
 
     globalThis.fetch = async function (input, init) {
         const urlStr = typeof input === 'string' ? input : (input?.url || '');
@@ -2850,6 +2881,8 @@ function installTailCacheInstantLoad() {
                 }
                 recordStartupApi(urlStr, performance.now() - t0);
                 if (res.ok) {
+                    const hdrRev = res.headers.get('X-ST-NS-Chat-Rev');
+                    if (hdrRev) setChatRev(`char:${String(body.avatar_url)}:${String(body.file_name)}`, hdrRev);
                     res.clone().json().then((data) => {
                         if (Array.isArray(data) && data.length > 1) {
                             idbSetTail(key, {
@@ -2880,6 +2913,15 @@ function installTailCacheInstantLoad() {
             activeChatGetInFlight++;
             try {
                 const gRes = await origFetch(input, init);
+                if (gRes.ok && typeof init?.body === 'string') {
+                    const gRev = gRes.headers.get('X-ST-NS-Chat-Rev');
+                    if (gRev) {
+                        try {
+                            const gBody = JSON.parse(init.body);
+                            if (gBody?.id) setChatRev(`groupFile:${String(gBody.id).replace(/\.jsonl$/i, '')}`, gRev);
+                        } catch { /* ignore */ }
+                    }
+                }
                 window.setTimeout(() => {
                     try { globalThis.__stNsOnChatLoadingDone?.(); } catch { /* ignore */ }
                 }, 120);
@@ -2889,11 +2931,69 @@ function installTailCacheInstantLoad() {
             }
         }
 
+        // 2.2 乐观锁 X-ST-NS-Chat-Rev：对正常放行的 saveChat 附加版本号，并处理 409 版本冲突
+        let saveChatRevKey = '';
+        let nextInit = init;
+        if (method === 'POST' && isChatSaveEndpoint && typeof init?.body === 'string') {
+            try {
+                const saveBody = JSON.parse(init.body);
+                if (saveBody?.force !== true) {
+                    if (urlPath.endsWith('/api/chats/save') && saveBody?.avatar_url && saveBody?.file_name) {
+                        saveChatRevKey = `char:${String(saveBody.avatar_url)}:${String(saveBody.file_name)}`;
+                    } else if (urlPath.endsWith('/api/chats/group/save') && saveBody?.id) {
+                        saveChatRevKey = `groupFile:${String(saveBody.id).replace(/\.jsonl$/i, '')}`;
+                    }
+                    const expectedRev = getChatRev(saveChatRevKey);
+                    if (expectedRev) {
+                        const mergedHeaders = serializeHeaders(init?.headers);
+                        mergedHeaders['X-ST-NS-Chat-Rev'] = expectedRev;
+                        nextInit = { ...init, headers: mergedHeaders };
+                    }
+                }
+            } catch { /* ignore */ }
+        }
+
         const tApi = performance.now();
-        const res = await origFetch(input, init);
+        const res = await origFetch(input, nextInit);
+        if (saveChatRevKey) {
+            if (res.ok) {
+                const newRev = res.headers.get('X-ST-NS-Chat-Rev');
+                if (newRev) setChatRev(saveChatRevKey, newRev);
+            } else if (res.status === 409) {
+                res.clone().json().then((errBody) => {
+                    if (errBody?.error === 'chat_rev_conflict') {
+                        const now = Date.now();
+                        if (now - lastConflictToastAt > 4000) {
+                            lastConflictToastAt = now;
+                            try {
+                                toastr?.warning?.(
+                                    '检测到该聊天记录已在其他页面或后端更新，已拦截当前旧页面的覆盖保存以防丢失数据，请刷新或重进聊天同步最新内容。',
+                                    '酒馆伴侣 · 数据保护',
+                                    { timeOut: 7000 },
+                                );
+                            } catch { /* ignore */ }
+                        }
+                    }
+                }).catch(() => {});
+            }
+        }
         if (urlStr.includes('/api/')) {
             recordStartupApi(urlStr, performance.now() - tApi);
-            // 导入/删除聊天成功后立即失效本地对应尾楼缓存，避免同名导入闪现旧缓存（S11）
+            // 未走尾楼秒开分支的原生 /api/chats/get 或 /api/chats/group/get 同样记录乐观锁版本号
+            if (res.ok && method === 'POST' && (urlPath.endsWith('/api/chats/get') || urlPath.endsWith('/api/chats/group/get'))) {
+                const plainRev = res.headers.get('X-ST-NS-Chat-Rev');
+                if (plainRev && typeof init?.body === 'string') {
+                    try {
+                        const reqObj = JSON.parse(init.body);
+                        if (urlPath.endsWith('/api/chats/get') && reqObj?.avatar_url && reqObj?.file_name) {
+                            setChatRev(`char:${String(reqObj.avatar_url)}:${String(reqObj.file_name)}`, plainRev);
+                        } else if (urlPath.endsWith('/api/chats/group/get') && reqObj?.id) {
+                            setChatRev(`groupFile:${String(reqObj.id).replace(/\.jsonl$/i, '')}`, plainRev);
+                        }
+                    } catch { /* ignore */ }
+                }
+            }
+            // 导入/删除聊天成功后立即失效本地对应尾楼缓存与乐观锁版本号，避免同名导入闪现旧缓存（S11）
             if (res.ok && method === 'POST' && (urlPath.endsWith('/api/chats/delete') || urlPath.endsWith('/api/chats/import'))) {
                 try {
                     const reqObj = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
@@ -2901,6 +3001,7 @@ function installTailCacheInstantLoad() {
                     const fn = reqObj?.chatfile || reqObj?.file_name || (typeof this_chid !== 'undefined' ? characters[this_chid]?.chat : '');
                     if (av && fn) {
                         idbDeleteTail(getTailCacheKey(av, fn)).catch(() => {});
+                        chatRevMap.delete(`char:${String(av)}:${String(fn)}`);
                     }
                 } catch { /* ignore */ }
             }
@@ -4034,10 +4135,11 @@ function renderSettingsUi() {
     const buildServerInstallCommands = () => {
         const repoRaw = String(settings.serverRepoUrl || '').trim().replace(/['"`$\\]/g, '');
         const repoArgSh = repoRaw ? ` --repo '${repoRaw}'` : '';
-        const repoArgPs = repoRaw ? ` -Repo '${repoRaw}'` : '';
+        const repoEnvPs = repoRaw ? `$env:ST_NS_SERVER_REPO='${repoRaw}'; ` : '';
         // 自动定位前端已安装的 install-server 脚本（SillyTavern 扩展目录距 $HOME 通常有 8~9 层深度，需 maxdepth 10）
         const shCmd = `s=$(find . "$HOME" -maxdepth 10 -not -path "*/node_modules/*" -path "*/st-native-smooth/scripts/install-server.sh" 2>/dev/null | head -n1); if [ -n "$s" ]; then bash "$s"${repoArgSh}; else echo "未找到 install-server.sh，请先在 SillyTavern 安装前端扩展"; fi`;
-        const psCmd = `$s = Get-ChildItem -Path (Get-Location),$HOME -Filter "install-server.ps1" -Recurse -Depth 10 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($s) { powershell -ExecutionPolicy Bypass -File $s${repoArgPs} } else { Write-Warning "未找到 install-server.ps1，请先在 SillyTavern 安装前端扩展" }`;
+        // Windows 端同时兼容 PowerShell 与 CMD，且能自动搜索 C/D/E/F 盘下的 SillyTavern 目录
+        const psCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "${repoEnvPs}irm https://raw.githubusercontent.com/YunZLu/st-native-smooth/main/scripts/install-server.ps1 | iex"`;
         return { shCmd, psCmd };
     };
 

@@ -715,6 +715,16 @@ function staticOptimizerMiddleware(req, res, next) {
 async function fastChatGetMiddleware(req, res, next) {
     if (req.method !== 'POST' || !req.user) return next();
     const urlPath = (req.originalUrl || req.url || '').split('?')[0];
+    if (urlPath === '/api/chats/group/get') {
+        if (req.body?.id) {
+            const gResolved = resolveSafeGroupChatFilePath(req, req.body.id);
+            if (gResolved) {
+                const gRev = getChatFileRevSync(gResolved.chatFilePath);
+                if (gRev) res.setHeader('X-ST-NS-Chat-Rev', gRev);
+            }
+        }
+        return next();
+    }
     if (urlPath !== '/api/chats/get') return next();
     if (!req.body?.avatar_url || !req.body?.file_name) return next();
 
@@ -727,6 +737,11 @@ async function fastChatGetMiddleware(req, res, next) {
         if (!stat.isFile()) return next();
     } catch {
         return next();
+    }
+
+    const fileRev = buildChatRevFromStat(stat);
+    if (fileRev) {
+        res.setHeader('X-ST-NS-Chat-Rev', fileRev);
     }
 
     // 空文件直接返回 []
@@ -1115,6 +1130,21 @@ const groupsCacheMiddleware = createListCacheMiddleware({
     getDirMtime: (req) => getSafeDirMtime(req.user?.directories?.groups),
 });
 
+function buildChatRevFromStat(stat) {
+    if (!stat) return '';
+    return `${Math.round((Number(stat.mtimeMs) || 0) * 1000)}:${Number(stat.size) || 0}`;
+}
+
+function getChatFileRevSync(chatFilePath) {
+    if (!chatFilePath) return '';
+    try {
+        const st = fs.statSync(chatFilePath);
+        return st.isFile() ? buildChatRevFromStat(st) : '';
+    } catch {
+        return '';
+    }
+}
+
 function getFloorZeroFingerprint(msg) {
     if (!msg || typeof msg !== 'object') return '';
     const name = String(msg.name || '').trim();
@@ -1232,10 +1262,43 @@ async function chatSaveCliffGuardMiddleware(req, res, next) {
                     }
                 }
             }
+
+            // 规则 3：乐观锁 X-ST-NS-Chat-Rev 版本并发校验（防止跨端/旧页签拿着过期内存覆盖新进度）
+            const clientRev = String(req.get('x-st-ns-chat-rev') || '').trim();
+            const diskRev = buildChatRevFromStat(stat);
+            if (clientRev && diskRev && clientRev !== diskRev) {
+                console.warn(
+                    `[st-native-smooth-server] 乐观锁版本冲突已拦截 ${urlPath}: file=${resolved.chatFilePath} expected=${diskRev} received=${clientRev} incomingLen=${incomingLen}`,
+                );
+                return res.status(409).json({
+                    error: 'chat_rev_conflict',
+                    message: '检测到该聊天记录已在其他页面或后端更新，已拦截旧页面覆盖保存以防数据丢失',
+                    expectedRev: diskRev,
+                    receivedRev: clientRev,
+                });
+            }
         } catch {
             // 文件不存在或不可读时不拦截
         }
     }
+
+    // 写盘成功后在响应头回传最新 X-ST-NS-Chat-Rev，确保本页后续保存携带最新版本号
+    const origJson = res.json.bind(res);
+    const origSend = res.send.bind(res);
+    const attachNewRevHeader = () => {
+        if (!res.headersSent && res.statusCode >= 200 && res.statusCode < 300) {
+            const newRev = getChatFileRevSync(resolved.chatFilePath);
+            if (newRev) res.setHeader('X-ST-NS-Chat-Rev', newRev);
+        }
+    };
+    res.json = function (body) {
+        attachNewRevHeader();
+        return origJson(body);
+    };
+    res.send = function (body) {
+        attachNewRevHeader();
+        return origSend(body);
+    };
 
     // 监听本次原生写盘成功完成，若该聊天刚有托管任务结束/中止则立即广播 chat_persisted 给同账号其他端
     res.on('finish', () => {

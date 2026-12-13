@@ -22,9 +22,20 @@ SillyTavern 实用流畅度优化、断点续传与视频背景辅助扩展（�
 ### 第二步：安装后端助手（只需执行一次）
 > 由于 SillyTavern 安全限制，浏览器端无法直接安装 Node.js 后端插件，需在终端执行一次安装。安装脚本自带**自动寻找 SillyTavern 目录**，退出一键脚本后无论停在根目录还是项目目录均可直接运行。
 
-1. 打开酒馆设置里的 **「酒馆伴侣 → 后端助手」**，即可直接点击 **「复制 Termux / Linux 命令」** 或 **「复制 Windows 命令」**；
-2. 粘贴到终端回车执行（会自动把 `server-plugin/` 同步到 `SillyTavern/plugins/st-native-smooth-server/`、安装依赖并在 `config.yaml` 中开启 `enableServerPlugins: true`）；
-3. **重启 SillyTavern**，回到网页点击 **「重新检测后端」** 即可。
+#### Windows 一行命令（PowerShell 或 CMD 均可，任意目录运行）
+打开 **PowerShell** 或 **CMD（命令提示符）**，粘贴下方这一行命令回车即可（会自动搜索 `C:` / `D:` / `E:` 等盘符中的 SillyTavern 目录、同步 `server-plugin/`、安装依赖并开启 `enableServerPlugins: true`）：
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/YunZLu/st-native-smooth/main/scripts/install-server.ps1 | iex"
+```
+> 若无法访问 `raw.githubusercontent.com`，也可直接在 `SillyTavern` 根目录打开终端执行：
+> ```powershell
+> powershell -ExecutionPolicy Bypass -File .\public\scripts\extensions\third-party\st-native-smooth\scripts\install-server.ps1
+> ```
+
+#### Termux / Linux / macOS
+打开酒馆设置里的 **「酒馆伴侣 → 后端助手」**，点击 **「一键复制 Termux / Linux / macOS 安装命令」** 粘贴到终端回车执行即可。
+
+执行完成后，**重启 SillyTavern**，回到网页点击 **「重新检测后端」** 即可。
 
 ### 手动安装后端（可选）
 1. 将本仓库中的 `server-plugin/` 文件夹复制到 `SillyTavern/plugins/st-native-smooth-server/`；

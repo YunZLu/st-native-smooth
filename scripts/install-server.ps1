@@ -1,11 +1,12 @@
 ﻿# 酒馆伴侣 (st-native-smooth) 后端助手一键安装脚本 (Windows PowerShell)
 param(
-    [string]$Repo = $env:ST_NS_SERVER_REPO,
+    [string]$Repo = $(if ($env:ST_NS_SERVER_REPO) { $env:ST_NS_SERVER_REPO } else { "https://github.com/YunZLu/st-native-smooth.git" }),
     [string]$StDir = "",
     [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 function Test-StRoot {
     param([string]$Dir)
@@ -47,23 +48,33 @@ function Find-StRoot {
         }
     }
 
-    # 3. 常见默认路径
+    # 3. 常见默认路径与所有本地盘符浅层搜索
     $candidates = @(
         (Join-Path $HOME "SillyTavern"),
         (Join-Path $HOME "Desktop\SillyTavern"),
         (Join-Path $HOME "Documents\SillyTavern"),
         (Join-Path $HOME "Downloads\SillyTavern"),
         "C:\SillyTavern",
-        "D:\SillyTavern"
+        "D:\SillyTavern",
+        "E:\SillyTavern",
+        "F:\SillyTavern"
     )
     foreach ($c in $candidates) {
         if (Test-StRoot $c) { return $c }
     }
 
-    # 4. 在 $HOME 下浅层搜索 server.js
-    $found = Get-ChildItem -Path $HOME -Filter "server.js" -Recurse -Depth 3 -ErrorAction SilentlyContinue
-    foreach ($f in $found) {
-        if (Test-StRoot $f.DirectoryName) { return $f.DirectoryName }
+    # 4. 在 $HOME 及各本地盘符浅层搜索 server.js
+    $roots = @($HOME)
+    foreach ($drv in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+        if ($drv.Root -and $drv.Root -ne "A:\" -and $drv.Root -ne "B:\") {
+            $roots += $drv.Root
+        }
+    }
+    foreach ($r in $roots) {
+        $found = Get-ChildItem -Path $r -Filter "server.js" -Recurse -Depth 2 -ErrorAction SilentlyContinue
+        foreach ($f in $found) {
+            if (Test-StRoot $f.DirectoryName) { return $f.DirectoryName }
+        }
     }
 
     return $null
