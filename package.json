@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@awo00/smb2": "^1.1.1",
+    "@marsaud/smb2": "^0.18.0"
+  }
+}
