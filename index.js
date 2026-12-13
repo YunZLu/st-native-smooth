@@ -1014,11 +1014,44 @@ function installInstantLastFloor() {
     let swipeAnchorMesId = null;
     let swipeAnchorOffset = 0;
     let swipeEndTimer = 0;
+    let sendGuardUntil = 0;
+    let sendEndTimer = 0;
+    let sendScrollTimers = [];
+    let sendUserScrolled = false;
 
     const clearSwipeGuardClass = () => {
         clearTimeout(swipeEndTimer);
         swipeEndTimer = 0;
         document.body.classList.remove('st-ns-swiping');
+    };
+
+    const clearSendGuardClass = () => {
+        clearTimeout(sendEndTimer);
+        sendEndTimer = 0;
+        for (const tid of sendScrollTimers) clearTimeout(tid);
+        sendScrollTimers = [];
+        document.body.classList.remove('st-ns-sending');
+    };
+
+    const onSendScrollGuard = () => {
+        if (!chatEl) return;
+        const distFromBottom = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight;
+        const shouldPinBottom = distFromBottom < 420 || Boolean(power_user?.auto_scroll_chat_to_bottom);
+        clearSendGuardClass();
+        sendUserScrolled = false;
+        sendGuardUntil = performance.now() + 1200;
+        document.body.classList.add('st-ns-sending');
+        sendEndTimer = window.setTimeout(clearSendGuardClass, 1200);
+
+        if (shouldPinBottom) {
+            const snapBottom = () => {
+                if (!chatEl || sendUserScrolled) return;
+                chatEl.scrollTop = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+            };
+            requestAnimationFrame(snapBottom);
+            sendScrollTimers.push(window.setTimeout(snapBottom, 120));
+            sendScrollTimers.push(window.setTimeout(snapBottom, 380));
+        }
     };
 
     const maybeAutoLoadOlder = async () => {
@@ -1028,6 +1061,7 @@ function installInstantLastFloor() {
         // 编辑楼层或 Swipe 切换楼层期间禁止自动加载历史消息，防止高度突变导致 scrollTop 跌入顶部阈值而连环加载并跳到上方楼层
         if (chatEl.querySelector('.edit_textarea, .reasoning_edit_textarea')) return;
         if (document.body.dataset.swiping === 'true' || document.body.classList.contains('st-ns-swiping') || performance.now() < swipeGuardUntil) return;
+        if (document.body.classList.contains('st-ns-sending') || performance.now() < sendGuardUntil) return;
         const now = performance.now();
         if (now - lastAutoLoadAt < 250) return;
         if (chatEl.scrollTop > 480) return;
@@ -1052,6 +1086,7 @@ function installInstantLastFloor() {
 
     const onUserInteract = () => {
         if (stickToBottom) stopSticking();
+        if (performance.now() < sendGuardUntil) sendUserScrolled = true;
     };
 
     const onShowMoreClickCapture = (e) => {
@@ -1137,6 +1172,8 @@ function installInstantLastFloor() {
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.SETTINGS_LOADED, applySmartTruncation);
     eventSource.on(event_types.MESSAGE_SWIPED, onMessageSwipedGuard);
+    eventSource.on(event_types.MESSAGE_SENT, onSendScrollGuard);
+    eventSource.on(event_types.GENERATION_STARTED, onSendScrollGuard);
     chatEl?.addEventListener('click', onShowMoreClickCapture, { capture: true });
     chatEl?.addEventListener('click', onSwipeClickCapture, { capture: true });
     chatEl?.addEventListener('scroll', onChatScrollMark, { passive: true });
@@ -1157,10 +1194,13 @@ function installInstantLastFloor() {
         backfillToken++;
         stopSticking();
         clearSwipeGuardClass();
+        clearSendGuardClass();
         if (autoLoadCheckRaf) cancelAnimationFrame(autoLoadCheckRaf);
         eventSource.removeListener(event_types.CHAT_CHANGED, onChatChanged);
         eventSource.removeListener(event_types.SETTINGS_LOADED, applySmartTruncation);
         eventSource.removeListener(event_types.MESSAGE_SWIPED, onMessageSwipedGuard);
+        eventSource.removeListener(event_types.MESSAGE_SENT, onSendScrollGuard);
+        eventSource.removeListener(event_types.GENERATION_STARTED, onSendScrollGuard);
         chatEl?.removeEventListener('click', onShowMoreClickCapture, { capture: true });
         chatEl?.removeEventListener('click', onSwipeClickCapture, { capture: true });
         chatEl?.removeEventListener('scroll', onChatScrollMark);

@@ -93,9 +93,10 @@ html[data-st-ns-chat-cv="1"] #chat:has(.edit_textarea, .reasoning_edit_textarea)
     overflow-anchor: none !important;
 }
 
-/* Swipe 切换楼层期间禁用上方非最后一楼的滚动锚点，防止高度重排时视口跳到上方离屏楼层 */
+/* Swipe 切换楼层或发送消息期间禁用上方非最后一楼的滚动锚点，防止高度重排时视口跳到上方离屏楼层 */
 html[data-st-ns-chat-cv="1"] body[data-swiping="true"] #chat > .mes:not(.last_mes),
-html[data-st-ns-chat-cv="1"] body.st-ns-swiping #chat > .mes:not(.last_mes) {
+html[data-st-ns-chat-cv="1"] body.st-ns-swiping #chat > .mes:not(.last_mes),
+html[data-st-ns-chat-cv="1"] body.st-ns-sending #chat > .mes:not(.last_mes) {
     overflow-anchor: none !important;
 }
 
