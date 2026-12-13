@@ -110,6 +110,23 @@ var sk=function(k){return uid?(k+'::'+uid):'';};
 try{if(uid&&localStorage.getItem(sk('st_ns_qra_enabled_v1'))==='1'){document.documentElement.dataset.stNsQra='1';}}catch(e){}
 try{if(uid&&localStorage.getItem(sk('st_ns_hide_acu_desk_pet_v1'))==='1'){document.documentElement.dataset.stNsHideAcuPet='1';}}catch(e){}
 try{if(uid&&localStorage.getItem(sk('st_ns_disable_early_preview_v1'))!=='1'){var rawA0=localStorage.getItem(sk('st_ns_last_active_chat_v1'));var rawD0=localStorage.getItem(sk('st_ns_last_chat_dom_v1'));if(rawA0&&rawD0){var a0=JSON.parse(rawA0);var d0=JSON.parse(rawD0);if(a0&&a0.avatar&&a0.file&&d0&&d0.html&&d0.avatar===a0.avatar&&d0.file===a0.file){document.documentElement.dataset.stNsBootPreview='1';}}}}catch(e){}
+try{
+  document.documentElement.dataset.stNsEarlyBootLock='1';
+  document.addEventListener('click',function(ev){
+    if(document.documentElement.dataset.stNsEarlyBootLock!=='1')return;
+    var t=ev.target;
+    if(t&&t.closest&&t.closest('#send_but, #option_regenerate, #option_continue, #mes_continue, #mes_impersonate, .swipe_right, .swipe_left')){
+      ev.preventDefault();ev.stopImmediatePropagation();
+    }
+  },true);
+  document.addEventListener('keydown',function(ev){
+    if(document.documentElement.dataset.stNsEarlyBootLock!=='1')return;
+    if(ev.key==='Enter'&&!ev.shiftKey&&ev.target&&ev.target.id==='send_textarea'){
+      ev.preventDefault();ev.stopImmediatePropagation();
+    }
+  },true);
+  setTimeout(function(){if(document.documentElement.dataset.stNsEarlyBootLock==='1')delete document.documentElement.dataset.stNsEarlyBootLock;},18000);
+}catch(e){}
 try{if(uid&&localStorage.getItem(sk('st_ns_playlist_active_v1'))==='1'){var bp=localStorage.getItem(sk('st_ns_playlist_poster_v1'))||'';if(bp){document.documentElement.dataset.stNsPlaylistBoot='1';document.documentElement.style.setProperty('--st-ns-playlist-poster','url("'+bp+'")');}}}catch(e){}
 if(window.__stNsEarlyBootInstalled)return;window.__stNsEarlyBootInstalled=true;
 var SAFE_ATTRS={hidden:1,title:1,'aria-expanded':1,'aria-label':1,'aria-hidden':1,'aria-pressed':1,'aria-selected':1,'aria-controls':1,role:1,tabindex:1,'data-original-tabindex':1,inert:1};
@@ -612,7 +629,7 @@ function getRenderedHomePage(userHandle = 'default-user') {
         }
     }
 
-    headInject += `<style id="st_ns_playlist_boot_css">html[data-st-ns-playlist-boot="1"] #bg1{background-image:var(--st-ns-playlist-poster,none)!important;background-color:#000!important;}html[data-st-ns-boot-preview="1"] #chat > .welcomePanel,html[data-st-ns-boot-preview="1"] .welcomePanel,html[data-st-ns-boot-preview="1"] #welcome_message,html[data-st-ns-boot-preview="1"] #right-nav-panel.openDrawer,html[data-st-ns-boot-preview="1"] #chat > .mes:has(.drawer-opener),html[data-st-ns-boot-preview="1"] #chat > .mes[ch_name="Assistant"],html[data-st-ns-boot-preview="1"] #chat > .mes:has(img[src*="st-logo"]){display:none!important;}html[data-st-ns-hide-acu-pet="1"] .acu-desk-pet-layer{display:none!important;}html[data-st-ns-qra="1"] #qr--bar > .qr--buttons:not(.qrq-wrapper-visible):not(.qrq-whitelisted-original),html[data-st-ns-qra="1"] #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-original):not(.qrq-wrapper-visible){display:none!important;}</style>\n${EARLY_BOOT_SCRIPT}\n`;
+    headInject += `<style id="st_ns_playlist_boot_css">html[data-st-ns-early-boot-lock="1"] #send_but{opacity:0.42!important;filter:grayscale(0.5);cursor:not-allowed!important;pointer-events:auto!important;}html[data-st-ns-playlist-boot="1"] #bg1{background-image:var(--st-ns-playlist-poster,none)!important;background-color:#000!important;}html[data-st-ns-boot-preview="1"] #chat > .welcomePanel,html[data-st-ns-boot-preview="1"] .welcomePanel,html[data-st-ns-boot-preview="1"] #welcome_message,html[data-st-ns-boot-preview="1"] #right-nav-panel.openDrawer,html[data-st-ns-boot-preview="1"] #chat > .mes:has(.drawer-opener),html[data-st-ns-boot-preview="1"] #chat > .mes[ch_name="Assistant"],html[data-st-ns-boot-preview="1"] #chat > .mes:has(img[src*="st-logo"]){display:none!important;}html[data-st-ns-hide-acu-pet="1"] .acu-desk-pet-layer{display:none!important;}html[data-st-ns-qra="1"] #qr--bar > .qr--buttons:not(.qrq-wrapper-visible):not(.qrq-whitelisted-original),html[data-st-ns-qra="1"] #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-original):not(.qrq-wrapper-visible){display:none!important;}</style>\n${EARLY_BOOT_SCRIPT}\n`;
     html = html.replace('</head>', `${headInject}</head>`);
 
     let gzipBuf = null;
