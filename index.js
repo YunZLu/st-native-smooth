@@ -3926,18 +3926,29 @@ function renderSettingsUi() {
                             <input id="st_ns_srv_repo_input" type="text" class="text_pole" placeholder="如 https://github.com/你的账号/st-native-smooth-server.git" value="${String(settings.serverRepoUrl || '').replace(/"/g, '&quot;')}" style="flex:1;min-width:160px;" />
                         </div>
                         <div class="st-ns-desc" style="margin:0;">下面命令自带「自动寻找 SillyTavern 目录」，退出一键脚本后无论停在根目录还是项目目录都能直接执行：</div>
-                        <div class="st-ns-grid-2">
-                            <button id="st_ns_srv_copy_sh" type="button" class="menu_button st-ns-btn-primary">复制 Termux / Linux 命令</button>
-                            <button id="st_ns_srv_copy_ps" type="button" class="menu_button">复制 Windows 命令</button>
-                        </div>
+                        ${/Windows/i.test(navigator.userAgent || '') ? `
+                        <button id="st_ns_srv_copy_ps" type="button" class="menu_button st-ns-btn-primary">一键复制 Windows PowerShell 安装命令</button>
+                        <pre id="st_ns_srv_cmd_ps" class="st-ns-srv-cmd-box"></pre>
+                        <details style="font-size:12px;">
+                            <summary style="cursor:pointer;opacity:0.85;">其他系统（Termux / Linux / macOS）与手动步骤</summary>
+                            <button id="st_ns_srv_copy_sh" type="button" class="menu_button" style="margin-top:6px;">复制 Termux / Linux / macOS 命令</button>
+                            <pre id="st_ns_srv_cmd_sh" class="st-ns-cmd-box st-ns-srv-cmd-box" style="margin-top:6px;"></pre>
+                            <div class="st-ns-desc" style="margin-top:6px;">
+                                手动步骤：① 将后端放到 <code>SillyTavern/plugins/st-native-smooth-server/</code>；② 在该目录运行 <code>npm install --omit=dev</code>；③ 在 <code>config.yaml</code> 中设置 <code>enableServerPlugins: true</code>；④ 重启酒馆并点下方「重新检测」。
+                            </div>
+                        </details>
+                        ` : `
+                        <button id="st_ns_srv_copy_sh" type="button" class="menu_button st-ns-btn-primary">一键复制 Termux / Linux / macOS 安装命令</button>
                         <pre id="st_ns_srv_cmd_sh" class="st-ns-cmd-box st-ns-srv-cmd-box"></pre>
                         <details style="font-size:12px;">
-                            <summary style="cursor:pointer;opacity:0.85;">查看 Windows PowerShell 命令与手动步骤</summary>
+                            <summary style="cursor:pointer;opacity:0.85;">Windows PowerShell 命令与手动步骤</summary>
+                            <button id="st_ns_srv_copy_ps" type="button" class="menu_button" style="margin-top:6px;">复制 Windows PowerShell 命令</button>
                             <pre id="st_ns_srv_cmd_ps" class="st-ns-srv-cmd-box" style="margin-top:6px;"></pre>
                             <div class="st-ns-desc" style="margin-top:6px;">
                                 手动步骤：① 将后端放到 <code>SillyTavern/plugins/st-native-smooth-server/</code>；② 在该目录运行 <code>npm install --omit=dev</code>；③ 在 <code>config.yaml</code> 中设置 <code>enableServerPlugins: true</code>；④ 重启酒馆并点下方「重新检测」。
                             </div>
                         </details>
+                        `}
                         <button id="st_ns_srv_recheck_btn" type="button" class="menu_button">重新检测后端</button>
                     </div>
                     <div id="st_ns_srv_grid" class="st-ns-server-grid">
