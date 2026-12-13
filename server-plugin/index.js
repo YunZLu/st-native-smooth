@@ -129,6 +129,68 @@ try{
 }catch(e){}
 try{if(uid&&localStorage.getItem(sk('st_ns_playlist_active_v1'))==='1'){var bp=localStorage.getItem(sk('st_ns_playlist_poster_v1'))||'';if(bp){document.documentElement.dataset.stNsPlaylistBoot='1';document.documentElement.style.setProperty('--st-ns-playlist-poster','url("'+bp+'")');}}}catch(e){}
 if(window.__stNsEarlyBootInstalled)return;window.__stNsEarlyBootInstalled=true;
+try{
+var pfBaseFetch=typeof window.fetch==='function'?window.fetch.bind(window):null;
+if(pfBaseFetch&&location.pathname==='/'){
+var bootCache=Object.create(null);
+var bootLeft=6;
+var bootActive=true;
+var bootUntil=Date.now()+25000;
+var kickGet=function(p){
+var pr=pfBaseFetch(p,{method:'GET',credentials:'same-origin',cache:'no-store'}).catch(function(){return null;});
+bootCache['GET '+p]=pr;
+return pr;
+};
+var kickPost=function(p,token,withBody){
+var h={'X-CSRF-Token':token};
+var opts={method:'POST',credentials:'same-origin',cache:'no-store',headers:h};
+if(withBody){h['Content-Type']='application/json';opts.body='{}';}
+bootCache['POST '+p]=pfBaseFetch(p,opts).catch(function(){return null;});
+};
+var csrfPr=kickGet('/csrf-token');
+kickGet('/version');
+kickGet('/api/extensions/discover');
+csrfPr.then(function(r){
+if(!r||!r.ok)return null;
+return r.clone().json().catch(function(){return null;});
+}).then(function(d){
+var tok=d&&typeof d.token==='string'?d.token:'';
+if(!tok){bootLeft-=3;if(bootLeft<=0)bootActive=false;return;}
+kickPost('/api/characters/all',tok,true);
+kickPost('/api/backgrounds/all',tok,true);
+kickPost('/api/groups/all',tok,false);
+}).catch(function(){});
+window.fetch=function stNsEarlyPrefetchFetch(input,init){
+if(!bootActive||Date.now()>bootUntil){bootActive=false;return pfBaseFetch(input,init);}
+try{
+var m=String((init&&init.method)||(input&&input.method)||'GET').toUpperCase();
+var rawU=typeof input==='string'?input:(input&&input.url?input.url:'');
+var u=new URL(rawU,location.href);
+if(u.origin===location.origin){
+var key=m+' '+u.pathname;
+var entry=bootCache[key];
+if(entry){
+var canUse=(m==='GET');
+if(!canUse&&m==='POST'){
+var b=init&&init.body;
+canUse=(b===undefined||b===null||b===''||b==='{}');
+}
+if(canUse){
+delete bootCache[key];
+bootLeft--;
+if(bootLeft<=0)bootActive=false;
+return entry.then(function(resp){
+if(resp&&resp.ok){try{return resp.clone();}catch(e){}}
+return pfBaseFetch(input,init);
+}).catch(function(){return pfBaseFetch(input,init);});
+}
+}
+}
+}catch(e){}
+return pfBaseFetch(input,init);
+};
+}
+}catch(e){}
 var SAFE_ATTRS={hidden:1,title:1,'aria-expanded':1,'aria-label':1,'aria-hidden':1,'aria-pressed':1,'aria-selected':1,'aria-controls':1,role:1,tabindex:1,'data-original-tabindex':1,inert:1};
 try{
 var origSetAttr=Element.prototype.setAttribute;
@@ -701,10 +763,11 @@ function staticOptimizerMiddleware(req, res, next) {
     ) {
         cacheControlValue = 'public, max-age=86400, immutable';
     } else if (
-        (reqPath === '/style.css' || reqPath.startsWith('/scripts/') || reqPath.startsWith('/css/'))
-        && /\.(?:js|css)$/i.test(reqPath)
-        && !reqPath.includes('perf-reports')
-        && !reqPath.includes('st-native-smooth/')
+        ((reqPath === '/style.css' || reqPath.startsWith('/scripts/') || reqPath.startsWith('/css/'))
+            && /\.(?:js|css)$/i.test(reqPath)
+            && !reqPath.includes('perf-reports')
+            && !reqPath.includes('st-native-smooth/'))
+        || (reqPath.startsWith('/scripts/templates/') && reqPath.endsWith('.html'))
     ) {
         cacheControlValue = 'public, max-age=300, stale-while-revalidate=1800';
     }
@@ -1032,6 +1095,19 @@ function createListCacheMiddleware({ targetPath, readOnlyPaths, invalidatePrefix
         ) {
             stats[hitKey]++;
             res.setHeader('X-ST-NS-Server-Cache', 'HIT');
+            const acceptEnc = String(req.headers['accept-encoding'] || '');
+            if (cached.gzipBuf && /\bgzip\b/i.test(acceptEnc)) {
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Vary', 'Accept-Encoding');
+                res.setHeader('Content-Length', String(cached.gzipBuf.length));
+                return res.end(cached.gzipBuf);
+            }
+            if (cached.jsonBuf) {
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                res.setHeader('Content-Length', String(cached.jsonBuf.length));
+                return res.end(cached.jsonBuf);
+            }
             return res.json(cached.payload);
         }
 
@@ -1045,7 +1121,22 @@ function createListCacheMiddleware({ targetPath, readOnlyPaths, invalidatePrefix
                         finalBody = transformPayload(req, finalBody) || finalBody;
                     } catch { /* ignore */ }
                 }
-                cacheMap.set(handle, { ts: Date.now(), dirMtime: getDirMtime ? getDirMtime(req) : 0, payload: finalBody });
+                let jsonBuf = null;
+                let gzipBuf = null;
+                try {
+                    jsonBuf = Buffer.from(JSON.stringify(finalBody), 'utf8');
+                    gzipBuf = zlib.gzipSync(jsonBuf, { level: 4 });
+                } catch {
+                    jsonBuf = null;
+                    gzipBuf = null;
+                }
+                cacheMap.set(handle, {
+                    ts: Date.now(),
+                    dirMtime: getDirMtime ? getDirMtime(req) : 0,
+                    payload: finalBody,
+                    jsonBuf,
+                    gzipBuf,
+                });
             }
             res.setHeader('X-ST-NS-Server-Cache', 'MISS');
             return origJson(finalBody);

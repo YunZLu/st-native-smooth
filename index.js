@@ -5878,7 +5878,7 @@ function installEventStagger() {
         const listeners = this.events[event].slice();
         const emitStart = performance.now();
         let budgetStart = emitStart;
-        const thresholdMs = isInitEvent ? 20 : 8;
+        const thresholdMs = isInitEvent ? 65 : 8;
         try {
             for (let i = 0; i < listeners.length; i++) {
                 if (activeEventTokens.get(event) !== eventToken) {
@@ -5894,12 +5894,14 @@ function installEventStagger() {
                 if (activeEventTokens.get(event) !== eventToken) {
                     return;
                 }
-                // 累计耗时超过阈值或用户正在滑动/打字时，主动让出渲染帧；手势活跃时多让出一段惯性滚动窗口
+                // 累计耗时超过阈值或用户正在滑动/打字时，主动让出渲染帧；初始化遮罩未关闭前仅做极轻微任务让步，避免拖延遮罩消退
                 const elapsed = performance.now() - budgetStart;
                 const recentPointer = (performance.now() - (globalThis.__stNsLastPointerAt || 0)) < 650;
                 const userBusy = !isInitEvent && (isUserScrolling() || isUserTyping() || recentPointer);
                 if (i + 1 < listeners.length && (elapsed >= thresholdMs || userBusy)) {
-                    if (userBusy) {
+                    if (isInitEvent) {
+                        await new Promise((r) => setTimeout(r, 0));
+                    } else if (userBusy) {
                         let waited = 0;
                         while (waited < 420 && activeEventTokens.get(event) === eventToken) {
                             await yieldFrame(140);

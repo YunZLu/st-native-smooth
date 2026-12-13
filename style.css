@@ -331,6 +331,11 @@ html[data-st-ns-snappy="1"] body {
     --animation-duration-2x: 160ms;
 }
 
+html[data-st-ns-snappy="1"] #loader,
+html[data-st-ns-snappy="1"] #load-spinner {
+    transition-duration: 0.08s !important;
+}
+
 /* 5.1 菜单容器与重型抽屉细粒度虚拟化隔离：首帧仅排版可视区内的条目
    注意：仅使用 contain: style，避免 contain: layout 截断抽屉/扩展内可能挂载的 position: fixed 浮层 */
 html[data-st-ns-instant-menus="1"] .drawer-content,
