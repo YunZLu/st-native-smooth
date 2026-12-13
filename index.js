@@ -910,7 +910,7 @@ function installInstantLastFloor() {
         const currentCount = chatEl.querySelectorAll(':scope > .mes').length;
         if (currentCount >= targetTotal) return;
 
-        // 若正在全量同步、CHAT_CHANGED 仍在派发、用户刚滚动/点击过、正在打字、打开了主抽屉或操作数据库/仪表盘，主动让出主线程
+        // 若正在全量同步、用户刚滚动/点击过、正在打字、打开了主抽屉或操作数据库/仪表盘，主动让出主线程
         const acuEl = document.getElementById('acu-app-v2');
         const acuDataEl = document.getElementById('acu-data-area');
         const acuDataOpen = acuDataEl
@@ -921,8 +921,9 @@ function installInstantLastFloor() {
         const hasOpenDrawer = document.documentElement?.dataset?.stNsDrawerOpen === '1'
             || document.documentElement?.dataset?.stNsDrawerBusy === '1'
             || !!document.querySelector('#top-settings-holder > .drawer > .drawer-content.openDrawer');
+        const needScrollableBoot = currentCount <= 2 || chatEl.scrollHeight <= chatEl.clientHeight + 60;
         if (pendingFullLoad
-            || globalThis.__stNsChatSyncing
+            || (!needScrollableBoot && globalThis.__stNsChatSyncing)
             || globalThis.__stNsGenerating
             || document.documentElement?.dataset?.stNsImeAnim === '1'
             || (performance.now() - lastScrollAt < 650)
@@ -931,7 +932,7 @@ function installInstantLastFloor() {
             || isUserScrolling()
             || hasOpenDrawer
             || acuOpen) {
-            scheduleStep(() => runBackfill(token), 800);
+            scheduleStep(() => runBackfill(token), needScrollableBoot ? 300 : 800);
             return;
         }
 
@@ -939,7 +940,7 @@ function installInstantLastFloor() {
         inFlight = true;
 
         try {
-            const chunk = 1;
+            const chunk = needScrollableBoot ? 4 : 1;
 
             const prevScrollHeight = chatEl.scrollHeight;
             const prevScrollTop = chatEl.scrollTop;
@@ -982,8 +983,8 @@ function installInstantLastFloor() {
         startStickingToBottom();
         if (!settings.enabled || !settings.smartTruncation || !settings.instantLastFloor) return;
         const token = backfillToken;
-        // 等待扩展初始化与首屏稳定后，再开始低优先级向上静默回填
-        scheduleStep(() => runBackfill(token), 1800);
+        // 首屏稳定后尽快开始向上补齐，避免仅剩 2 楼时无法上滑
+        scheduleStep(() => runBackfill(token), 350);
     };
 
     let autoLoadInFlight = false;
@@ -1031,7 +1032,7 @@ function installInstantLastFloor() {
         if (chatEl.scrollTop > 480) return;
         const showMoreBtn = ensureShowMoreBeforeFirstMes();
         if (!showMoreBtn) return;
-        if (chatEl.scrollHeight <= chatEl.clientHeight + 40) return;
+        if (chatEl.scrollHeight <= chatEl.clientHeight + 40 && chatEl.scrollTop > 8) return;
 
         lastAutoLoadAt = now;
         autoLoadInFlight = true;
@@ -1115,12 +1116,32 @@ function installInstantLastFloor() {
         });
     };
 
+    let touchStartY = 0;
+    const onChatTouchStart = (e) => {
+        touchStartY = e?.touches?.[0]?.clientY ?? 0;
+    };
+    const onChatTouchEnd = (e) => {
+        const endY = e?.changedTouches?.[0]?.clientY ?? 0;
+        if (touchStartY && endY - touchStartY > 36 && chatEl && chatEl.scrollTop <= 12) {
+            maybeAutoLoadOlder();
+        }
+        touchStartY = 0;
+    };
+    const onChatWheelUp = (e) => {
+        if (e && e.deltaY < 0 && chatEl && chatEl.scrollTop <= 12) {
+            maybeAutoLoadOlder();
+        }
+    };
+
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.SETTINGS_LOADED, applySmartTruncation);
     eventSource.on(event_types.MESSAGE_SWIPED, onMessageSwipedGuard);
     chatEl?.addEventListener('click', onShowMoreClickCapture, { capture: true });
     chatEl?.addEventListener('click', onSwipeClickCapture, { capture: true });
     chatEl?.addEventListener('scroll', onChatScrollMark, { passive: true });
+    chatEl?.addEventListener('wheel', onChatWheelUp, { passive: true });
+    chatEl?.addEventListener('touchstart', onChatTouchStart, { passive: true });
+    chatEl?.addEventListener('touchend', onChatTouchEnd, { passive: true });
     chatEl?.addEventListener('wheel', onUserInteract, { passive: true });
     chatEl?.addEventListener('touchstart', onUserInteract, { passive: true });
     document.addEventListener('pointerdown', onPointerMark, { capture: true, passive: true });
@@ -1142,6 +1163,9 @@ function installInstantLastFloor() {
         chatEl?.removeEventListener('click', onShowMoreClickCapture, { capture: true });
         chatEl?.removeEventListener('click', onSwipeClickCapture, { capture: true });
         chatEl?.removeEventListener('scroll', onChatScrollMark);
+        chatEl?.removeEventListener('wheel', onChatWheelUp);
+        chatEl?.removeEventListener('touchstart', onChatTouchStart);
+        chatEl?.removeEventListener('touchend', onChatTouchEnd);
         chatEl?.removeEventListener('wheel', onUserInteract);
         chatEl?.removeEventListener('touchstart', onUserInteract);
         document.removeEventListener('pointerdown', onPointerMark, { capture: true });
@@ -2599,6 +2623,7 @@ function installTailCacheInstantLoad() {
                     }
 
                     // 仅当缓存尾楼与服务器最新一条不一致时才重绘尾楼；一致时原地校准 mesid，避免闪烁或重载 iframe
+                    loadInfo.domReplaced = true;
                     const chatEl = document.getElementById('chat');
                     const serverLastFp = getLastMesFingerprint(fullMessages[fullMessages.length - 1]);
                     const totalMismatch = loadInfo.cachedTotal !== null && loadInfo.cachedTotal !== fullMessages.length;
@@ -2874,18 +2899,19 @@ function installTailCacheInstantLoad() {
                     setTailSyncStatus('syncing', '⚡ 尾楼已秒开 · 后台同步全量中（暂不可发送）');
                     document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
                     if (typeof cached.totalCount === 'number' && cached.totalCount > cached.tail.length) {
-                        const baseRealIdx = cached.totalCount - cached.tail.length;
+                        const expectedTailVisible = Math.min(cached.tail.length, Number(power_user.chat_truncation) || 2);
+                        const baseRealIdx = cached.totalCount - expectedTailVisible;
                         const activeToken = token;
                         const patchTailFloorNumbers = () => {
-                            if (!pendingFullLoad || pendingFullLoad.token !== activeToken) return;
+                            if (!pendingFullLoad || pendingFullLoad.token !== activeToken || pendingFullLoad.domReplaced) return;
                             const nodes = document.querySelectorAll('#chat > .mes:not([data-st-ns-chat-preview="1"])');
-                            if (nodes.length > 0 && nodes.length <= cached.tail.length) {
+                            if (nodes.length > 0 && nodes.length <= expectedTailVisible) {
                                 nodes.forEach((el, idx) => {
                                     const idEl = el.querySelector('.mesIDDisplay');
                                     if (idEl) idEl.textContent = `#${baseRealIdx + idx}`;
                                 });
                             }
-                            if (nodes.length < cached.tail.length) {
+                            if (nodes.length < expectedTailVisible) {
                                 requestAnimationFrame(patchTailFloorNumbers);
                             }
                         };
