@@ -81,9 +81,9 @@ html[data-st-ns-ime="1"] #bg1 {
         background-color: transparent !important;
     }
 
-    /* 编辑楼层（正文或思考区）时自动收起底部主发送框 #form_sheld，释放更多可视空间给编辑区；
-       保存或取消编辑后自动恢复 */
-    html[data-st-ns-ime="1"] #sheld:has(#chat .edit_textarea, #chat .reasoning_edit_textarea) #form_sheld {
+    /* 编辑楼层（正文或思考区）或焦点在消息区/酒馆助手 HTML 渲染页 iframe 内时，自动收起底部主发送框 #form_sheld，释放更多可视空间 */
+    html[data-st-ns-ime="1"] #sheld:has(#chat .edit_textarea, #chat .reasoning_edit_textarea) #form_sheld,
+    html[data-st-ns-ime="1"][data-st-ns-other-focus="1"] #form_sheld {
         display: none !important;
     }
 }

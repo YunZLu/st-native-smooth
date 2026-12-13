@@ -587,29 +587,67 @@ function installImeGuard() {
         }, durationMs);
     };
 
-    // 根据当前可视视口安全地更新 --doc-height 与输入框最大高度
+    // 判断焦点是否落在编辑框、酒馆助手 HTML 渲染页 iframe 等非主发送框的可输入区域
+    const isOtherInputOrIframeFocused = () => {
+        const ae = document.activeElement;
+        if (!ae || ae === textarea || ae === document.body || ae === document.documentElement) return false;
+        if (ae.tagName === 'IFRAME') {
+            return Boolean(ae.closest('#chat'));
+        }
+        if (ae.closest('#chat') && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) {
+            return true;
+        }
+        return false;
+    };
+
+    const updateOtherFocusFlag = () => {
+        if (!settings.enabled || !settings.imeGuard) {
+            setRootFlag('stNsOtherFocus', false);
+            return;
+        }
+        const vv = window.visualViewport;
+        const winH = window.innerHeight || 0;
+        const vvH = vv ? vv.height : winH;
+        const kbLikelyOpen = winH > 0 && vvH < winH * 0.88;
+        const activeInOther = isOtherInputOrIframeFocused();
+        setRootFlag('stNsOtherFocus', activeInOther && (kbLikelyOpen || document.activeElement?.tagName === 'IFRAME' || Boolean(document.activeElement?.closest('#chat'))));
+    };
+
+    // 根据当前可视视口安全地更新 --doc-height 与输入框最大高度（仅在焦点位于主输入框时锁定）
     const syncViewportMetrics = () => {
         docHeightRaf = 0;
         if (!settings.enabled || !settings.imeGuard) return;
+
+        updateOtherFocusFlag();
+        const doc = document.documentElement;
+        const isMainFocused = document.activeElement === textarea;
+        if (!isMainFocused) {
+            doc.style.removeProperty('--st-ns-textarea-max-h');
+            if (isComposing || textarea.style.minHeight) {
+                isComposing = false;
+                textarea.style.minHeight = '';
+            }
+        }
 
         const vv = window.visualViewport;
         const currentH = Math.round(vv ? vv.height : window.innerHeight);
 
         // 键盘弹出过渡窗口内若高度变化剧烈，合并到下一帧统一更新，避免每帧触发全页重排
-        if (Math.abs(currentH - lastDocHeight) < 2) return;
+        if (Math.abs(currentH - lastDocHeight) < 2 && !isMainFocused) return;
         lastDocHeight = currentH;
 
-        const doc = document.documentElement;
         const nextDocH = `${currentH}px`;
         if (doc.style.getPropertyValue('--doc-height') !== nextDocH) {
             doc.style.setProperty('--doc-height', nextDocH);
         }
 
-        // 限制输入框最大高度为当前可视高度的 34%（上限 220px，下限 84px），避免 dvh 抖动
-        const maxH = Math.max(84, Math.min(220, Math.round(currentH * 0.34)));
-        const nextMaxH = `${maxH}px`;
-        if (doc.style.getPropertyValue('--st-ns-textarea-max-h') !== nextMaxH) {
-            doc.style.setProperty('--st-ns-textarea-max-h', nextMaxH);
+        // 仅当焦点在酒馆主输入框时，才锁定最大高度避免 dvh 抖动；焦在外部时释放空间
+        if (isMainFocused) {
+            const maxH = Math.max(84, Math.min(220, Math.round(currentH * 0.34)));
+            const nextMaxH = `${maxH}px`;
+            if (doc.style.getPropertyValue('--st-ns-textarea-max-h') !== nextMaxH) {
+                doc.style.setProperty('--st-ns-textarea-max-h', nextMaxH);
+            }
         }
     };
 
@@ -629,6 +667,23 @@ function installImeGuard() {
         if (!settings.enabled || !settings.imeGuard) return;
         imeTransitionUntil = performance.now() + 360;
         markImeAnimating(360);
+        // 焦点离开主输入框时立即解锁高度与组词锁，防止切到编辑/HTML渲染页后仍占高
+        isComposing = false;
+        textarea.style.minHeight = lockedMinHeight || '';
+        document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
+        requestAnimationFrame(updateOtherFocusFlag);
+    };
+
+    const onDocFocusChange = () => {
+        if (!settings.enabled || !settings.imeGuard) return;
+        updateOtherFocusFlag();
+        if (document.activeElement !== textarea) {
+            document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
+            if (isComposing || textarea.style.minHeight) {
+                isComposing = false;
+                textarea.style.minHeight = '';
+            }
+        }
     };
 
     // 中文/日文等输入法组词期间锁定 minHeight，防止候选词栏变化引起输入框缩小-放大死循环
@@ -679,6 +734,8 @@ function installImeGuard() {
     textarea.addEventListener('compositionstart', onCompositionStart, { passive: true });
     textarea.addEventListener('compositionend', onCompositionEnd, { passive: true });
     textarea.addEventListener('input', onInput, { passive: true });
+    document.addEventListener('focusin', onDocFocusChange, { passive: true });
+    document.addEventListener('focusout', onDocFocusChange, { passive: true });
 
     if (window.visualViewport) {
         window.visualViewport.addEventListener('resize', onVisualViewportResize, { passive: true });
@@ -694,6 +751,8 @@ function installImeGuard() {
         textarea.removeEventListener('compositionstart', onCompositionStart);
         textarea.removeEventListener('compositionend', onCompositionEnd);
         textarea.removeEventListener('input', onInput);
+        document.removeEventListener('focusin', onDocFocusChange);
+        document.removeEventListener('focusout', onDocFocusChange);
         if (window.visualViewport) {
             window.visualViewport.removeEventListener('resize', onVisualViewportResize);
         }
@@ -703,6 +762,8 @@ function installImeGuard() {
         clearTimeout(imeResizeTimer);
         clearTimeout(imeAnimTimer);
         setRootFlag('stNsImeAnim', false);
+        setRootFlag('stNsOtherFocus', false);
+        document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
         textarea.style.minHeight = '';
     };
 }
