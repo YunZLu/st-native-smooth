@@ -923,7 +923,7 @@ function staticOptimizerMiddleware(req, res, next) {
             && /\.(?:js|css|json)$/i.test(reqPath))
         || (reqPath.startsWith('/scripts/templates/') && reqPath.endsWith('.html'))
     ) {
-        cacheControlValue = 'public, max-age=300, stale-while-revalidate=1800';
+        cacheControlValue = 'public, max-age=1800, stale-while-revalidate=86400';
     }
 
     if (cacheControlValue) {
