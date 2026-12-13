@@ -30,6 +30,7 @@ const PLAYLIST_POSTER_LS_KEY = withUserScope('st_ns_playlist_poster_v1');
 const PLAYLIST_POSTER_PATH_LS_KEY = withUserScope('st_ns_playlist_poster_path_v1');
 const VIDEO_RESUME_TIME_LS_KEY = withUserScope('st_ns_video_resume_time_v1');
 const VIDEO_RESUME_PATH_LS_KEY = withUserScope('st_ns_video_resume_path_v1');
+const VIDEO_RESUME_POSTER_META_LS_KEY = withUserScope('st_ns_video_poster_meta_v1');
 const VIDEO_RESUME_NAME_LS_KEY = withUserScope('st_ns_video_resume_name_v1');
 const VIDEO_PROGRESS_MAP_LS_KEY = withUserScope('st_ns_video_progress_map_v1');
 const DISABLE_EARLY_PREVIEW_LS_KEY = withUserScope('st_ns_disable_early_preview_v1');
@@ -7099,6 +7100,19 @@ function installAnimatedBgOptimizer() {
         let hasCapturedCurrentPoster = false;
         const currentPosterResumeKey = `playlist::${mode}::${item.path}`;
         let savedTime = getSavedProgressForPath(item.path);
+        // 若当前已保存的海报帧绑定了明确的时间戳，且与独立进度相差 >3s（例如意外闪退未抓到最后帧），
+        // 优先对齐到海报绑定时间，保证首屏静止帧与续播第一帧画面无缝衔接
+        try {
+            const rawMeta = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
+            if (rawMeta) {
+                const meta = JSON.parse(rawMeta);
+                if (meta?.path === item.path && Number.isFinite(meta.time) && meta.time >= 0) {
+                    if (Math.abs(savedTime - meta.time) > 3) {
+                        savedTime = meta.time;
+                    }
+                }
+            }
+        } catch { /* ignore */ }
         const hasSavedTime = savedTime > 1;
         let restoredResumeTime = !hasSavedTime;
         settings.videoResumePath = item.path;
@@ -7349,9 +7363,19 @@ function installAnimatedBgOptimizer() {
             runPrebufferGate();
         }
 
-        const saveCurrentPosterFrame = (frameUrl) => {
+        const saveCurrentPosterFrame = (frameUrl, capturedTime = null) => {
             if (!frameUrl || runId !== smbRunId || getActivePlaylistMode() === 'none') return;
             hasCapturedCurrentPoster = true;
+            const frameTime = Number.isFinite(capturedTime)
+                ? Math.max(0, Math.floor(capturedTime))
+                : (vEl && Number.isFinite(vEl.currentTime) ? Math.max(0, Math.floor(vEl.currentTime)) : 0);
+            try {
+                localStorage.setItem(VIDEO_RESUME_POSTER_META_LS_KEY, JSON.stringify({
+                    path: item.path,
+                    time: frameTime,
+                    updatedAt: Date.now(),
+                }));
+            } catch { /* ignore */ }
             // 超大 base64 同步压缩一个 480px 轻量版写入 localStorage，防止超限跳过导致残留下一个旧视频的静止帧
             let lsPoster = frameUrl;
             if (lsPoster.length > 240 * 1024) {
