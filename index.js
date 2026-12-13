@@ -3073,6 +3073,7 @@ function installTailCacheInstantLoad() {
     const unlockExtensionsBoot = () => {
         if (extensionsBootReady) return;
         extensionsBootReady = true;
+        try { delete document.documentElement.dataset.stNsEarlyBootLock; } catch { /* ignore */ }
         syncSendBootLockUi();
     };
     if (document.readyState === 'loading') {
