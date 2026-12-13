@@ -164,7 +164,7 @@ function saveLastTailLocal(key, value) {
 }
 const CSS_SNAPSHOT_KEY = withUserScope('st_native_smooth_css_snapshot_v1');
 const CSS_SNAPSHOT_IDB_KEY = '__css_snapshot_v1__';
-const CSS_SNAPSHOT_MAX_BYTES = 420 * 1024; // 同步快照上限 420KB，确保完整装下 7 个现代化界面样式表 + 主题变量
+const CSS_SNAPSHOT_MAX_BYTES = 1024 * 1024; // 同步快照上限 1MB，完整缓存现代化界面全部主骨架与菜单抽屉样式
 const CSS_SNAPSHOT_IDB_MAX_BYTES = 1536 * 1024;
 const CDN_CACHE_MAX_BYTES = 8 * 1024 * 1024; // 单文件最大缓存 8MB
 
@@ -1291,13 +1291,9 @@ function isNonCriticalDrawerCss(rawCss, nodeId = '') {
     if (nodeId && /acu_visualizer|bai_bai_toolkit|ta-console|mvu-module|acu-v2-theme/i.test(nodeId)) {
         return true;
     }
-    // 跳过仅在打开抽屉/弹窗时才生效的巨型样式块（约 400KB+），大幅瘦身首屏 SSR HTML
+    // 跳过第三方可视化/数据库重型内部样式，保留现代化界面 (th-modern) 菜单与抽屉样式一并缓存
     if (rawCss.length > 20 * 1024 && (
-        rawCss.includes('#WorldInfo.th-modern-wi-enabled')
-        || rawCss.includes('#left-nav-panel.th-modern-preset-enabled')
-        || rawCss.includes('#right-nav-panel.th-modern-character-panel')
-        || rawCss.includes('#rm_extensions_block.th-modern-extension-panel')
-        || rawCss.includes('.acu-visualizer-surface')
+        rawCss.includes('.acu-visualizer-surface')
         || rawCss.includes('.acu-wrapper.acu-dice-ui-root')
     )) {
         return true;
@@ -1386,7 +1382,7 @@ function captureCssSnapshot() {
                 prioritized.push(rawCss);
             }
         }
-        const styleLimit = 320 * 1024;
+        const styleLimit = 900 * 1024;
         const nytwMinified = nytwLast.map(minifyCssSnippet).filter(Boolean);
         const nytwReserve = Math.max(24 * 1024, nytwMinified.reduce((acc, s) => acc + s.length, 0));
         const baseLimit = Math.max(0, styleLimit - Math.min(nytwReserve, 48 * 1024));
@@ -1424,8 +1420,8 @@ function captureCssSnapshot() {
         const payload = JSON.stringify(snapshotObj);
         globalThis.__stNsSnapSizeKb = Math.max(1, Math.round(payload.length / 1024));
 
-        // 同步精简首屏核心样式快照给配套后端插件，用于首屏 HTML 零闪烁极速预压缩直出
-        if (payload.length <= 380 * 1024 && bodyClasses.length > 0) {
+        // 同步首屏与菜单页完整样式快照给配套后端插件，用于首屏 HTML 零闪烁极速预压缩直出
+        if (payload.length <= 1024 * 1024 && bodyClasses.length > 0) {
             fetch('/api/plugins/st-native-smooth-server/css-snapshot', {
                 method: 'POST',
                 headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
