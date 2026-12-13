@@ -4073,7 +4073,14 @@ function renderSettingsUi() {
         }
     };
 
-    const refreshServerStatus = async () => {
+    const refreshServerStatus = async (opts = {}) => {
+        const showFeedback = Boolean(opts && opts.showFeedback);
+        const triggerBtn = opts?.triggerBtn || null;
+        const prevBtnText = triggerBtn ? triggerBtn.textContent : '';
+        if (triggerBtn) {
+            triggerBtn.disabled = true;
+            triggerBtn.textContent = '检测中...';
+        }
         const badgeEl = document.getElementById('st_ns_srv_badge');
         const guideEl = document.getElementById('st_ns_srv_offline_guide');
         const gridEl = document.getElementById('st_ns_srv_grid');
@@ -4106,6 +4113,9 @@ function renderSettingsUi() {
             setVal('st_ns_srv_sess', `${d.sessions?.smbSessions || 0} / ${d.sessions?.webSessions || 0} / ${d.sessions?.localSessions || 0}`);
             const sc = d.serverCaches || {};
             setVal('st_ns_srv_memcache', `${sc.bgCacheSize || 0}/${sc.charCacheSize || 0}/${sc.groupsCacheSize || 0}/${sc.hasRenderedHtmlCache ? '有' : '无'}`);
+            if (showFeedback && typeof toastr !== 'undefined') {
+                toastr.success('后端助手已连接运行！');
+            }
         } catch (err) {
             const st = Number(err?.httpStatus) || 0;
             if (badgeEl) badgeEl.textContent = `未连接 (${err?.message || 'error'})`;
@@ -4122,6 +4132,18 @@ function renderSettingsUi() {
                     : `连接诊断：${err?.message || '网络异常'}。请确认酒馆终端仍在运行，或运行下方脚本修复依赖与配置。`;
             }
             updateServerGuideCommands();
+            if (showFeedback && typeof toastr !== 'undefined') {
+                toastr.warning(
+                    st === 404
+                        ? '仍未检测到后端（HTTP 404）：如刚装完脚本，请先重启 SillyTavern 服务再点检测'
+                        : `检测失败（${err?.message || '网络异常'}）`
+                );
+            }
+        } finally {
+            if (triggerBtn) {
+                triggerBtn.disabled = false;
+                triggerBtn.textContent = prevBtnText;
+            }
         }
     };
 
@@ -4289,8 +4311,12 @@ function renderSettingsUi() {
         }, 200);
     };
 
-    document.getElementById('st_ns_srv_refresh_btn')?.addEventListener('click', refreshServerStatus);
-    document.getElementById('st_ns_srv_recheck_btn')?.addEventListener('click', refreshServerStatus);
+    document.getElementById('st_ns_srv_refresh_btn')?.addEventListener('click', (e) => {
+        refreshServerStatus({ showFeedback: true, triggerBtn: e.currentTarget });
+    });
+    document.getElementById('st_ns_srv_recheck_btn')?.addEventListener('click', (e) => {
+        refreshServerStatus({ showFeedback: true, triggerBtn: e.currentTarget });
+    });
     document.getElementById('st_ns_srv_repo_input')?.addEventListener('input', (e) => {
         settings.serverRepoUrl = String(e.target?.value || '').trim();
         saveSettingsDebounced();
