@@ -504,7 +504,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         } finally {
             fsm.reloading = false;
             if (myEpoch === fsm.chatEpoch) {
-                enterIdle(true);
+                finishLoadingAndReconcile();
             }
         }
     }
@@ -906,34 +906,64 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         }, delayMs);
     }
 
-    async function reconcileWithServer(expectedEpoch = fsm.chatEpoch) {
+    function finishLoadingAndReconcile() {
+        if (fsm.reloading || isHostChatLoading()) return;
+        const ctx = getActiveChatContext();
+        fsm.chatKey = ctx?.chatKey || '';
+        fsm.rawChatKey = ctx?.rawChatKey || '';
+        snapshotChatJobIdsSeen();
+        if (!fsm.rawChatKey || fsm.authFailed) {
+            enterIdle(false);
+            return;
+        }
+        reconcileWithServer(fsm.chatEpoch, { fromLoading: true });
+    }
+
+    async function reconcileWithServer(expectedEpoch = fsm.chatEpoch, opts = {}) {
+        const fromLoading = Boolean(opts?.fromLoading);
         if (fsm.authFailed || fsm.reloading) return;
         if (expectedEpoch !== fsm.chatEpoch) return;
 
-        // LOADING 期间绝不碰楼层，等待主机加载完成再回调
-        if (fsm.state === 'LOADING' || isHostChatLoading()) {
+        // 宿主仍在加载时绝不碰楼层或解锁发送；非 LOADING 主动对账时若仍处于 LOADING 也先等待
+        if (isHostChatLoading() || (!fromLoading && fsm.state === 'LOADING')) {
             scheduleReconcile(expectedEpoch, 600);
             return;
         }
 
         const ctx = getActiveChatContext();
-        if (!ctx?.rawChatKey) return;
+        if (!ctx?.rawChatKey) {
+            if (fromLoading && fsm.state === 'LOADING') enterIdle(false);
+            return;
+        }
         // 聊天尚未载入内存且 DOM 无楼层时等待
         if (Array.isArray(chat) && chat.length === 0 && document.querySelectorAll('#chat > .mes').length === 0) {
-            scheduleReconcile(expectedEpoch, 600);
+            if (fromLoading) {
+                enterIdle(false);
+            } else {
+                scheduleReconcile(expectedEpoch, 600);
+            }
             return;
         }
 
+        const abortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timeoutId = abortCtrl ? setTimeout(() => { try { abortCtrl.abort(); } catch { /* ignore */ } }, 2500) : null;
         try {
             const resp = await fetch(`${API_BASE}/gen-status?chatKey=${encodeURIComponent(ctx.rawChatKey)}`, {
                 credentials: 'same-origin',
+                ...(abortCtrl ? { signal: abortCtrl.signal } : {}),
             });
+            if (timeoutId) clearTimeout(timeoutId);
             if (resp.status === 401) {
                 fsm.authFailed = true;
                 enterIdle(false);
                 return;
             }
-            if (!resp.ok || expectedEpoch !== fsm.chatEpoch) return;
+            if (!resp.ok || expectedEpoch !== fsm.chatEpoch) {
+                if (fromLoading && expectedEpoch === fsm.chatEpoch && fsm.state === 'LOADING') {
+                    enterIdle(false);
+                }
+                return;
+            }
             const data = await resp.json();
             if (expectedEpoch !== fsm.chatEpoch) return;
             if (data?.userHandle) fsm.userHandle = String(data.userHandle);
@@ -1003,9 +1033,17 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             if (fsm.state === 'OBSERVER_STREAMING') {
                 // 旁观目标已结束且无遗漏，重载收口回 IDLE
                 triggerSafeReload('observer_finished_reconcile');
+                return;
+            }
+            if (fromLoading && fsm.state === 'LOADING' && expectedEpoch === fsm.chatEpoch) {
+                // 确认后端无运行中任务且无遗漏后，才点亮发送按钮进入 IDLE
+                enterIdle(false);
             }
         } catch {
-            if (fsm.state === 'RECOVERING' && expectedEpoch === fsm.chatEpoch) {
+            if (timeoutId) clearTimeout(timeoutId);
+            if (fromLoading && expectedEpoch === fsm.chatEpoch && fsm.state === 'LOADING') {
+                enterIdle(false);
+            } else if (fsm.state === 'RECOVERING' && expectedEpoch === fsm.chatEpoch) {
                 scheduleReconcile(expectedEpoch, 1500);
             }
         }
@@ -1479,7 +1517,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             enterLoading('chat_changed_switched');
         }
         if (!isHostChatLoading()) {
-            enterIdle(true);
+            finishLoadingAndReconcile();
         }
     });
 
@@ -1513,7 +1551,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
     globalThis.__stNsOnChatLoadingDone = () => {
         if (fsm.reloading || isHostChatLoading()) return;
         if (fsm.state === 'LOADING') {
-            enterIdle(true);
+            finishLoadingAndReconcile();
         } else if (fsm.state === 'IDLE') {
             reconcileWithServer(fsm.chatEpoch);
         }
@@ -1536,12 +1574,12 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
 
     syncActionButtonsByFsm();
     connectGlobalEvents();
-    // 初始若宿主未处于加载且已有聊天则转入 IDLE 并对账
+    // 初始若宿主未处于加载且已有聊天则向后端核对状态后再决定进入 IDLE 或 OBSERVER_STREAMING
     setTimeout(() => {
         if (fsm.state === 'LOADING' && !isHostChatLoading()) {
             const ctx = getActiveChatContext();
             if (ctx?.rawChatKey && ((Array.isArray(chat) && chat.length > 0) || document.querySelectorAll('#chat > .mes').length > 0)) {
-                enterIdle(true);
+                finishLoadingAndReconcile();
             }
         }
     }, 400);
