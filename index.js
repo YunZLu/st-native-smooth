@@ -2803,38 +2803,46 @@ function installTailCacheInstantLoad() {
     let lastConflictToastAt = 0;
 
     globalThis.fetch = async function (input, init) {
+        const method = (init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
+        if (method !== 'POST') {
+            return origFetch(input, init);
+        }
         const urlStr = typeof input === 'string' ? input : (input?.url || '');
-        const method = (init?.method || 'GET').toUpperCase();
-
-        // 1. 安全锁：后台尚未完成全量 JSON 同步（或拉取失败仅剩尾楼缓存、或仍处于拉取/尾楼预览状态、或续传状态机锁定保存）前，拦截 /api/chats/save 与群聊 /api/chats/group/save，防止用缓存残片覆盖服务器完整聊天文件
         const urlPath = urlStr.split('?')[0];
         const isChatSaveEndpoint = urlPath.endsWith('/api/chats/save') || urlPath.endsWith('/api/chats/group/save');
-        const curChatKey = (typeof this_chid !== 'undefined' && characters[this_chid]?.avatar && characters[this_chid]?.chat)
-            ? getTailCacheKey(characters[this_chid].avatar, characters[this_chid].chat)
-            : '';
-        const curRawChatKey = selected_group
-            ? (getCurrentChatId?.() ? `group:${selected_group}:${getCurrentChatId()}` : '')
-            : ((typeof this_chid !== 'undefined' && characters[this_chid]?.avatar && characters[this_chid]?.chat)
-                ? `char:${characters[this_chid].avatar}:${characters[this_chid].chat}`
-                : '');
-        const isTailOnlyLocked = Boolean(tailOnlyCorruptedKey && curChatKey && tailOnlyCorruptedKey === curChatKey);
-        const isTailPreviewOnly = Boolean(globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]'));
-        const isStreamFsmLocked = Boolean(globalThis.__stNsIsStreamSaveLocked?.(curRawChatKey));
-        if ((pendingFullLoad || activeChatGetInFlight > 0 || isTailPreviewOnly || isTailOnlyLocked || isStreamFsmLocked) && method === 'POST' && isChatSaveEndpoint) {
-            console.debug('[st-native-smooth] 已拦截受保护状态下的 saveChat，保护原聊天文件不被覆盖');
-            return new Response(JSON.stringify({ result: 'ok' }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' },
-            });
+        const isChatGetEndpoint = urlPath.endsWith('/api/chats/get');
+        if (!isChatSaveEndpoint && !isChatGetEndpoint) {
+            return origFetch(input, init);
+        }
+
+        // 1. 安全锁：后台尚未完成全量 JSON 同步（或拉取失败仅剩尾楼缓存、或仍处于拉取/尾楼预览状态、或续传状态机锁定保存）前，拦截 /api/chats/save 与群聊 /api/chats/group/save，防止用缓存残片覆盖服务器完整聊天文件
+        if (isChatSaveEndpoint) {
+            const curChatKey = (typeof this_chid !== 'undefined' && characters[this_chid]?.avatar && characters[this_chid]?.chat)
+                ? getTailCacheKey(characters[this_chid].avatar, characters[this_chid].chat)
+                : '';
+            const curRawChatKey = selected_group
+                ? (getCurrentChatId?.() ? `group:${selected_group}:${getCurrentChatId()}` : '')
+                : ((typeof this_chid !== 'undefined' && characters[this_chid]?.avatar && characters[this_chid]?.chat)
+                    ? `char:${characters[this_chid].avatar}:${characters[this_chid].chat}`
+                    : '');
+            const isTailOnlyLocked = Boolean(tailOnlyCorruptedKey && curChatKey && tailOnlyCorruptedKey === curChatKey);
+            const isTailPreviewOnly = Boolean(globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]'));
+            const isStreamFsmLocked = Boolean(globalThis.__stNsIsStreamSaveLocked?.(curRawChatKey));
+            if (pendingFullLoad || activeChatGetInFlight > 0 || isTailPreviewOnly || isTailOnlyLocked || isStreamFsmLocked) {
+                console.debug('[st-native-smooth] 已拦截受保护状态下的 saveChat，保护原聊天文件不被覆盖');
+                return new Response(JSON.stringify({ result: 'ok' }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
         }
 
         // 2. 拦截当前激活聊天的 /api/chats/get：命中尾楼缓存时先秒开，再后台拉取完整 JSON
         // 注：#chat 为空表示处于初始化或切换聊天流程（clearChat 后），以此精确区分“聊天管理列表预读”
-        const chatEl = document.getElementById('chat');
-        const isActiveChatLoad = !chatEl || chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"])').length === 0;
+        const chatEl = isChatGetEndpoint ? document.getElementById('chat') : null;
+        const isActiveChatLoad = isChatGetEndpoint && (!chatEl || chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"])').length === 0);
         if (settings.enabled && settings.tailCacheInstantLoad
-            && method === 'POST'
-            && urlStr.endsWith('/api/chats/get')
+            && isChatGetEndpoint
             && typeof init?.body === 'string'
             && isActiveChatLoad) {
             let body = null;
@@ -8524,27 +8532,33 @@ function installAnimatedBgOptimizer() {
 
     const activeModeOnBoot = getActivePlaylistMode();
     if (activeModeOnBoot !== 'none') {
-        // 冷启动先接管主题背景并贴上次记住的局域网/本地视频首帧静图，完全不阻塞主线程
+        // 冷启动先接管主题背景并贴上次记住的局域网/本地视频首帧静图，完全不阻塞主线程；视频流与海报探测严禁在「正在初始化」遮罩未解开前抢占连接
         applyPlaylistPosterToBg1();
-        // 若后端在网页关闭期间用 ffmpeg 抽出了最新秒数的静止帧，静默拉取并同步覆盖
-        const bootResumePath = (() => {
-            try { return localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || settings.videoResumePath || ''; } catch { return settings.videoResumePath || ''; }
-        })();
-        if (bootResumePath) {
-            fetch(`/api/plugins/st-native-smooth-server/latest-video-poster?userScope=${encodeURIComponent(USER_SCOPE_ID)}&path=${encodeURIComponent(bootResumePath)}`)
-                .then((r) => (r.ok ? r.json() : null))
-                .then((d) => {
-                    if (d?.ok && d.entry?.posterUrl && d.entry.path === bootResumePath && getActivePlaylistMode() !== 'none') {
-                        settings.videoResumePoster = d.entry.posterUrl;
-                        syncBootLock(true, d.entry.posterUrl, bootResumePath);
-                        isSelfMutating = true;
-                        bg1.style.backgroundImage = `url("${d.entry.posterUrl}")`;
-                        window.setTimeout(() => { isSelfMutating = false; }, 0);
-                        saveSettingsDebounced();
-                    }
-                }).catch(() => {});
+        const startVideoAfterReady = () => {
+            const bootResumePath = (() => {
+                try { return localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || settings.videoResumePath || ''; } catch { return settings.videoResumePath || ''; }
+            })();
+            if (bootResumePath) {
+                fetch(`/api/plugins/st-native-smooth-server/latest-video-poster?userScope=${encodeURIComponent(USER_SCOPE_ID)}&path=${encodeURIComponent(bootResumePath)}`)
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then((d) => {
+                        if (d?.ok && d.entry?.posterUrl && d.entry.path === bootResumePath && getActivePlaylistMode() !== 'none') {
+                            settings.videoResumePoster = d.entry.posterUrl;
+                            syncBootLock(true, d.entry.posterUrl, bootResumePath);
+                            isSelfMutating = true;
+                            bg1.style.backgroundImage = `url("${d.entry.posterUrl}")`;
+                            window.setTimeout(() => { isSelfMutating = false; }, 0);
+                            saveSettingsDebounced();
+                        }
+                    }).catch(() => {});
+            }
+            window.setTimeout(() => startSmbPlaylist(false), 600);
+        };
+        if (globalThis.__stNsAppReadyFired) {
+            window.setTimeout(startVideoAfterReady, 200);
+        } else {
+            eventSource.once(event_types.APP_READY, () => window.setTimeout(startVideoAfterReady, 200));
         }
-        window.setTimeout(() => startSmbPlaylist(false), 1400);
     }
 }
 
@@ -9356,6 +9370,9 @@ function init() {
     globalThis.__stNsLoaded = true;
     globalThis.__stNsPendingFullLoad = () => !!pendingFullLoad;
     globalThis.__stNsBootMetrics = bootMetrics;
+    eventSource.once(event_types.APP_READY, () => {
+        globalThis.__stNsAppReadyFired = true;
+    });
     // 提前预热 IndexedDB 连接，确保首次拦截 /api/chats/get 时 2ms 内返回尾楼缓存不超时
     openTailCacheDb().catch(() => {});
     loadSettings();
@@ -9371,13 +9388,25 @@ function init() {
     installEventStagger();
     installCssSnapshotLifecycle();
 
-    const boot = () => {
-        activateOptimizers();
+    let deferredBootDone = false;
+    const runDeferredBoot = () => {
+        if (deferredBootDone) return;
+        deferredBootDone = true;
         renderSettingsUi();
         installTopVideoPlayerBar();
         installNativeBgCompanionTabs();
-        installStreamResumeClient(() => settings);
+        globalThis.__stNsStartStreamResumeNetwork?.();
         fetch('/api/plugins/st-native-smooth-server/status', { credentials: 'same-origin' }).catch(() => {});
+    };
+
+    const boot = () => {
+        activateOptimizers();
+        installStreamResumeClient(() => settings, { deferNetworkUntilAppReady: true });
+        if (globalThis.__stNsAppReadyFired) {
+            window.setTimeout(runDeferredBoot, 0);
+        } else {
+            eventSource.once(event_types.APP_READY, () => window.setTimeout(runDeferredBoot, 0));
+        }
         // 同步检测数据库插件 (shujuku) 是否隐藏了桌面宠物，供下次开屏 0ms 预隐藏并释放临时遮罩
         const syncAcuDeskPetState = () => {
             try {

@@ -150,6 +150,24 @@ bootCache['POST '+p]=pfBaseFetch(p,opts).catch(function(){return null;});
 var csrfPr=kickGet('/csrf-token');
 kickGet('/version');
 kickGet('/api/extensions/discover');
+try{
+var i18nMap=window.__stNsExtI18nMap;
+if(i18nMap&&typeof i18nMap==='object'){
+var rawLang=(localStorage.getItem('language')||navigator.language||'').toLowerCase();
+var langKeys=[];
+if(rawLang){langKeys.push(rawLang);var shortL=rawLang.split('-')[0];if(shortL&&shortL!==rawLang)langKeys.push(shortL);}
+if(langKeys.indexOf('zh-cn')===-1)langKeys.push('zh-cn');
+var seenI18n=Object.create(null);
+for(var li=0;li<langKeys.length;li++){
+var arrL=i18nMap[langKeys[li]];
+if(!Array.isArray(arrL))continue;
+for(var lj=0;lj<arrL.length;lj++){
+var iu=arrL[lj];
+if(iu&&!seenI18n[iu]){seenI18n[iu]=1;bootLeft++;kickGet(iu);}
+}
+}
+}
+}catch(e){}
 csrfPr.then(function(r){
 if(!r||!r.ok)return null;
 return r.clone().json().catch(function(){return null;});
@@ -642,6 +660,137 @@ function resolveSafeChatFilePath(req, avatarUrl, fileName) {
     return { directoryPath, chatFilePath };
 }
 
+const extPreloadCacheByUser = new Map();
+const disabledExtCacheByUser = new Map();
+
+function getDisabledExtensionsSet(userHandle) {
+    const settingsPath = path.join(process.cwd(), 'data', userHandle, 'settings.json');
+    let mtimeMs = 0;
+    try {
+        mtimeMs = fs.statSync(settingsPath).mtimeMs || 0;
+    } catch {
+        return new Set();
+    }
+    const cached = disabledExtCacheByUser.get(userHandle);
+    if (cached && cached.mtimeMs === mtimeMs) {
+        return cached.set;
+    }
+    const disabledSet = new Set();
+    try {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        const list = parsed?.extension_settings?.disabledExtensions;
+        if (Array.isArray(list)) {
+            for (const name of list) {
+                if (typeof name === 'string' && name) disabledSet.add(name);
+            }
+        }
+    } catch { /* ignore */ }
+    disabledExtCacheByUser.set(userHandle, { mtimeMs, set: disabledSet });
+    return disabledSet;
+}
+
+function normalizeExtAssetUrl(extName, assetPath) {
+    if (typeof assetPath !== 'string') return '';
+    const raw = assetPath.trim();
+    if (!raw || raw.startsWith('//') || /^[a-z]+:\/\//i.test(raw)) return '';
+    if (raw.startsWith('/')) return raw;
+    const cleanAsset = raw.replace(/^\.\/+/, '');
+    const encExt = extName.split('/').map(encodeURIComponent).join('/');
+    const encAsset = cleanAsset.split('/').map(encodeURIComponent).join('/');
+    return `/scripts/extensions/${encExt}/${encAsset}`;
+}
+
+function getExtensionPreloadMeta(userHandle = 'default-user') {
+    const h = sanitize(String(userHandle || 'default-user').trim()) || 'default-user';
+    const sysDir = path.join(process.cwd(), 'public', 'scripts', 'extensions');
+    const global3pDir = path.join(sysDir, 'third-party');
+    const user3pDir = path.join(process.cwd(), 'data', h, 'extensions');
+    const disabledSet = getDisabledExtensionsSet(h);
+
+    const sig = [
+        getSafeDirMtime(sysDir),
+        getSafeDirMtime(global3pDir),
+        getSafeDirMtime(user3pDir),
+        disabledSet.size,
+    ].join(':');
+
+    const cached = extPreloadCacheByUser.get(h);
+    if (cached && cached.sig === sig) {
+        return cached;
+    }
+
+    const entries = new Map();
+    const scanDir = (baseDir, prefix) => {
+        if (!baseDir || !fs.existsSync(baseDir)) return;
+        let items;
+        try {
+            items = fs.readdirSync(baseDir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const item of items) {
+            if (!item.isDirectory() && !item.isSymbolicLink()) continue;
+            if (prefix === '' && item.name === 'third-party') continue;
+            if (item.name.startsWith('.')) continue;
+            const extName = prefix ? `${prefix}/${item.name}` : item.name;
+            const extDir = path.join(baseDir, item.name);
+            const manifestPath = path.join(extDir, 'manifest.json');
+            if (!fs.existsSync(manifestPath)) continue;
+            try {
+                const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+                if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) {
+                    entries.set(extName, { manifest, extDir });
+                }
+            } catch { /* ignore */ }
+        }
+    };
+
+    scanDir(sysDir, '');
+    scanDir(global3pDir, 'third-party');
+    scanDir(user3pDir, 'third-party');
+
+    const linkTags = [];
+    const i18nMap = {};
+    const seenUrls = new Set();
+
+    for (const [extName, { manifest, extDir }] of entries) {
+        if (disabledSet.has(extName)) continue;
+        const jsUrl = normalizeExtAssetUrl(extName, manifest.js);
+        if (jsUrl && !seenUrls.has(`js:${jsUrl}`)) {
+            seenUrls.add(`js:${jsUrl}`);
+            linkTags.push(`<link rel="modulepreload" href="${jsUrl}">`);
+        }
+        const cssUrl = normalizeExtAssetUrl(extName, manifest.css);
+        if (cssUrl && !seenUrls.has(`css:${cssUrl}`)) {
+            seenUrls.add(`css:${cssUrl}`);
+            linkTags.push(`<link rel="preload" as="style" href="${cssUrl}">`);
+        }
+        if (manifest.i18n && typeof manifest.i18n === 'object') {
+            for (const [loc, relFile] of Object.entries(manifest.i18n)) {
+                if (typeof relFile !== 'string' || !relFile) continue;
+                const cleanRel = relFile.replace(/^\.\/+/, '');
+                const fullI18nPath = path.join(extDir, cleanRel);
+                if (!fs.existsSync(fullI18nPath)) continue;
+                const i18nUrl = normalizeExtAssetUrl(extName, cleanRel);
+                if (!i18nUrl) continue;
+                const locKey = String(loc).toLowerCase();
+                if (!i18nMap[locKey]) i18nMap[locKey] = [];
+                i18nMap[locKey].push(i18nUrl);
+            }
+        }
+    }
+
+    const result = {
+        sig,
+        linksHtml: linkTags.join('\n'),
+        i18nScriptHtml: Object.keys(i18nMap).length > 0
+            ? `<script>window.__stNsExtI18nMap=${JSON.stringify(i18nMap).replace(/<\//g, '<\\/')};</script>`
+            : '',
+    };
+    extPreloadCacheByUser.set(h, result);
+    return result;
+}
+
 /**
  * 获取或构建预渲染、预压缩的首屏 HTML（按登录账号隔离 CSS 快照）
  */
@@ -661,7 +810,8 @@ function getRenderedHomePage(userHandle = 'default-user') {
 
     const userSnap = loadUserSsrSnapshot(h);
     const snapTs = userSnap?.updatedAt || 0;
-    const cacheKey = `${h}:${cachedIndexStatMtime}:${snapTs}`;
+    const extPreload = getExtensionPreloadMeta(h);
+    const cacheKey = `${h}:${cachedIndexStatMtime}:${snapTs}:${extPreload.sig}`;
     const existingCache = renderedHtmlByUser.get(h);
     if (existingCache && existingCache.key === cacheKey && existingCache.html) {
         return existingCache;
@@ -691,7 +841,7 @@ function getRenderedHomePage(userHandle = 'default-user') {
         }
     }
 
-    headInject += `<style id="st_ns_playlist_boot_css">html[data-st-ns-early-boot-lock="1"] #send_but{opacity:0.42!important;filter:grayscale(0.5);cursor:not-allowed!important;pointer-events:auto!important;}html[data-st-ns-playlist-boot="1"] #bg1{background-image:var(--st-ns-playlist-poster,none)!important;background-color:#000!important;}html[data-st-ns-boot-preview="1"] #chat > .welcomePanel,html[data-st-ns-boot-preview="1"] .welcomePanel,html[data-st-ns-boot-preview="1"] #welcome_message,html[data-st-ns-boot-preview="1"] #right-nav-panel.openDrawer,html[data-st-ns-boot-preview="1"] #chat > .mes:has(.drawer-opener),html[data-st-ns-boot-preview="1"] #chat > .mes[ch_name="Assistant"],html[data-st-ns-boot-preview="1"] #chat > .mes:has(img[src*="st-logo"]){display:none!important;}html[data-st-ns-hide-acu-pet="1"] .acu-desk-pet-layer{display:none!important;}html[data-st-ns-qra="1"] #qr--bar > .qr--buttons:not(.qrq-wrapper-visible):not(.qrq-whitelisted-original),html[data-st-ns-qra="1"] #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-original):not(.qrq-wrapper-visible){display:none!important;}</style>\n${EARLY_BOOT_SCRIPT}\n`;
+    headInject += `<style id="st_ns_playlist_boot_css">html[data-st-ns-early-boot-lock="1"] #send_but{opacity:0.42!important;filter:grayscale(0.5);cursor:not-allowed!important;pointer-events:auto!important;}html[data-st-ns-playlist-boot="1"] #bg1{background-image:var(--st-ns-playlist-poster,none)!important;background-color:#000!important;}html[data-st-ns-boot-preview="1"] #chat > .welcomePanel,html[data-st-ns-boot-preview="1"] .welcomePanel,html[data-st-ns-boot-preview="1"] #welcome_message,html[data-st-ns-boot-preview="1"] #right-nav-panel.openDrawer,html[data-st-ns-boot-preview="1"] #chat > .mes:has(.drawer-opener),html[data-st-ns-boot-preview="1"] #chat > .mes[ch_name="Assistant"],html[data-st-ns-boot-preview="1"] #chat > .mes:has(img[src*="st-logo"]){display:none!important;}html[data-st-ns-hide-acu-pet="1"] .acu-desk-pet-layer{display:none!important;}html[data-st-ns-qra="1"] #qr--bar > .qr--buttons:not(.qrq-wrapper-visible):not(.qrq-whitelisted-original),html[data-st-ns-qra="1"] #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-original):not(.qrq-wrapper-visible){display:none!important;}</style>\n${extPreload.linksHtml ? `${extPreload.linksHtml}\n` : ''}${extPreload.i18nScriptHtml ? `${extPreload.i18nScriptHtml}\n` : ''}${EARLY_BOOT_SCRIPT}\n`;
     html = html.replace('</head>', `${headInject}</head>`);
 
     let gzipBuf = null;
@@ -767,6 +917,10 @@ function staticOptimizerMiddleware(req, res, next) {
             && /\.(?:js|css)$/i.test(reqPath)
             && !reqPath.includes('perf-reports')
             && !reqPath.includes('st-native-smooth/'))
+        || (reqPath.startsWith('/scripts/extensions/')
+            && !reqPath.endsWith('/manifest.json')
+            && !reqPath.includes('st-native-smooth/')
+            && /\.(?:js|css|json)$/i.test(reqPath))
         || (reqPath.startsWith('/scripts/templates/') && reqPath.endsWith('.html'))
     ) {
         cacheControlValue = 'public, max-age=300, stale-while-revalidate=1800';

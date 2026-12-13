@@ -1321,10 +1321,15 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
 
     const origFetch = window.fetch.bind(window);
     window.fetch = async function stNsStreamResumeFetch(input, init = {}) {
-        const url = typeof input === 'string' ? input : (input?.url || '');
         const method = String(init?.method || input?.method || 'GET').toUpperCase();
-
-        if (method === 'POST' && url.includes('/api/backends/chat-completions/generate')) {
+        if (method !== 'POST') {
+            return origFetch(input, init);
+        }
+        const url = typeof input === 'string' ? input : (input?.url || '');
+        if (!url.includes('/api/backends/chat-completions/generate')) {
+            return origFetch(input, init);
+        }
+        if (true) {
             const settings = getSettings();
             const isKeepAlive = Boolean(settings?.keepAliveGen || settings?.v2StreamResume);
             if (isKeepAlive && !lastGenStart.dryRun && typeof init?.body === 'string') {
@@ -1605,16 +1610,25 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
     });
 
     syncActionButtonsByFsm();
-    connectGlobalEvents();
-    // 初始若宿主未处于加载且已有聊天则向后端核对状态后再决定进入 IDLE 或 OBSERVER_STREAMING
-    setTimeout(() => {
-        if (fsm.state === 'LOADING' && !isHostChatLoading()) {
-            const ctx = getActiveChatContext();
-            if (ctx?.rawChatKey && ((Array.isArray(chat) && chat.length > 0) || document.querySelectorAll('#chat > .mes').length > 0)) {
-                finishLoadingAndReconcile();
+    let networkStarted = false;
+    const startStreamResumeNetwork = () => {
+        if (networkStarted) return;
+        networkStarted = true;
+        connectGlobalEvents();
+        // 初始若宿主未处于加载且已有聊天则向后端核对状态后再决定进入 IDLE 或 OBSERVER_STREAMING
+        setTimeout(() => {
+            if (fsm.state === 'LOADING' && !isHostChatLoading()) {
+                const ctx = getActiveChatContext();
+                if (ctx?.rawChatKey && ((Array.isArray(chat) && chat.length > 0) || document.querySelectorAll('#chat > .mes').length > 0)) {
+                    finishLoadingAndReconcile();
+                }
             }
-        }
-    }, 400);
+        }, 400);
+    };
+    globalThis.__stNsStartStreamResumeNetwork = startStreamResumeNetwork;
+    if (!hooks?.deferNetworkUntilAppReady) {
+        startStreamResumeNetwork();
+    }
 
     return {
         syncCurrentChatState: () => reconcileWithServer(fsm.chatEpoch),
