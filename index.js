@@ -4039,11 +4039,9 @@ function renderSettingsUi() {
         const repoRaw = String(settings.serverRepoUrl || '').trim().replace(/['"`$\\]/g, '');
         const repoArgSh = repoRaw ? ` --repo '${repoRaw}'` : '';
         const repoArgPs = repoRaw ? ` -Repo '${repoRaw}'` : '';
-        // 自动定位前端已安装的 install-server 脚本，若未随前端带出则在 $HOME 搜索 SillyTavern 并克隆
-        const shCmd = repoRaw
-            ? `s=$(find . "$HOME" -maxdepth 6 -path "*/st-native-smooth/scripts/install-server.sh" 2>/dev/null | head -n1); if [ -n "$s" ]; then bash "$s"${repoArgSh}; else echo "未找到本地安装脚本，请先检查前端目录或手动 clone 到 plugins/st-native-smooth-server"; fi`
-            : `s=$(find . "$HOME" -maxdepth 6 -path "*/st-native-smooth/scripts/install-server.sh" 2>/dev/null | head -n1); if [ -n "$s" ]; then bash "$s"; else echo "未找到 install-server.sh，请先在 SillyTavern 安装前端扩展"; fi`;
-        const psCmd = `$s = Get-ChildItem -Path (Get-Location),$HOME -Filter "install-server.ps1" -Recurse -Depth 6 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($s) { powershell -ExecutionPolicy Bypass -File $s${repoArgPs} } else { Write-Warning "未找到 install-server.ps1，请先在 SillyTavern 安装前端扩展" }`;
+        // 自动定位前端已安装的 install-server 脚本（SillyTavern 扩展目录距 $HOME 通常有 8~9 层深度，需 maxdepth 10）
+        const shCmd = `s=$(find . "$HOME" -maxdepth 10 -not -path "*/node_modules/*" -path "*/st-native-smooth/scripts/install-server.sh" 2>/dev/null | head -n1); if [ -n "$s" ]; then bash "$s"${repoArgSh}; else echo "未找到 install-server.sh，请先在 SillyTavern 安装前端扩展"; fi`;
+        const psCmd = `$s = Get-ChildItem -Path (Get-Location),$HOME -Filter "install-server.ps1" -Recurse -Depth 10 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($s) { powershell -ExecutionPolicy Bypass -File $s${repoArgPs} } else { Write-Warning "未找到 install-server.ps1，请先在 SillyTavern 安装前端扩展" }`;
         return { shCmd, psCmd };
     };
 
