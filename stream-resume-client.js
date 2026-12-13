@@ -41,6 +41,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         lockedSaveChatKey: '',
         observerStopConfirmUntil: 0,
         recoverStopConfirmUntil: 0,
+        observerDisconnected: false,
         recoverTimer: null,
         recoverStartedAt: 0,
         persistFallbackTimer: null,
@@ -273,14 +274,25 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         return fsm.state === 'RECOVERING' && Boolean(attachedStream?.es && attachedStream.es.readyState === 1);
     }
 
+    function isObserverStreamWaiting() {
+        return fsm.state === 'OBSERVER_STREAMING'
+            && fsm.observerDisconnected
+            && !(attachedStream?.es && attachedStream.es.readyState === 1);
+    }
+
     function syncActionButtonsByFsm() {
         isSyncingButtons = true;
         try {
             setAttrIfDiff(document.documentElement, 'data-st-ns-fsm-state', fsm.state);
             if (fsm.state === 'RECOVERING') {
                 setAttrIfDiff(document.documentElement, 'data-st-ns-recover-phase', isRecoverStreamAttached() ? 'attached' : 'waiting');
+                removeAttrIfHas(document.documentElement, 'data-st-ns-observer-phase');
+            } else if (fsm.state === 'OBSERVER_STREAMING') {
+                setAttrIfDiff(document.documentElement, 'data-st-ns-observer-phase', isObserverStreamWaiting() ? 'waiting' : 'attached');
+                removeAttrIfHas(document.documentElement, 'data-st-ns-recover-phase');
             } else {
                 removeAttrIfHas(document.documentElement, 'data-st-ns-recover-phase');
+                removeAttrIfHas(document.documentElement, 'data-st-ns-observer-phase');
             }
             const sendBtn = document.getElementById('send_but');
             const stopBtn = document.getElementById('mes_stop');
@@ -340,7 +352,13 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                                 : '后端断连等待中，3 秒内连点两次可中止恢复并同步聊天',
                         );
                     } else if (fsm.state === 'OBSERVER_STREAMING') {
-                        setAttrIfDiff(stopBtn, 'title', '另一端正在生成中，3 秒内连点两次可强制停止并保留已生成正文');
+                        setAttrIfDiff(
+                            stopBtn,
+                            'title',
+                            isObserverStreamWaiting()
+                                ? '后端断连等待中，3 秒内连点两次可强制停止并保留已生成正文'
+                                : '另一端正在生成中，3 秒内连点两次可强制停止并保留已生成正文',
+                        );
                     } else {
                         setAttrIfDiff(stopBtn, 'title', '停止当前生成');
                     }
@@ -378,6 +396,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.lockedSaveChatKey = '';
         fsm.observerStopConfirmUntil = 0;
         fsm.recoverStopConfirmUntil = 0;
+        fsm.observerDisconnected = false;
         const ctx = getActiveChatContext();
         fsm.chatKey = ctx?.chatKey || '';
         fsm.rawChatKey = ctx?.rawChatKey || '';
@@ -399,6 +418,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.lockedSaveChatKey = '';
         fsm.observerStopConfirmUntil = 0;
         fsm.recoverStopConfirmUntil = 0;
+        fsm.observerDisconnected = false;
         snapshotChatJobIdsSeen();
         try { activateSendButtons(); } catch { /* ignore */ }
         syncActionButtonsByFsm();
@@ -422,6 +442,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.lockedSaveChatKey = '';
         fsm.observerStopConfirmUntil = 0;
         fsm.recoverStopConfirmUntil = 0;
+        fsm.observerDisconnected = false;
         syncActionButtonsByFsm();
     }
 
@@ -439,6 +460,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.recoverStartedAt = Date.now();
         fsm.observerStopConfirmUntil = 0;
         fsm.recoverStopConfirmUntil = 0;
+        fsm.observerDisconnected = false;
         try { deactivateSendButtons(); } catch { /* ignore */ }
         syncActionButtonsByFsm();
         console.warn('[st-native-smooth/fsm] -> RECOVERING:', reason, 'job=', fsm.activeJobId, 'lockKey=', lockKey);
@@ -480,6 +502,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.lockedSaveChatKey = ctx.rawChatKey;
         fsm.observerStopConfirmUntil = 0;
         fsm.recoverStopConfirmUntil = 0;
+        fsm.observerDisconnected = false;
         try { deactivateSendButtons(); } catch { /* ignore */ }
         syncActionButtonsByFsm();
         attachToRunningJobStream(jobSnap, myEpoch, false);
@@ -689,6 +712,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         es.onopen = () => {
             if (myEpoch !== fsm.chatEpoch) return;
             fsm.recoverStopConfirmUntil = 0;
+            fsm.observerDisconnected = false;
             syncActionButtonsByFsm();
         };
 
@@ -738,9 +762,13 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                 closeAttachedStream(false);
                 return;
             }
+            if (fsm.state === 'OBSERVER_STREAMING') {
+                fsm.observerDisconnected = true;
+            }
             if (es.readyState === EventSource.CLOSED) {
                 sseToken = '';
                 closeAttachedStream(false);
+                syncActionButtonsByFsm();
                 if (!fsm.authFailed) {
                     scheduleReconcile(myEpoch, 1500);
                 }
@@ -1043,7 +1071,11 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             if (timeoutId) clearTimeout(timeoutId);
             if (fromLoading && expectedEpoch === fsm.chatEpoch && fsm.state === 'LOADING') {
                 enterIdle(false);
-            } else if (fsm.state === 'RECOVERING' && expectedEpoch === fsm.chatEpoch) {
+            } else if ((fsm.state === 'RECOVERING' || fsm.state === 'OBSERVER_STREAMING') && expectedEpoch === fsm.chatEpoch) {
+                if (fsm.state === 'OBSERVER_STREAMING') {
+                    fsm.observerDisconnected = true;
+                    syncActionButtonsByFsm();
+                }
                 scheduleReconcile(expectedEpoch, 1500);
             }
         }
