@@ -2,24 +2,39 @@ import { extension_settings } from '../../../extensions.js';
 import { eventSource, event_types } from '../../../events.js';
 import { power_user } from '../../../power-user.js';
 import { saveSettingsDebounced, showMoreMessages, chat, chat_metadata, characters, this_chid, printMessages, getCurrentChatId, getRequestHeaders, selectCharacterById, openCharacterChat } from '../../../../script.js';
+import { selected_group, openGroupById } from '../../../group-chats.js';
 import { background_settings } from '../../../backgrounds.js';
 import { getActiveLoaderHandles } from '../../../action-loader.js';
+import { installStreamResumeClient } from './stream-resume-client.js';
 
 const EXTENSION_NAME = 'st-native-smooth';
 const TAIL_CACHE_DB = 'st_native_smooth_cache';
 const TAIL_CACHE_STORE = 'chat_tails';
 const CDN_CACHE_STORE = 'cdn_resources';
 const TAIL_CACHE_COUNT = 5;
-const LAST_TAIL_LS_KEY = 'st_ns_last_tail_v1';
-const LAST_ACTIVE_CHAT_KEY = 'st_ns_last_active_chat_v1';
-const LAST_CHAT_DOM_KEY = 'st_ns_last_chat_dom_v1';
-const BG_POSTER_LS_KEY = 'st_ns_bg_poster_v1';
-const PLAYLIST_ACTIVE_LS_KEY = 'st_ns_playlist_active_v1';
-const PLAYLIST_POSTER_LS_KEY = 'st_ns_playlist_poster_v1';
-const VIDEO_RESUME_TIME_LS_KEY = 'st_ns_video_resume_time_v1';
-const VIDEO_RESUME_PATH_LS_KEY = 'st_ns_video_resume_path_v1';
-const VIDEO_RESUME_NAME_LS_KEY = 'st_ns_video_resume_name_v1';
-const VIDEO_PROGRESS_MAP_LS_KEY = 'st_ns_video_progress_map_v1';
+const USER_SCOPE_ID = (() => {
+    try {
+        const m = document.cookie.match(/(?:^|;\s*)st_ns_uid=([^;]+)/);
+        if (m && m[1]) return decodeURIComponent(m[1]);
+    } catch { /* ignore */ }
+    return 'default-user';
+})();
+const withUserScope = (k) => `${k}::${USER_SCOPE_ID}`;
+
+const LAST_TAIL_LS_KEY = withUserScope('st_ns_last_tail_v1');
+const LAST_ACTIVE_CHAT_KEY = withUserScope('st_ns_last_active_chat_v1');
+const LAST_CHAT_DOM_KEY = withUserScope('st_ns_last_chat_dom_v1');
+const BG_POSTER_LS_KEY = withUserScope('st_ns_bg_poster_v1');
+const PLAYLIST_ACTIVE_LS_KEY = withUserScope('st_ns_playlist_active_v1');
+const PLAYLIST_POSTER_LS_KEY = withUserScope('st_ns_playlist_poster_v1');
+const PLAYLIST_POSTER_PATH_LS_KEY = withUserScope('st_ns_playlist_poster_path_v1');
+const VIDEO_RESUME_TIME_LS_KEY = withUserScope('st_ns_video_resume_time_v1');
+const VIDEO_RESUME_PATH_LS_KEY = withUserScope('st_ns_video_resume_path_v1');
+const VIDEO_RESUME_NAME_LS_KEY = withUserScope('st_ns_video_resume_name_v1');
+const VIDEO_PROGRESS_MAP_LS_KEY = withUserScope('st_ns_video_progress_map_v1');
+const DISABLE_EARLY_PREVIEW_LS_KEY = withUserScope('st_ns_disable_early_preview_v1');
+const HIDE_ACU_PET_LS_KEY = withUserScope('st_ns_hide_acu_desk_pet_v1');
+const QRA_ENABLED_LS_KEY = withUserScope('st_ns_qra_enabled_v1');
 const FAVORITE_PLAYLIST_ID = 'pl_favorites';
 const TEMP_PLAYLIST_ID = 'pl_default';
 
@@ -89,9 +104,14 @@ function setConsoleListenEnabled(enabled) {
 try {
     if (localStorage.getItem(PLAYLIST_ACTIVE_LS_KEY) === '1') {
         const bootPoster = localStorage.getItem(PLAYLIST_POSTER_LS_KEY) || '';
-        if (bootPoster) {
+        const bootPosterPath = localStorage.getItem(PLAYLIST_POSTER_PATH_LS_KEY) || '';
+        const resumePath = localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || '';
+        if (bootPoster && (!resumePath || bootPosterPath === resumePath)) {
             document.documentElement.dataset.stNsPlaylistBoot = '1';
             document.documentElement.style.setProperty('--st-ns-playlist-poster', `url("${bootPoster}")`);
+        } else if (bootPoster && resumePath && bootPosterPath !== resumePath) {
+            localStorage.removeItem(PLAYLIST_POSTER_LS_KEY);
+            localStorage.removeItem(PLAYLIST_POSTER_PATH_LS_KEY);
         }
     }
 } catch { /* ignore */ }
@@ -142,7 +162,7 @@ function saveLastTailLocal(key, value) {
         }
     } catch { /* ignore */ }
 }
-const CSS_SNAPSHOT_KEY = 'st_native_smooth_css_snapshot_v1';
+const CSS_SNAPSHOT_KEY = withUserScope('st_native_smooth_css_snapshot_v1');
 const CSS_SNAPSHOT_IDB_KEY = '__css_snapshot_v1__';
 const CSS_SNAPSHOT_MAX_BYTES = 420 * 1024; // 同步快照上限 420KB，确保完整装下 7 个现代化界面样式表 + 主题变量
 const CSS_SNAPSHOT_IDB_MAX_BYTES = 1536 * 1024;
@@ -210,6 +230,11 @@ const DEFAULT_SETTINGS = {
     smbOrder: 'sequence',
     smbCacheMode: 'preload', // 'off' | 'current' | 'preload'
     smbCacheMaxMB: 1024,
+    videoMaxKBps: 1536,
+    videoGenMaxKBps: 512,
+    videoSlowThresholdKBps: 100,
+    videoSlowDurationSec: 5,
+    pausePrefetchDuringGen: true,
     backgroundPrewarmCache: true,
     cssSnapshot: true,
     cdnLocalCache: true,
@@ -223,6 +248,10 @@ const DEFAULT_SETTINGS = {
     blurMode: 'smart', // 'smart' | 'off' | 'native'
     snappyUi: true,
     thScriptStagger: true,
+    keepAliveGen: true,
+    v2StreamResume: true,
+    v2ExplicitOnly: false,
+    v2RelayDomains: '',
 };
 
 let settings = { ...DEFAULT_SETTINGS };
@@ -318,7 +347,51 @@ function getActivePlaylistObj() {
 function getSourceTypeBadge(sourceType) {
     if (sourceType === 'local') return '本地';
     if (sourceType === 'web') return '网络';
+    if (sourceType === 'gallery_blob' || sourceType === 'fs_handle') return '相册';
     return 'SMB';
+}
+
+const galleryBlobUrlMap = new Map();
+const FS_HANDLE_DB_NAME = 'st_ns_fs_handles_v1';
+function openFsHandleDb() {
+    return new Promise((resolve, reject) => {
+        try {
+            const req = indexedDB.open(FS_HANDLE_DB_NAME, 1);
+            req.onupgradeneeded = () => {
+                if (!req.result.objectStoreNames.contains('handles')) {
+                    req.result.createObjectStore('handles');
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        } catch (err) {
+            reject(err);
+        }
+    });
+}
+async function saveFsHandle(key, handle) {
+    try {
+        const db = await openFsHandleDb();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction('handles', 'readwrite');
+            tx.objectStore('handles').put(handle, key);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    } catch { /* ignore */ }
+}
+async function loadFsHandle(key) {
+    try {
+        const db = await openFsHandleDb();
+        return await new Promise((resolve) => {
+            const tx = db.transaction('handles', 'readonly');
+            const req = tx.objectStore('handles').get(key);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+        });
+    } catch {
+        return null;
+    }
 }
 
 function getVideoProgressMap() {
@@ -717,6 +790,17 @@ function installInstantLastFloor() {
         stickToBottom = true;
         snapToBottom();
 
+        const abortStickOnGesture = () => {
+            stopSticking();
+        };
+        chatEl.addEventListener('wheel', abortStickOnGesture, { passive: true, once: true });
+        chatEl.addEventListener('touchmove', abortStickOnGesture, { passive: true, once: true });
+        chatEl.addEventListener('pointerdown', (ev) => {
+            if (ev && typeof ev.offsetX === 'number' && chatEl.clientWidth > 0 && ev.offsetX >= chatEl.clientWidth - 22) {
+                stopSticking();
+            }
+        }, { passive: true, once: true });
+
         // 监听最后两楼在异步注入数据库卡片 / iframe / 图片后的高度撑开，自动贴紧最底部
         if (typeof ResizeObserver === 'function') {
             lastMesObserver = new ResizeObserver(() => {
@@ -852,12 +936,25 @@ function installInstantLastFloor() {
     };
 
     // 向上滑动接近顶部时自动无感加载历史消息（rAF 合并，先判 scrollTop 再读 scrollHeight，避免滚动中强制回流）
+    let swipeGuardUntil = 0;
+    let swipeWasNearBottom = false;
+    let swipeAnchorMesId = null;
+    let swipeAnchorOffset = 0;
+    let swipeEndTimer = 0;
+
+    const clearSwipeGuardClass = () => {
+        clearTimeout(swipeEndTimer);
+        swipeEndTimer = 0;
+        document.body.classList.remove('st-ns-swiping');
+    };
+
     const maybeAutoLoadOlder = async () => {
         if (!settings.enabled || !settings.autoLoadOnScroll) return;
         if (pendingFullLoad) return;
         if (!chatEl || autoLoadInFlight || inFlight) return;
-        // 编辑楼层期间禁止自动加载历史消息，防止因编辑框高度缩水导致 scrollTop 跌入顶部阈值而连环加载并跳到上方楼层
+        // 编辑楼层或 Swipe 切换楼层期间禁止自动加载历史消息，防止高度突变导致 scrollTop 跌入顶部阈值而连环加载并跳到上方楼层
         if (chatEl.querySelector('.edit_textarea, .reasoning_edit_textarea')) return;
+        if (document.body.dataset.swiping === 'true' || document.body.classList.contains('st-ns-swiping') || performance.now() < swipeGuardUntil) return;
         const now = performance.now();
         if (now - lastAutoLoadAt < 250) return;
         if (chatEl.scrollTop > 480) return;
@@ -900,13 +997,63 @@ function installInstantLastFloor() {
         }
     };
 
+    const onSwipeClickCapture = (e) => {
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const btn = target.closest('.swipe_right, .swipe_left');
+        if (!btn || !chatEl) return;
+        const mesEl = btn.closest('.mes');
+        swipeGuardUntil = performance.now() + 1400;
+        document.body.classList.add('st-ns-swiping');
+        clearTimeout(swipeEndTimer);
+        swipeEndTimer = window.setTimeout(clearSwipeGuardClass, 1400);
+
+        const distFromBottom = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight;
+        swipeWasNearBottom = distFromBottom < 360;
+        swipeAnchorMesId = mesEl?.getAttribute('mesid') ?? null;
+        if (mesEl) {
+            swipeAnchorOffset = mesEl.getBoundingClientRect().top - chatEl.getBoundingClientRect().top;
+        }
+    };
+
+    const restoreSwipeScrollPosition = () => {
+        if (!chatEl) return;
+        if (swipeWasNearBottom) {
+            chatEl.scrollTop = chatEl.scrollHeight - chatEl.clientHeight;
+        } else if (swipeAnchorMesId !== null) {
+            const mesEl = chatEl.querySelector(`.mes[mesid="${CSS.escape(String(swipeAnchorMesId))}"]`);
+            if (mesEl) {
+                const curOffset = mesEl.getBoundingClientRect().top - chatEl.getBoundingClientRect().top;
+                const delta = curOffset - swipeAnchorOffset;
+                if (Math.abs(delta) > 40) {
+                    chatEl.scrollTop += delta;
+                }
+            }
+        }
+    };
+
+    const onMessageSwipedGuard = () => {
+        if (performance.now() > swipeGuardUntil + 400) return;
+        swipeGuardUntil = performance.now() + 350;
+        requestAnimationFrame(() => {
+            restoreSwipeScrollPosition();
+            window.setTimeout(() => {
+                restoreSwipeScrollPosition();
+                clearSwipeGuardClass();
+            }, 90);
+        });
+    };
+
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.SETTINGS_LOADED, applySmartTruncation);
+    eventSource.on(event_types.MESSAGE_SWIPED, onMessageSwipedGuard);
     chatEl?.addEventListener('click', onShowMoreClickCapture, { capture: true });
+    chatEl?.addEventListener('click', onSwipeClickCapture, { capture: true });
     chatEl?.addEventListener('scroll', onChatScrollMark, { passive: true });
     chatEl?.addEventListener('wheel', onUserInteract, { passive: true });
     chatEl?.addEventListener('touchstart', onUserInteract, { passive: true });
     document.addEventListener('pointerdown', onPointerMark, { capture: true, passive: true });
+    document.addEventListener('touchmove', onPointerMark, { capture: true, passive: true });
 
     // 如果插件加载时聊天已经存在，也触发一次回填检查
     if (document.getElementById('show_more_messages')) {
@@ -916,14 +1063,18 @@ function installInstantLastFloor() {
     return () => {
         backfillToken++;
         stopSticking();
+        clearSwipeGuardClass();
         if (autoLoadCheckRaf) cancelAnimationFrame(autoLoadCheckRaf);
         eventSource.removeListener(event_types.CHAT_CHANGED, onChatChanged);
         eventSource.removeListener(event_types.SETTINGS_LOADED, applySmartTruncation);
+        eventSource.removeListener(event_types.MESSAGE_SWIPED, onMessageSwipedGuard);
         chatEl?.removeEventListener('click', onShowMoreClickCapture, { capture: true });
+        chatEl?.removeEventListener('click', onSwipeClickCapture, { capture: true });
         chatEl?.removeEventListener('scroll', onChatScrollMark);
         chatEl?.removeEventListener('wheel', onUserInteract);
         chatEl?.removeEventListener('touchstart', onUserInteract);
         document.removeEventListener('pointerdown', onPointerMark, { capture: true });
+        document.removeEventListener('touchmove', onPointerMark, { capture: true });
     };
 }
 
@@ -1043,8 +1194,20 @@ function countRealModernStyles() {
     return count;
 }
 
+function hasRealModernCoreStyleLoaded() {
+    const headStyles = document.head?.querySelectorAll('style') || [];
+    for (const node of headStyles) {
+        if (node.id === 'st_ns_css_snapshot' || node.id === 'st_ns_ssr_css' || node.id === 'st_ns_ssr_lock') continue;
+        const css = readStyleNodeCss(node);
+        if (css.includes('th-modern-') && (css.includes('#nonQRFormItems') || css.includes('#send_form'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function hasRealModernStyleLoaded() {
-    return countRealModernStyles() >= 6;
+    return countRealModernStyles() >= 6 && hasRealModernCoreStyleLoaded();
 }
 
 function expectsModernStyleFromSnapshot() {
@@ -1097,7 +1260,7 @@ function captureCssSnapshot() {
         }
 
         const varMap = new Map();
-        for (const targetStyle of [document.documentElement?.style, document.body?.style]) {
+        for (const targetStyle of [document.documentElement?.style, document.body?.style, document.getElementById('chat')?.style]) {
             if (!targetStyle) continue;
             for (let i = 0; i < targetStyle.length; i++) {
                 const prop = targetStyle[i];
@@ -1126,37 +1289,61 @@ function captureCssSnapshot() {
             ...(document.body?.querySelectorAll(':scope > style') || []),
         ];
         // 仅采集首屏可见框架（顶栏/聊天区/输入区/现代化主骨架/主题变量），将 SSR CSS 控制在 ~220KB 以内
+        const modernCoreFirst = [];
         const modernFirst = [];
         const prioritized = [];
+        const nytwLast = [];
         for (const node of styleNodes) {
-            if (node.id === 'st_ns_css_snapshot' || node.id === 'st_ns_ssr_css') continue;
+            if (node.id === 'st_ns_css_snapshot' || node.id === 'st_ns_ssr_css' || node.id === 'st_ns_ssr_lock') continue;
             const rawCss = readStyleNodeCss(node);
             if (!rawCss.trim()) continue;
-            if (rawCss.length > 8192 && rawCss.includes('@font-face')) continue;
+            if (rawCss.length > 64 * 1024 && rawCss.includes('data:font/')) continue;
             if (isNonCriticalDrawerCss(rawCss, node.id || '')) continue;
+            const isNytw = String(node.id || '').startsWith('nytw');
             const isModern = rawCss.includes('th-modern-');
-            if (!isModern && rawCss.length > 80 * 1024) continue;
-            if (isModern) {
-                modernFirst.push(rawCss);
-            } else if (rawCss.includes('#top-settings-holder') || rawCss.includes('#send_form') || rawCss.includes('--SmartTheme') || rawCss.includes('#chat')) {
+            if (!isModern && !isNytw && rawCss.length > 80 * 1024) continue;
+            if (isNytw) {
+                nytwLast.push(rawCss);
+            } else if (isModern) {
+                if (rawCss.includes('#nonQRFormItems') || rawCss.includes('#send_form') || rawCss.includes('#chat') || rawCss.includes('#top-settings-holder')) {
+                    modernCoreFirst.push(rawCss);
+                } else {
+                    modernFirst.push(rawCss);
+                }
+            } else if (
+                rawCss.includes('#top-settings-holder')
+                || rawCss.includes('#send_form')
+                || rawCss.includes('#sheld')
+                || rawCss.includes('--SmartTheme')
+                || rawCss.includes('#chat')
+                || rawCss.includes('.mes_text')
+                || rawCss.includes('.mes')
+                || rawCss.includes('font-family')
+                || rawCss.includes('mesid')
+                || rawCss.includes('nytw')
+            ) {
                 prioritized.push(rawCss);
             }
         }
         const styleLimit = 320 * 1024;
-        for (const rawCss of [...modernFirst, ...prioritized]) {
+        const nytwMinified = nytwLast.map(minifyCssSnippet).filter(Boolean);
+        const nytwReserve = Math.max(24 * 1024, nytwMinified.reduce((acc, s) => acc + s.length, 0));
+        const baseLimit = Math.max(0, styleLimit - Math.min(nytwReserve, 48 * 1024));
+        for (const rawCss of [...modernCoreFirst, ...modernFirst, ...prioritized]) {
             const css = minifyCssSnippet(rawCss);
+            if (!css || totalLen + css.length > baseLimit) continue;
+            styleParts.push(css);
+            totalLen += css.length;
+        }
+        for (const css of nytwMinified) {
             if (!css || totalLen + css.length > styleLimit) continue;
             styleParts.push(css);
             totalLen += css.length;
         }
 
-        // 真实样式全部采集完毕后再延迟移除早鸟/SSR临时节点，避免现代化界面重插样式瞬间闪烁回退
+        // 仅清理前端临时快照；保留 #st_ns_ssr_css 在 <head> 顶部作为持久兜底（优先级低于后加载的 #custom-style 与主题样式），
+        // 避免启动期主题/扩展二次重插 <style> 时输入框短暂回退成原生样式；仅在主题/设置变更后移除旧 SSR 节点。
         document.getElementById('st_ns_css_snapshot')?.remove();
-        setTimeout(() => {
-            if (hasRealModernStyleLoaded()) {
-                document.getElementById('st_ns_ssr_css')?.remove();
-            }
-        }, 2500);
 
         const rootVarsCss = varLines.join('');
         const stylesCss = styleParts.join('\n');
@@ -1237,14 +1424,99 @@ function installCssSnapshotLifecycle() {
         if (bootMetrics.appReadyMs === null) {
             bootMetrics.appReadyMs = Math.round(performance.now());
         }
-        // 等前端助手/主题在 APP_READY 后完成样式注入，再清理临时快照并更新本地缓存
-        scheduleCapture(1500);
+        // 等所有扩展启动完毕并注入最终样式后（APP_READY + 3.5s，且若开启了现代化界面需等真实样式全部就绪）再释放启动样式锁与滚动防跳锁
+        const releaseBootLocksSafely = () => {
+            try { globalThis.__stNsReleaseSsrLock?.(); } catch { /* ignore */ }
+            try { globalThis.__stNsReleaseBootPin?.(); } catch { /* ignore */ }
+        };
+        window.setTimeout(() => {
+            if (!expectsModernStyleFromSnapshot() || hasRealModernStyleLoaded()) {
+                releaseBootLocksSafely();
+                return;
+            }
+            const waitStart = Date.now();
+            const waitTimer = window.setInterval(() => {
+                const elapsed = Date.now() - waitStart;
+                const realCount = countRealModernStyles();
+                // 若 2.5s 后连 1 个真实 th-modern 样式块都未出现（例如用户已禁用/卸载现代化界面），提早释放锁避免干等 15s
+                const likelyDisabled = elapsed >= 2500 && realCount === 0;
+                if (hasRealModernStyleLoaded() || likelyDisabled || elapsed >= 15000) {
+                    clearInterval(waitTimer);
+                    window.setTimeout(releaseBootLocksSafely, 250);
+                }
+            }, 200);
+        }, 3500);
+        scheduleCapture(4500);
+        window.setTimeout(() => scheduleCapture(200), 7500);
     });
 
     eventSource.on(event_types.CHAT_CHANGED, () => {
         if (bootMetrics.firstChatMs === null) {
             bootMetrics.firstChatMs = Math.round(performance.now());
-            scheduleCapture(4500);
+        }
+        scheduleCapture(5500);
+    });
+
+    // 监听主题、自定义 CSS 与设置更新，自动重新采集样式快照（无需手动清除）
+    if (event_types.SETTINGS_UPDATED) {
+        eventSource.on(event_types.SETTINGS_UPDATED, () => {
+            scheduleCapture(1000);
+        });
+    }
+    const attachCustomStyleObserver = () => {
+        const customEl = document.getElementById('custom-style');
+        if (!customEl || customEl.dataset.stNsObserved === '1') return;
+        customEl.dataset.stNsObserved = '1';
+        const styleObs = new MutationObserver(() => {
+            if (globalThis.__stNsSsrLockReleased && (!expectsModernStyleFromSnapshot() || hasRealModernStyleLoaded())) {
+                document.getElementById('st_ns_ssr_css')?.remove();
+            }
+            scheduleCapture(1000);
+        });
+        styleObs.observe(customEl, { childList: true, characterData: true, subtree: true });
+    };
+    attachCustomStyleObserver();
+    eventSource.once(event_types.APP_READY, () => {
+        attachCustomStyleObserver();
+        const rootObs = new MutationObserver(() => scheduleCapture(1200));
+        rootObs.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+        const chatElForVars = document.getElementById('chat');
+        if (chatElForVars) {
+            rootObs.observe(chatElForVars, { attributes: true, attributeFilter: ['style'] });
+        }
+        if (document.head) {
+            const headObs = new MutationObserver((mutations) => {
+                for (const m of mutations) {
+                    const targetId = String(m.target?.id || '');
+                    if (m.target?.tagName === 'STYLE' && !targetId.startsWith('st_ns_')) {
+                        scheduleCapture(1200);
+                        return;
+                    }
+                    for (const node of m.addedNodes) {
+                        if (node?.tagName === 'STYLE' && !String(node.id || '').startsWith('st_ns_')) {
+                            scheduleCapture(1200);
+                            return;
+                        }
+                    }
+                }
+            });
+            headObs.observe(document.head, { childList: true, subtree: true, characterData: true });
+        }
+        if (document.head) {
+            const headStyleObs = new MutationObserver((muts) => {
+                for (const m of muts) {
+                    const t = m.target;
+                    const el = t?.nodeType === 1 ? t : t?.parentElement;
+                    if (el && (el.id === 'st_ns_ssr_css' || el.id === 'st_ns_css_snapshot' || el.id === 'st_ns_playlist_boot_css')) continue;
+                    const touchedStyle = (el?.tagName === 'STYLE')
+                        || Array.from(m.addedNodes || []).some((n) => n?.tagName === 'STYLE' && !String(n.id || '').startsWith('st_ns_'));
+                    if (touchedStyle) {
+                        scheduleCapture(2000);
+                        break;
+                    }
+                }
+            });
+            headStyleObs.observe(document.head, { childList: true, characterData: true, subtree: true });
         }
     });
 
@@ -1392,9 +1664,31 @@ async function idbSetTail(key, value) {
     }
 }
 
+async function idbDeleteTail(key) {
+    if (!key) return;
+    tailMemCache.delete(key);
+    try {
+        const raw = localStorage.getItem(LAST_TAIL_LS_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed?.key === key) localStorage.removeItem(LAST_TAIL_LS_KEY);
+        }
+    } catch { /* ignore */ }
+    try {
+        const db = await openTailCacheDb();
+        await new Promise((resolve) => {
+            const tx = db.transaction(TAIL_CACHE_STORE, 'readwrite');
+            const store = tx.objectStore(TAIL_CACHE_STORE);
+            const req = store.delete(key);
+            req.onsuccess = () => resolve();
+            req.onerror = () => resolve();
+        });
+    } catch { /* ignore */ }
+}
+
 function getTailCacheKey(avatarUrl, fileName) {
     const cleanFile = String(fileName || '').replace(/\.jsonl$/i, '');
-    return `${avatarUrl || ''}::${cleanFile}`;
+    return `${USER_SCOPE_ID}::${avatarUrl || ''}::${cleanFile}`;
 }
 
 // === CDN 本地持久化缓存（拦截 fetch 与动态 script/link，命中后直接本地返回） ===
@@ -2033,6 +2327,129 @@ function installTailCacheInstantLoad() {
     globalThis.__stNsTailFetchInstalled = true;
 
     const origFetch = globalThis.fetch.bind(globalThis);
+    let activeChatGetInFlight = 0;
+    let tailOnlyCorruptedKey = '';
+    globalThis.__stNsIsChatLoading = () => Boolean(
+        pendingFullLoad
+        || activeChatGetInFlight > 0
+        || (globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]')),
+    );
+
+    // 专用绕过尾楼缓存安全重载：直连服务端拉取完整 .jsonl，兼容单聊/群聊，保留输入草稿与非底部阅读位置
+    globalThis.__stNsReloadCurrentChatFromServer = async (checkStillValidFn = null) => {
+        const isGroup = Boolean(selected_group);
+        const curFile = getCurrentChatId?.() || '';
+        const ch = (!isGroup && typeof this_chid !== 'undefined') ? characters?.[this_chid] : null;
+        if (!curFile || (!isGroup && !ch?.avatar)) return false;
+
+        // 快照保留用户输入草稿与阅读滚动位置
+        const ta = document.getElementById('send_textarea');
+        const draftVal = ta ? ta.value : '';
+        const draftStart = ta ? ta.selectionStart : null;
+        const draftEnd = ta ? ta.selectionEnd : null;
+        const chatEl = document.getElementById('chat');
+        const wasNearBottom = !chatEl || (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight <= 220);
+        let anchorMesId = null;
+        if (!wasNearBottom && chatEl) {
+            const topEdge = chatEl.getBoundingClientRect().top + 8;
+            const nodes = chatEl.querySelectorAll(':scope > .mes:not(.st-ns-attach-mes)');
+            for (const el of nodes) {
+                const rect = el.getBoundingClientRect();
+                if (rect.bottom >= topEdge) {
+                    anchorMesId = el.getAttribute('mesid');
+                    break;
+                }
+            }
+        }
+
+        const endpoint = isGroup ? '/api/chats/group/get' : '/api/chats/get';
+        const reqPayload = isGroup
+            ? { id: curFile }
+            : { ch_name: ch.name, file_name: curFile, avatar_url: ch.avatar };
+
+        activeChatGetInFlight++;
+        let fullData = null;
+        try {
+            const res = await origFetch(endpoint, {
+                method: 'POST',
+                headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                body: JSON.stringify(reqPayload),
+                cache: 'no-cache',
+            });
+            if (!res.ok) return false;
+            fullData = await res.json();
+        } finally {
+            activeChatGetInFlight = Math.max(0, activeChatGetInFlight - 1);
+        }
+
+        if (typeof checkStillValidFn === 'function' && !checkStillValidFn()) return false;
+        if (!Array.isArray(fullData)) return false;
+
+        // 群聊 /api/chats/group/get 返回消息数组（首项为 header 或直接消息）；单聊首项为 header
+        const hasHeader = fullData.length > 0 && fullData[0] && (fullData[0].chat_metadata !== undefined || fullData[0].user_name !== undefined);
+        const fullHeader = hasHeader ? fullData[0] : null;
+        const fullMessages = hasHeader ? fullData.slice(1) : fullData.slice();
+
+        if (fullHeader?.chat_metadata && typeof fullHeader.chat_metadata === 'object') {
+            for (const k of Object.keys(chat_metadata)) delete chat_metadata[k];
+            Object.assign(chat_metadata, fullHeader.chat_metadata);
+        }
+
+        chat.length = 0;
+        for (let i = 0; i < fullMessages.length; i++) {
+            chat.push(fullMessages[i]);
+        }
+
+        if (!isGroup && ch?.avatar) {
+            const tKey = getTailCacheKey(ch.avatar, curFile);
+            if (tailOnlyCorruptedKey === tKey) tailOnlyCorruptedKey = '';
+            if (fullHeader && fullMessages.length > 0) {
+                idbSetTail(tKey, {
+                    header: fullHeader,
+                    tail: fullMessages.slice(-TAIL_CACHE_COUNT),
+                    totalCount: fullMessages.length,
+                    updatedAt: Date.now(),
+                }).catch(() => {});
+            }
+        }
+
+        if (chatEl) {
+            chatEl.innerHTML = '';
+            applySmartTruncation();
+            await printMessages();
+        }
+
+        // 恢复用户输入草稿
+        if (ta && draftVal && ta.value !== draftVal) {
+            ta.value = draftVal;
+            if (draftStart !== null && draftEnd !== null) {
+                try { ta.setSelectionRange(draftStart, draftEnd); } catch { /* ignore */ }
+            }
+        }
+
+        // 恢复阅读位置（非底部时尽量回到原可见楼层，底部则平滑贴底）
+        if (chatEl) {
+            if (wasNearBottom) {
+                chatEl.scrollTop = chatEl.scrollHeight;
+            } else if (anchorMesId !== null) {
+                const targetEl = chatEl.querySelector(`:scope > .mes[mesid="${anchorMesId}"]`);
+                if (targetEl) {
+                    targetEl.scrollIntoView({ block: 'start', behavior: 'instant' });
+                }
+            }
+        }
+
+        // 仅通知视图层（数据库/前端助手/正则）同步最新楼层，绝不伪造 MESSAGE_RECEIVED；超时 1.5s 放行状态机防止慢扩展拖死重载
+        try {
+            const emitPromise = Promise.resolve(eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId()))
+                .catch((err) => console.warn('[st-native-smooth] 安全重载同步 CHAT_CHANGED 异常:', err));
+            await Promise.race([
+                emitPromise,
+                new Promise((r) => setTimeout(r, 1500)),
+            ]);
+        } catch { /* ignore */ }
+        return true;
+    };
 
     const loadFullChatInBackground = async (loadInfo, input, init) => {
         try {
@@ -2074,9 +2491,14 @@ function installTailCacheInstantLoad() {
                     && characters[this_chid]?.chat === loadInfo.file;
 
                 if (isStillTargetChat()) {
+                    if (tailOnlyCorruptedKey === loadInfo.key) tailOnlyCorruptedKey = '';
                     setTailSyncStatus('syncing', '🔄 正在同步数据库与插件状态...');
                     await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
                     if (!isStillTargetChat()) return;
+                    if (!globalThis.__stNsUserBootScrolled) {
+                        const cEl = document.getElementById('chat');
+                        if (cEl) cEl.scrollTop = cEl.scrollHeight;
+                    }
 
                     for (const k of Object.keys(chat_metadata)) delete chat_metadata[k];
                     Object.assign(chat_metadata, fullHeader?.chat_metadata ?? {});
@@ -2096,7 +2518,7 @@ function installTailCacheInstantLoad() {
                     globalThis.__stNsTailReprint = tailChanged;
 
                     if (chatEl) {
-                        const renderedMes = Array.from(chatEl.querySelectorAll(':scope > .mes'));
+                        const renderedMes = Array.from(chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"])'));
                         const count = renderedMes.length;
                         if (!tailChanged && count > 0 && fullMessages.length >= count) {
                             const startIdx = fullMessages.length - count;
@@ -2138,6 +2560,7 @@ function installTailCacheInstantLoad() {
 
                     if (pendingFullLoad?.token === loadInfo.token) {
                         pendingFullLoad = null;
+                        try { globalThis.__stNsSyncStreamResume?.(); } catch { /* ignore */ }
                         if (emitSettled) {
                             setTailSyncStatus('ready', `✅ 完整记录与数据库已就绪（共 ${fullMessages.length} 楼）`);
                         } else {
@@ -2178,14 +2601,18 @@ function installTailCacheInstantLoad() {
         } catch (err) {
             console.warn('[st-native-smooth] 后台加载完整聊天失败:', err);
             if (pendingFullLoad?.token === loadInfo.token) {
+                if (typeof loadInfo.cachedTotal === 'number' && loadInfo.cachedTotal > TAIL_CACHE_COUNT) {
+                    tailOnlyCorruptedKey = loadInfo.key;
+                }
                 pendingFullLoad = null;
-                setTailSyncStatus('error', '⚠️ 完整聊天后台加载失败，请切换或刷新重试');
+                setTailSyncStatus('error', '⚠️ 完整聊天后台加载失败（已锁定保存防覆盖），请刷新重试');
             }
         } finally {
             // 兜底：若任务因切走等原因提前退出且仍持有当前 token，确保不残留同步锁与提示条
             if (pendingFullLoad?.token === loadInfo.token) {
                 pendingFullLoad = null;
                 setTailSyncStatus('hidden', '');
+                try { globalThis.__stNsOnChatLoadingDone?.(); } catch { /* ignore */ }
             }
         }
     };
@@ -2194,9 +2621,22 @@ function installTailCacheInstantLoad() {
         const urlStr = typeof input === 'string' ? input : (input?.url || '');
         const method = (init?.method || 'GET').toUpperCase();
 
-        // 1. 安全锁：后台尚未完成全量 JSON 同步前，拦截 /api/chats/save，防止用缓存残片覆盖服务器完整聊天文件
-        if (pendingFullLoad && method === 'POST' && urlStr.endsWith('/api/chats/save')) {
-            console.debug('[st-native-smooth] 已拦截全量加载完成前的 saveChat，保护原聊天文件不被覆盖');
+        // 1. 安全锁：后台尚未完成全量 JSON 同步（或拉取失败仅剩尾楼缓存、或仍处于拉取/尾楼预览状态、或续传状态机锁定保存）前，拦截 /api/chats/save 与群聊 /api/chats/group/save，防止用缓存残片覆盖服务器完整聊天文件
+        const urlPath = urlStr.split('?')[0];
+        const isChatSaveEndpoint = urlPath.endsWith('/api/chats/save') || urlPath.endsWith('/api/chats/group/save');
+        const curChatKey = (typeof this_chid !== 'undefined' && characters[this_chid]?.avatar && characters[this_chid]?.chat)
+            ? getTailCacheKey(characters[this_chid].avatar, characters[this_chid].chat)
+            : '';
+        const curRawChatKey = selected_group
+            ? (getCurrentChatId?.() ? `group:${selected_group}:${getCurrentChatId()}` : '')
+            : ((typeof this_chid !== 'undefined' && characters[this_chid]?.avatar && characters[this_chid]?.chat)
+                ? `char:${characters[this_chid].avatar}:${characters[this_chid].chat}`
+                : '');
+        const isTailOnlyLocked = Boolean(tailOnlyCorruptedKey && curChatKey && tailOnlyCorruptedKey === curChatKey);
+        const isTailPreviewOnly = Boolean(globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]'));
+        const isStreamFsmLocked = Boolean(globalThis.__stNsIsStreamSaveLocked?.(curRawChatKey));
+        if ((pendingFullLoad || activeChatGetInFlight > 0 || isTailPreviewOnly || isTailOnlyLocked || isStreamFsmLocked) && method === 'POST' && isChatSaveEndpoint) {
+            console.debug('[st-native-smooth] 已拦截受保护状态下的 saveChat，保护原聊天文件不被覆盖');
             return new Response(JSON.stringify({ result: 'ok' }), {
                 status: 200,
                 headers: { 'Content-Type': 'application/json' },
@@ -2290,6 +2730,7 @@ function installTailCacheInstantLoad() {
 
                 if (cached && Array.isArray(cached.tail) && cached.tail.length > 0 && cached.header) {
                     const token = ++tailLoadToken;
+                    try { globalThis.__stNsOnChatLoadingStart?.('tail_cache_instant_load'); } catch { /* ignore */ }
                     pendingFullLoad = {
                         key,
                         avatar: body.avatar_url,
@@ -2312,6 +2753,24 @@ function installTailCacheInstantLoad() {
                         }
                     } catch { /* ignore */ }
                     setTailSyncStatus('syncing', '⚡ 尾楼已秒开 · 后台同步全量中（暂不可发送）');
+                    if (typeof cached.totalCount === 'number' && cached.totalCount > cached.tail.length) {
+                        const baseRealIdx = cached.totalCount - cached.tail.length;
+                        const activeToken = token;
+                        const patchTailFloorNumbers = () => {
+                            if (!pendingFullLoad || pendingFullLoad.token !== activeToken) return;
+                            const nodes = document.querySelectorAll('#chat > .mes:not([data-st-ns-chat-preview="1"])');
+                            if (nodes.length > 0 && nodes.length <= cached.tail.length) {
+                                nodes.forEach((el, idx) => {
+                                    const idEl = el.querySelector('.mesIDDisplay');
+                                    if (idEl) idEl.textContent = `#${baseRealIdx + idx}`;
+                                });
+                            }
+                            if (nodes.length < cached.tail.length) {
+                                requestAnimationFrame(patchTailFloorNumbers);
+                            }
+                        };
+                        requestAnimationFrame(patchTailFloorNumbers);
+                    }
                     loadFullChatInBackground(pendingFullLoad, input, init);
                     recordStartupApi(urlStr, 2, cacheSource === 'SERVER-TAIL' ? '服务端尾楼秒开' : '尾楼缓存秒开');
 
@@ -2321,10 +2780,17 @@ function installTailCacheInstantLoad() {
                     });
                 }
 
-                // 首次打开尚未缓存的聊天时给予明确状态提示，加载完自动写入尾楼缓存
+                // 首次打开尚未缓存的聊天时给予明确状态提示，加载完自动写入尾楼缓存并通知续传状态机对账
                 setTailSyncStatus('syncing', '📥 首次加载该聊天，完成后自动建立秒开缓存...');
                 const t0 = performance.now();
-                const res = await origFetch(input, init);
+                try { globalThis.__stNsOnChatLoadingStart?.('native_chat_get'); } catch { /* ignore */ }
+                activeChatGetInFlight++;
+                let res;
+                try {
+                    res = await origFetch(input, init);
+                } finally {
+                    activeChatGetInFlight = Math.max(0, activeChatGetInFlight - 1);
+                }
                 recordStartupApi(urlStr, performance.now() - t0);
                 if (res.ok) {
                     res.clone().json().then((data) => {
@@ -2340,10 +2806,29 @@ function installTailCacheInstantLoad() {
                             setTailSyncStatus('hidden', '');
                         }
                     }).catch(() => setTailSyncStatus('hidden', ''));
+                    window.setTimeout(() => {
+                        try { globalThis.__stNsOnChatLoadingDone?.(); } catch { /* ignore */ }
+                    }, 120);
                 } else {
                     setTailSyncStatus('hidden', '');
+                    try { globalThis.__stNsOnChatLoadingDone?.(); } catch { /* ignore */ }
                 }
                 return res;
+            }
+        }
+
+        // 2.1 群聊原生加载 /api/chats/group/get：同样挂加载期保存锁并在完成后通知续传状态机
+        if (method === 'POST' && urlPath.endsWith('/api/chats/group/get') && isActiveChatLoad) {
+            try { globalThis.__stNsOnChatLoadingStart?.('native_group_chat_get'); } catch { /* ignore */ }
+            activeChatGetInFlight++;
+            try {
+                const gRes = await origFetch(input, init);
+                window.setTimeout(() => {
+                    try { globalThis.__stNsOnChatLoadingDone?.(); } catch { /* ignore */ }
+                }, 120);
+                return gRes;
+            } finally {
+                activeChatGetInFlight = Math.max(0, activeChatGetInFlight - 1);
             }
         }
 
@@ -2351,6 +2836,17 @@ function installTailCacheInstantLoad() {
         const res = await origFetch(input, init);
         if (urlStr.includes('/api/')) {
             recordStartupApi(urlStr, performance.now() - tApi);
+            // 导入/删除聊天成功后立即失效本地对应尾楼缓存，避免同名导入闪现旧缓存（S11）
+            if (res.ok && method === 'POST' && (urlPath.endsWith('/api/chats/delete') || urlPath.endsWith('/api/chats/import'))) {
+                try {
+                    const reqObj = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+                    const av = reqObj?.avatar_url || (typeof this_chid !== 'undefined' ? characters[this_chid]?.avatar : '');
+                    const fn = reqObj?.chatfile || reqObj?.file_name || (typeof this_chid !== 'undefined' ? characters[this_chid]?.chat : '');
+                    if (av && fn) {
+                        idbDeleteTail(getTailCacheKey(av, fn)).catch(() => {});
+                    }
+                } catch { /* ignore */ }
+            }
             // 当用户打开“聊天管理” (/api/chats/search) 时，把该角色下的历史聊天文件也排入后台静默预缓存队列
             if (urlStr.endsWith('/api/chats/search') && res.ok && settings.enabled && settings.tailCacheInstantLoad && settings.backgroundPrewarmCache) {
                 res.clone().json().then((list) => {
@@ -2368,31 +2864,82 @@ function installTailCacheInstantLoad() {
         return res;
     };
 
-    // 3. 发送前保护：在完整 JSON 加载完成前阻止发送、重生成、继续、伪装等触发生成/写盘的操作
+    // 3. 发送前保护：在所有扩展加载就绪（APP_READY）前、或完整 JSON 加载完成前（或仍处于尾楼预览期）阻止发送、重生成、继续、伪装、Swipe 等触发生成/写盘的操作
+    let extensionsBootReady = false;
+    const syncSendBootLockUi = () => {
+        const sendBtn = document.getElementById('send_but');
+        if (!sendBtn) return;
+        if (!extensionsBootReady) {
+            sendBtn.setAttribute('data-st-ns-boot-lock', '1');
+            if (!sendBtn.dataset.stNsOrigTitle && sendBtn.title) {
+                sendBtn.dataset.stNsOrigTitle = sendBtn.title;
+            }
+            sendBtn.title = '扩展加载中，请稍候...';
+        } else if (sendBtn.hasAttribute('data-st-ns-boot-lock')) {
+            sendBtn.removeAttribute('data-st-ns-boot-lock');
+            if (sendBtn.dataset.stNsOrigTitle !== undefined) {
+                sendBtn.title = sendBtn.dataset.stNsOrigTitle;
+                delete sendBtn.dataset.stNsOrigTitle;
+            } else {
+                sendBtn.removeAttribute('title');
+            }
+        }
+    };
+    const unlockExtensionsBoot = () => {
+        if (extensionsBootReady) return;
+        extensionsBootReady = true;
+        syncSendBootLockUi();
+    };
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', syncSendBootLockUi, { once: true });
+    } else {
+        syncSendBootLockUi();
+    }
+    eventSource.once(event_types.APP_READY, () => {
+        // 留出 350ms 让记忆/数据库等扩展的 APP_READY 回调同步挂钩完毕再解锁发送
+        window.setTimeout(unlockExtensionsBoot, 350);
+    });
+    // 极端兜底：防止个别扩展异常导致永久锁死
+    window.setTimeout(unlockExtensionsBoot, 18000);
+
+    const isBlockedByChatLoading = () => Boolean(
+        pendingFullLoad || (globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]')),
+    );
+    const isBlockedByPendingOrPreview = () => Boolean(!extensionsBootReady || isBlockedByChatLoading());
     const blockSendAction = (e) => {
-        if (!pendingFullLoad) return;
+        if (!isBlockedByPendingOrPreview()) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-        setTailSyncStatus('syncing', '⏳ 后台加载完整记录中，暂不可发送');
-        if (globalThis.toastr?.info) {
-            globalThis.toastr.info('完整聊天记录仍在后台加载中，加载完成前暂不可发送', '原生流畅优化', {
-                preventDuplicates: true,
-                timeOut: 2000,
-            });
+        if (isBlockedByChatLoading()) {
+            setTailSyncStatus('syncing', '⏳ 后台加载完整记录中，暂不可发送');
+            if (globalThis.toastr?.info) {
+                globalThis.toastr.info('完整聊天记录仍在后台加载中，加载完成前暂不可发送', '酒馆伴侣', {
+                    preventDuplicates: true,
+                    timeOut: 2000,
+                });
+            }
+        } else {
+            syncSendBootLockUi();
+            if (globalThis.toastr?.info) {
+                globalThis.toastr.info('扩展插件仍在加载中，请稍候再发送（避免记忆/数据库等插件漏触发）', '酒馆伴侣', {
+                    preventDuplicates: true,
+                    timeOut: 2200,
+                });
+            }
         }
     };
 
     document.addEventListener('click', (e) => {
-        if (!pendingFullLoad) return;
+        if (!isBlockedByPendingOrPreview()) return;
         const target = e.target;
         if (!(target instanceof Element)) return;
-        if (target.closest('#send_but, #option_regenerate, #option_continue, #mes_continue, #mes_impersonate')) {
+        if (target.closest('#send_but, #option_regenerate, #option_continue, #mes_continue, #mes_impersonate, .swipe_right, .swipe_left')) {
             blockSendAction(e);
         }
     }, { capture: true });
 
     document.addEventListener('keydown', (e) => {
-        if (!pendingFullLoad) return;
+        if (!isBlockedByPendingOrPreview()) return;
         const target = e.target;
         if (!(target instanceof Element) || target.id !== 'send_textarea') return;
         if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing) {
@@ -2935,7 +3482,7 @@ function renderSettingsUi() {
     const html = `
     <div id="st_native_smooth_settings" class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>原生流畅优化 (Native Smooth)</b>
+            <b>酒馆伴侣</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content st-ns-panel">
@@ -2964,7 +3511,7 @@ function renderSettingsUi() {
                 <button type="button" class="st-ns-tab-btn" data-st-ns-tab="chat">聊天渲染</button>
                 <button type="button" class="st-ns-tab-btn" data-st-ns-tab="ui">界面优化</button>
                 <button type="button" class="st-ns-tab-btn" data-st-ns-tab="video">视频背景</button>
-                <button type="button" class="st-ns-tab-btn" data-st-ns-tab="server">后端状态</button>
+                <button type="button" class="st-ns-tab-btn" data-st-ns-tab="server">后端助手</button>
                 <button type="button" class="st-ns-tab-btn" data-st-ns-tab="diag">日志诊断</button>
             </div>
 
@@ -3085,26 +3632,38 @@ function renderSettingsUi() {
             </div>
 
             <div class="st-ns-tab-pane" data-st-ns-pane="video">
+                <div class="st-ns-card" style="margin-bottom:8px;">
+                    <div class="st-ns-card-title">
+                        <span>视频背景快捷控制</span>
+                    </div>
+                    <label class="checkbox_label" style="margin:0;">
+                        <input id="st_ns_mp4_bg_enabled" type="checkbox" ${settings.mp4BgEnabled ? 'checked' : ''} />
+                        <span>支持背景播放视频（H.264 MP4/WebM）</span>
+                    </label>
+                    <label class="checkbox_label" style="margin:0;font-weight:600;" title="开启后使用下方播放列表视频覆盖酒馆背景；关闭后立即恢复显示你在酒馆背景页选择的壁纸/视频">
+                        <input id="st_ns_playlist_override_toggle" type="checkbox" ${settings.videoSourceMode !== 'none' ? 'checked' : ''} />
+                        <span>启用播放列表视频（关闭则显示酒馆背景）</span>
+                    </label>
+                    <label id="st_ns_player_bar_visible_label" class="checkbox_label${settings.videoSourceMode === 'none' ? ' st-ns-disabled-label' : ''}" style="margin:0;" title="${settings.videoSourceMode === 'none' ? '当前为酒馆背景模式，切回播放列表后可调整' : '显示或隐藏消息页顶部视频播放控制器'}">
+                        <input id="st_ns_player_bar_visible" type="checkbox" ${settings.playerBarVisible !== false ? 'checked' : ''} ${settings.videoSourceMode === 'none' ? 'disabled' : ''} />
+                        <span>显示顶部播放器</span>
+                    </label>
+                    <div class="st-ns-row" style="margin: 2px 0 0 0; gap: 8px; flex-wrap: wrap;">
+                        <label class="checkbox_label" style="margin:0;">
+                            <input id="st_ns_mp4_bg_sound" type="checkbox" ${settings.mp4BgSound ? 'checked' : ''} />
+                            <span>开启声音</span>
+                        </label>
+                        <input id="st_ns_mp4_bg_volume" type="range" min="0" max="100" value="${Math.round((Number(settings.mp4BgVolume) ?? 0.5) * 100)}" style="width: 90px;" title="背景视频音量" />
+                        <button id="st_ns_mp4_upload_btn" type="button" class="menu_button st-ns-btn-mini" style="margin-left:auto;">导入 MP4 到酒馆背景</button>
+                        <input id="st_ns_mp4_upload_input" type="file" accept="video/mp4,.mp4,video/webm,.webm" style="display:none;" />
+                    </div>
+                </div>
+
                 <label class="checkbox_label">
                     <input id="st_ns_bg_animated_defer" type="checkbox" ${settings.bgAnimatedDefer ? 'checked' : ''} />
                     <span>大体积动图/视频背景首帧秒开与防闪烁</span>
                 </label>
                 <div class="st-ns-desc">对 .webp / .mp4 背景自动缓存首帧静图：启动先贴首帧零阻塞，待扩展与聊天同步空闲后再切换动图/视频。</div>
-
-                <label class="checkbox_label">
-                    <input id="st_ns_mp4_bg_enabled" type="checkbox" ${settings.mp4BgEnabled ? 'checked' : ''} />
-                    <span>支持 H.264 MP4 背景视频（GPU 硬件解码）</span>
-                </label>
-                <div class="st-ns-row" style="margin: 4px 0 6px 0; gap: 8px; flex-wrap: wrap;">
-                    <label class="checkbox_label" style="margin:0;">
-                        <input id="st_ns_mp4_bg_sound" type="checkbox" ${settings.mp4BgSound ? 'checked' : ''} />
-                        <span>开启声音</span>
-                    </label>
-                    <input id="st_ns_mp4_bg_volume" type="range" min="0" max="100" value="${Math.round((Number(settings.mp4BgVolume) ?? 0.5) * 100)}" style="width: 90px;" title="背景视频音量" />
-                    <button id="st_ns_mp4_upload_btn" type="button" class="menu_button st-ns-btn-mini" style="margin-left:auto;">直接导入 MP4 背景</button>
-                    <input id="st_ns_mp4_upload_input" type="file" accept="video/mp4,.mp4,video/webm,.webm" style="display:none;" />
-                </div>
-                <div class="st-ns-desc">直接导入 H.264 MP4（跳过转 .webp），硬件解码不闪烁且支持声音；首次加载需在页面任意处点击一下以解锁浏览器声音。</div>
 
                 <!-- 区域 1：播放方式与画面适配 -->
                 <div class="st-ns-card">
@@ -3144,6 +3703,26 @@ function renderSettingsUi() {
                         <button id="st_ns_smb_cache_clear_btn" type="button" class="menu_button st-ns-btn-compact">清理缓存</button>
                     </div>
                     <div id="st_ns_smb_cache_usage" class="st-ns-desc" style="margin:0;"></div>
+                    <label class="checkbox_label" style="margin:0;" title="防止看网络视频占满宽带导致 AI 请求/Cloudflare 502">
+                        <input id="st_ns_video_pause_on_gen" type="checkbox" ${settings.pausePrefetchDuringGen !== false ? 'checked' : ''} />
+                        <span>AI 生成期暂停预缓存并降速让路</span>
+                    </label>
+                    <div class="st-ns-kv-row">
+                        <span class="st-ns-kv-label">平时视频限速 (KB/s，0 为不限)</span>
+                        <input id="st_ns_video_max_kbps" type="number" class="text_pole st-ns-kv-input" min="0" max="102400" step="128" value="${Math.max(0, Number(settings.videoMaxKBps ?? 1536))}" title="网络视频最大流速（KB/s，0 为不限，建议 1024~2048）" />
+                    </div>
+                    <div class="st-ns-kv-row">
+                        <span class="st-ns-kv-label">AI 生成期视频限速 (KB/s，0 为不限)</span>
+                        <input id="st_ns_video_gen_max_kbps" type="number" class="text_pole st-ns-kv-input" min="0" max="102400" step="128" value="${Math.max(0, Number(settings.videoGenMaxKBps ?? 512))}" title="AI 生成期间视频最大流速（KB/s，0 为不限，建议 384~768）" />
+                    </div>
+                    <div class="st-ns-kv-row">
+                        <span class="st-ns-kv-label">缓存过慢自动切换阈值 (KB/s，0 关闭)</span>
+                        <input id="st_ns_video_slow_kbps" type="number" class="text_pole st-ns-kv-input" min="0" max="51200" step="50" value="${Math.max(0, Number(settings.videoSlowThresholdKBps ?? 100))}" title="当前视频缓存速度低于该值时开始计时切换（0 表示永不因缓存慢自动切走）" />
+                    </div>
+                    <div class="st-ns-kv-row">
+                        <span class="st-ns-kv-label">持续低速几秒后切换下一个 (秒)</span>
+                        <input id="st_ns_video_slow_sec" type="number" class="text_pole st-ns-kv-input" min="2" max="60" step="1" value="${Math.max(2, Math.min(60, Number(settings.videoSlowDurationSec ?? 5)))}" title="连续低于上述缓存速度多少秒后放弃当前视频并切换下一个" />
+                    </div>
                     <div class="st-ns-row" style="gap: 10px; flex-wrap: wrap;">
                         <label class="checkbox_label" style="margin:0;">
                             <input id="st_ns_video_rotate_landscape" type="checkbox" ${settings.videoRotateLandscape ? 'checked' : ''} />
@@ -3152,10 +3731,6 @@ function renderSettingsUi() {
                         <label class="checkbox_label" style="margin:0;">
                             <input id="st_ns_video_skip_landscape" type="checkbox" ${settings.videoSkipLandscape ? 'checked' : ''} />
                             <span>跳过横向视频</span>
-                        </label>
-                        <label class="checkbox_label" style="margin:0;">
-                            <input id="st_ns_player_bar_visible" type="checkbox" ${settings.playerBarVisible !== false ? 'checked' : ''} />
-                            <span>顶部播放控制器</span>
                         </label>
                     </div>
                     <div class="st-ns-grid-3">
@@ -3187,6 +3762,8 @@ function renderSettingsUi() {
                         <button id="st_ns_pl_export_all_btn" type="button" class="menu_button">导出全部</button>
                         <button id="st_ns_pl_import_btn" type="button" class="menu_button">导入列表</button>
                     </div>
+                    <button id="st_ns_pl_gallery_pick_btn" type="button" class="menu_button" title="从手机相册/本地文件多选加入列表（0 字节上传，不占用服务器空间）">相册/文件多选加入（零上传）</button>
+                    <input id="st_ns_pl_gallery_pick_input" type="file" multiple accept="video/*,.mp4,.webm,.mkv,.mov" style="display:none;" />
                     <div id="st_ns_pl_import_conflict_box" class="st-ns-folder-browser" style="gap:6px;">
                         <div class="st-ns-desc" style="margin:0;font-weight:600;">检测到以下同名列表（勾选=合并，不勾选=重命名副本）：</div>
                         <div id="st_ns_pl_import_conflict_list" class="st-ns-folder-list" style="max-height:130px;"></div>
@@ -3214,7 +3791,7 @@ function renderSettingsUi() {
                     </select>
                     <div id="st_ns_smb_fields" style="display: ${settings.folderBrowseType !== 'local' && settings.folderBrowseType !== 'web' ? 'flex' : 'none'}; flex-direction: column; gap: 6px;">
                         <div style="display:grid; grid-template-columns: minmax(0, 1fr) 76px; gap: 6px; align-items: center;">
-                            <input id="st_ns_smb_url" type="text" class="text_pole" placeholder="主机/路径（如 192.168.11.181/鱼刺）" value="${String(settings.smbUrl || '').replace(/"/g, '&quot;')}" />
+                            <input id="st_ns_smb_url" type="text" class="text_pole" placeholder="主机/路径（如 192.168.1.100/share）" value="${String(settings.smbUrl || '').replace(/"/g, '&quot;')}" />
                             <input id="st_ns_smb_port" type="number" min="1" max="65535" class="text_pole" placeholder="端口" value="${Number(settings.smbPort) || 445}" title="SMB 端口" />
                         </div>
                         <div class="st-ns-grid-3">
@@ -3225,7 +3802,7 @@ function renderSettingsUi() {
                     </div>
                     <div id="st_ns_web_fields" style="display: ${settings.folderBrowseType === 'web' ? 'flex' : 'none'}; flex-direction: column; gap: 6px;">
                         <div style="display:grid; grid-template-columns: minmax(0, 1fr) 104px; gap: 6px; align-items: center;">
-                            <input id="st_ns_web_url" type="text" class="text_pole" placeholder="WebDAV / HTTP 目录或视频直链（如 http://192.168.11.181:5244/dav/）" value="${String(settings.webUrl || '').replace(/"/g, '&quot;')}" />
+                            <input id="st_ns_web_url" type="text" class="text_pole" placeholder="WebDAV / HTTP 目录或视频直链（如 http://192.168.1.100:5244/dav/）" value="${String(settings.webUrl || '').replace(/"/g, '&quot;')}" />
                             <select id="st_ns_web_protocol" class="text_pole" title="网络协议">
                                 <option value="auto" ${(settings.webProtocol || 'auto') === 'auto' ? 'selected' : ''}>自动识别</option>
                                 <option value="webdav" ${settings.webProtocol === 'webdav' ? 'selected' : ''}>WebDAV</option>
@@ -3274,8 +3851,33 @@ function renderSettingsUi() {
             <div class="st-ns-tab-pane" data-st-ns-pane="server">
                 <div class="st-ns-card">
                     <div class="st-ns-card-title">
-                        <span>服务端伴侣插件状态</span>
+                        <span>后端运行状态</span>
                         <span id="st_ns_srv_badge" class="st-ns-desc" style="margin:0; font-weight:400;">检测中...</span>
+                    </div>
+                    <div id="st_ns_srv_offline_guide" class="st-ns-srv-guide" style="display:none;">
+                        <div id="st_ns_srv_guide_title" class="st-ns-srv-guide-title">⚠️ 未检测到后端助手</div>
+                        <div id="st_ns_srv_guide_desc" class="st-ns-desc" style="margin:0;"></div>
+                        <div class="st-ns-desc" style="margin:0;">
+                            未连接后端时：首屏 SSR 防闪、断线/切后台保活续传、聊天尾楼同步、WebDAV/SMB 与 ffmpeg 静止帧均不可用；纯前端流畅度优化仍正常运行。
+                        </div>
+                        <div class="st-ns-row" style="gap:6px;flex-wrap:wrap;">
+                            <label for="st_ns_srv_repo_input" style="white-space:nowrap;font-size:12px;">后端仓库地址（可选）</label>
+                            <input id="st_ns_srv_repo_input" type="text" class="text_pole" placeholder="如 https://github.com/你的账号/st-native-smooth-server.git" value="${String(settings.serverRepoUrl || '').replace(/"/g, '&quot;')}" style="flex:1;min-width:160px;" />
+                        </div>
+                        <div class="st-ns-desc" style="margin:0;">下面命令自带「自动寻找 SillyTavern 目录」，退出一键脚本后无论停在根目录还是项目目录都能直接执行：</div>
+                        <div class="st-ns-grid-2">
+                            <button id="st_ns_srv_copy_sh" type="button" class="menu_button st-ns-btn-primary">复制 Termux / Linux 命令</button>
+                            <button id="st_ns_srv_copy_ps" type="button" class="menu_button">复制 Windows 命令</button>
+                        </div>
+                        <pre id="st_ns_srv_cmd_sh" class="st-ns-cmd-box st-ns-srv-cmd-box"></pre>
+                        <details style="font-size:12px;">
+                            <summary style="cursor:pointer;opacity:0.85;">查看 Windows PowerShell 命令与手动步骤</summary>
+                            <pre id="st_ns_srv_cmd_ps" class="st-ns-srv-cmd-box" style="margin-top:6px;"></pre>
+                            <div class="st-ns-desc" style="margin-top:6px;">
+                                手动步骤：① 将后端放到 <code>SillyTavern/plugins/st-native-smooth-server/</code>；② 在该目录运行 <code>npm install --omit=dev</code>；③ 在 <code>config.yaml</code> 中设置 <code>enableServerPlugins: true</code>；④ 重启酒馆并点下方「重新检测」。
+                            </div>
+                        </details>
+                        <button id="st_ns_srv_recheck_btn" type="button" class="menu_button">重新检测后端</button>
                     </div>
                     <div id="st_ns_srv_grid" class="st-ns-server-grid">
                         <div class="st-ns-server-stat"><span class="st-ns-server-stat-label">运行时长 / Node</span><span id="st_ns_srv_uptime" class="st-ns-server-stat-val">--</span></div>
@@ -3290,12 +3892,40 @@ function renderSettingsUi() {
                         <button id="st_ns_srv_clear_mem_btn" type="button" class="menu_button">清理内存索引缓存</button>
                     </div>
                 </div>
+
+                <div class="st-ns-card">
+                    <div class="st-ns-card-title">
+                        <span>后端托管与断点续传设置</span>
+                    </div>
+                    <label class="checkbox_label" style="margin:0;">
+                        <input id="st_ns_v2_stream_resume" type="checkbox" ${settings.v2StreamResume ? 'checked' : ''} />
+                        <span>中转站托管（断点续传）</span>
+                    </label>
+                    <label class="checkbox_label" style="margin:0;">
+                        <input id="st_ns_keep_alive_gen" type="checkbox" ${settings.keepAliveGen ? 'checked' : ''} />
+                        <span>后台连接保活</span>
+                    </label>
+                    <label class="checkbox_label" style="margin:0;">
+                        <input id="st_ns_v2_explicit_only" type="checkbox" ${settings.v2ExplicitOnly ? 'checked' : ''} />
+                        <span>中转站托管白名单</span>
+                    </label>
+                    <div class="st-ns-row" style="margin-top:2px;flex-wrap:wrap;gap:6px;">
+                        <label for="st_ns_v2_relay_domains" style="white-space:nowrap;">托管中转站域名</label>
+                        <input id="st_ns_v2_relay_domains" type="text" class="text_pole" placeholder="如 api.example.com（直接贴完整网址也行，多个逗号分隔）" value="${String(settings.v2RelayDomains || '').replace(/"/g, '&quot;')}" style="flex:1;min-width:160px;" />
+                    </div>
+                    <div class="st-ns-desc" style="margin:0;">
+                        开启「中转站托管」后，刷新或重启也能从支持托管的中转站续传并写入聊天记录；不支持托管或旁路插件请求将由「后台连接保活」守住连接。勾选白名单后，仅对下方填写的域名启用托管（填域名或完整网址均可，自动忽略 http/https 与路径）。
+                    </div>
+                </div>
             </div>
 
             <div class="st-ns-tab-pane" data-st-ns-pane="diag">
                 <div class="st-ns-card">
-                    <div class="st-ns-card-title">
-                        <span>控制台日志（移动端实时滚动）</span>
+                    <div class="st-ns-card-title" style="gap:8px;">
+                        <select id="st_ns_log_source" class="text_pole" style="max-width:220px;font-weight:600;" title="切换日志来源">
+                            <option value="console">控制台日志（实时）</option>
+                            <option value="server">后端托管日志（连接 / v2·v1）</option>
+                        </select>
                         <span id="st_ns_log_count" class="st-ns-desc" style="margin:0; font-weight:400;">0 条</span>
                     </div>
                     <div class="st-ns-grid-2">
@@ -3333,12 +3963,62 @@ function renderSettingsUi() {
 
     container.insertAdjacentHTML('beforeend', html);
 
+    const buildServerInstallCommands = () => {
+        const repoRaw = String(settings.serverRepoUrl || '').trim().replace(/['"`$\\]/g, '');
+        const repoArgSh = repoRaw ? ` --repo '${repoRaw}'` : '';
+        const repoArgPs = repoRaw ? ` -Repo '${repoRaw}'` : '';
+        // 自动定位前端已安装的 install-server 脚本，若未随前端带出则在 $HOME 搜索 SillyTavern 并克隆
+        const shCmd = repoRaw
+            ? `s=$(find . "$HOME" -maxdepth 6 -path "*/st-native-smooth/scripts/install-server.sh" 2>/dev/null | head -n1); if [ -n "$s" ]; then bash "$s"${repoArgSh}; else echo "未找到本地安装脚本，请先检查前端目录或手动 clone 到 plugins/st-native-smooth-server"; fi`
+            : `s=$(find . "$HOME" -maxdepth 6 -path "*/st-native-smooth/scripts/install-server.sh" 2>/dev/null | head -n1); if [ -n "$s" ]; then bash "$s"; else echo "未找到 install-server.sh，请先在 SillyTavern 安装前端扩展"; fi`;
+        const psCmd = `$s = Get-ChildItem -Path (Get-Location),$HOME -Filter "install-server.ps1" -Recurse -Depth 6 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($s) { powershell -ExecutionPolicy Bypass -File $s${repoArgPs} } else { Write-Warning "未找到 install-server.ps1，请先在 SillyTavern 安装前端扩展" }`;
+        return { shCmd, psCmd };
+    };
+
+    const updateServerGuideCommands = () => {
+        const { shCmd, psCmd } = buildServerInstallCommands();
+        const shEl = document.getElementById('st_ns_srv_cmd_sh');
+        const psEl = document.getElementById('st_ns_srv_cmd_ps');
+        if (shEl) shEl.textContent = shCmd;
+        if (psEl) psEl.textContent = psCmd;
+    };
+
+    const copyTextWithFeedback = async (txt, label) => {
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(txt);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = txt;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                ta.remove();
+            }
+            if (typeof toastr !== 'undefined') toastr.success(`已复制 ${label}`);
+        } catch {
+            if (typeof toastr !== 'undefined') toastr.info('请长按下方命令框全选复制');
+        }
+    };
+
     const refreshServerStatus = async () => {
         const badgeEl = document.getElementById('st_ns_srv_badge');
+        const guideEl = document.getElementById('st_ns_srv_offline_guide');
+        const gridEl = document.getElementById('st_ns_srv_grid');
+        const guideTitleEl = document.getElementById('st_ns_srv_guide_title');
+        const guideDescEl = document.getElementById('st_ns_srv_guide_desc');
         try {
             const res = await fetch('/api/plugins/st-native-smooth-server/plugin-status', { headers: getRequestHeaders() });
             const d = await res.json().catch(() => ({}));
-            if (!res.ok || !d?.ok) throw new Error(`HTTP ${res.status}`);
+            if (!res.ok || !d?.ok) {
+                const err = new Error(`HTTP ${res.status}`);
+                err.httpStatus = res.status;
+                throw err;
+            }
+            if (guideEl) guideEl.style.display = 'none';
+            if (gridEl) gridEl.style.display = '';
             if (badgeEl) badgeEl.textContent = `运行中 v${d.pluginVersion || '1.0'}`;
             const setVal = (id, txt) => {
                 const el = document.getElementById(id);
@@ -3357,7 +4037,21 @@ function renderSettingsUi() {
             const sc = d.serverCaches || {};
             setVal('st_ns_srv_memcache', `${sc.bgCacheSize || 0}/${sc.charCacheSize || 0}/${sc.groupsCacheSize || 0}/${sc.hasRenderedHtmlCache ? '有' : '无'}`);
         } catch (err) {
+            const st = Number(err?.httpStatus) || 0;
             if (badgeEl) badgeEl.textContent = `未连接 (${err?.message || 'error'})`;
+            if (gridEl) gridEl.style.display = 'none';
+            if (guideEl) guideEl.style.display = '';
+            if (guideTitleEl) {
+                guideTitleEl.textContent = st === 404
+                    ? '⚠️ 未安装后端助手（或未开启 enableServerPlugins / 未重启酒馆）'
+                    : '⚠️ 后端助手暂时无法连接';
+            }
+            if (guideDescEl) {
+                guideDescEl.textContent = st === 404
+                    ? '探测接口返回 HTTP 404：请复制下方命令在终端运行安装，并在完成后重启酒馆。'
+                    : `连接诊断：${err?.message || '网络异常'}。请确认酒馆终端仍在运行，或运行下方脚本修复依赖与配置。`;
+            }
+            updateServerGuideCommands();
         }
     };
 
@@ -3401,10 +4095,123 @@ function renderSettingsUi() {
         }
     };
 
+    let lastServerLogsText = '';
+    const CONSOLE_FILTER_OPTIONS = [
+        ['all', '全部级别'],
+        ['error', '仅错误 (ERROR)'],
+        ['warn', '警告+错误'],
+        ['info', '信息+ (INFO+)'],
+        ['plugin', '仅本插件'],
+    ];
+    const SERVER_FILTER_OPTIONS = [
+        ['all', '全部托管'],
+        ['v2', '仅 v2 主聊'],
+        ['v1', '仅 v1 主聊'],
+        ['passthrough', '仅 v1 旁路(数据库等)'],
+        ['warn', '警告+错误'],
+        ['error', '仅错误 (ERROR)'],
+    ];
+
+    const syncLogToolbarForSource = () => {
+        const src = document.getElementById('st_ns_log_source')?.value || 'console';
+        const lvlEl = document.getElementById('st_ns_log_level');
+        const toggleBtn = document.getElementById('st_ns_log_toggle');
+        if (lvlEl) {
+            const opts = src === 'server' ? SERVER_FILTER_OPTIONS : CONSOLE_FILTER_OPTIONS;
+            const prevVal = lvlEl.value;
+            lvlEl.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+            if (opts.some(([v]) => v === prevVal)) lvlEl.value = prevVal;
+        }
+        if (toggleBtn) {
+            if (src === 'server') {
+                toggleBtn.textContent = '查询刷新';
+                toggleBtn.classList.add('st-ns-btn-primary');
+            } else {
+                toggleBtn.textContent = consoleListenEnabled ? '暂停监听' : '开始监听';
+                toggleBtn.classList.toggle('st-ns-btn-primary', !consoleListenEnabled);
+            }
+        }
+    };
+
+    const renderServerLogs = async () => {
+        const box = document.getElementById('st_ns_log_box');
+        const lvlEl = document.getElementById('st_ns_log_level');
+        const cntEl = document.getElementById('st_ns_log_count');
+        const autoEl = document.getElementById('st_ns_log_autoscroll');
+        if (!box) return;
+        const filter = lvlEl?.value || 'all';
+        try {
+            const resp = await fetch(`/api/plugins/st-native-smooth-server/gen-logs?filter=${encodeURIComponent(filter)}`, {
+                headers: getRequestHeaders(),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data?.ok) throw new Error(`HTTP ${resp.status}`);
+
+            const sum = data.summary || {};
+            const runningList = Array.isArray(data.running) ? data.running : [];
+            const logs = Array.isArray(data.logs) ? data.logs : [];
+            if (cntEl) cntEl.textContent = `活跃 ${sum.runningTotal || 0} / 日志 ${logs.length} 条`;
+
+            const frag = document.createDocumentFragment();
+            const sumLine = document.createElement('div');
+            sumLine.className = 'st-ns-log-line is-info';
+            sumLine.style.fontWeight = '600';
+            sumLine.textContent = `当前活跃连接：共 ${sum.runningTotal || 0} 个（V2主聊 ${sum.runningV2 || 0} · V1主聊 ${sum.runningV1Main || 0} · V1旁路 ${sum.runningPassthrough || 0}）`;
+            frag.appendChild(sumLine);
+
+            for (const r of runningList) {
+                const line = document.createElement('div');
+                line.className = 'st-ns-log-line is-warn';
+                const kindTag = r.passthroughOnly ? 'V1旁路' : (r.mode === 'v2' ? 'V2主聊' : 'V1主聊');
+                line.textContent = `[运行中][${kindTag}] ${r.model || 'unknown'} | seq=${r.lastSeq}${r.detached ? ' | 已接管写盘' : ''}`;
+                frag.appendChild(line);
+            }
+
+            const textLines = [sumLine.textContent];
+            for (const e of logs) {
+                const line = document.createElement('div');
+                line.className = `st-ns-log-line is-${e.level === 'error' ? 'error' : (e.level === 'warn' ? 'warn' : 'info')}`;
+                const tsSpan = document.createElement('span');
+                tsSpan.className = 'st-ns-log-time';
+                tsSpan.textContent = `[${e.ts}]`;
+                const lvlSpan = document.createElement('span');
+                lvlSpan.className = 'st-ns-log-lvl';
+                const tag = e.kind === 'passthrough' ? 'V1旁路' : (e.mode === 'v2' ? 'V2' : (e.mode === 'v1' ? 'V1' : e.level.toUpperCase()));
+                lvlSpan.textContent = tag;
+                const msgSpan = document.createElement('span');
+                msgSpan.textContent = e.text;
+                line.appendChild(tsSpan);
+                line.appendChild(lvlSpan);
+                line.appendChild(msgSpan);
+                frag.appendChild(line);
+                textLines.push(`[${e.ts}] [${tag}] ${e.text}`);
+            }
+
+            lastServerLogsText = textLines.join('\n');
+            box.innerHTML = '';
+            box.appendChild(frag);
+            if (autoEl?.checked) box.scrollTop = box.scrollHeight;
+        } catch (err) {
+            lastServerLogsText = '';
+            if (cntEl) cntEl.textContent = '查询失败';
+            box.innerHTML = `<div class="st-ns-log-line is-error">查询后端日志失败: ${String(err?.message || err)}</div>`;
+        }
+    };
+
+    const renderActiveLogView = () => {
+        const src = document.getElementById('st_ns_log_source')?.value || 'console';
+        if (src === 'server') {
+            renderServerLogs();
+        } else {
+            renderConsoleLogs();
+        }
+    };
+
     let logRenderTimer = 0;
     onConsoleLogAdded = () => {
         const diagPane = settingsRoot?.querySelector('[data-st-ns-pane="diag"]');
-        if (!diagPane?.classList.contains('is-active')) return;
+        const src = document.getElementById('st_ns_log_source')?.value || 'console';
+        if (!diagPane?.classList.contains('is-active') || src !== 'console') return;
         if (logRenderTimer) return;
         logRenderTimer = window.setTimeout(() => {
             logRenderTimer = 0;
@@ -3413,32 +4220,66 @@ function renderSettingsUi() {
     };
 
     document.getElementById('st_ns_srv_refresh_btn')?.addEventListener('click', refreshServerStatus);
+    document.getElementById('st_ns_srv_recheck_btn')?.addEventListener('click', refreshServerStatus);
+    document.getElementById('st_ns_srv_repo_input')?.addEventListener('input', (e) => {
+        settings.serverRepoUrl = String(e.target?.value || '').trim();
+        saveSettingsDebounced();
+        updateServerGuideCommands();
+    });
+    document.getElementById('st_ns_srv_copy_sh')?.addEventListener('click', () => {
+        const { shCmd } = buildServerInstallCommands();
+        copyTextWithFeedback(shCmd, 'Termux / Linux 安装命令');
+    });
+    document.getElementById('st_ns_srv_copy_ps')?.addEventListener('click', () => {
+        const { psCmd } = buildServerInstallCommands();
+        copyTextWithFeedback(psCmd, 'Windows PowerShell 安装命令');
+    });
     document.getElementById('st_ns_srv_clear_mem_btn')?.addEventListener('click', async () => {
         await fetch('/api/plugins/st-native-smooth-server/clear-cache', { method: 'POST', headers: getRequestHeaders() }).catch(() => {});
         await refreshServerStatus();
         if (typeof toastr !== 'undefined') toastr.success('已清理服务端内存索引缓存');
     });
-    document.getElementById('st_ns_log_level')?.addEventListener('change', renderConsoleLogs);
+    document.getElementById('st_ns_log_source')?.addEventListener('change', () => {
+        syncLogToolbarForSource();
+        renderActiveLogView();
+    });
+    document.getElementById('st_ns_log_level')?.addEventListener('change', renderActiveLogView);
     const logToggleBtn = document.getElementById('st_ns_log_toggle');
     logToggleBtn?.addEventListener('click', () => {
+        const src = document.getElementById('st_ns_log_source')?.value || 'console';
+        if (src === 'server') {
+            renderServerLogs();
+            return;
+        }
         setConsoleListenEnabled(!consoleListenEnabled);
-        logToggleBtn.textContent = consoleListenEnabled ? '暂停监听' : '开始监听';
-        logToggleBtn.classList.toggle('st-ns-btn-primary', !consoleListenEnabled);
+        syncLogToolbarForSource();
         renderConsoleLogs();
     });
-    document.getElementById('st_ns_log_clear')?.addEventListener('click', () => {
+    document.getElementById('st_ns_log_clear')?.addEventListener('click', async () => {
+        const src = document.getElementById('st_ns_log_source')?.value || 'console';
+        if (src === 'server') {
+            await fetch('/api/plugins/st-native-smooth-server/gen-logs/clear', { method: 'POST', headers: getRequestHeaders() }).catch(() => {});
+            renderServerLogs();
+            return;
+        }
         consoleLogBuffer.length = 0;
         renderConsoleLogs();
     });
     document.getElementById('st_ns_log_copy')?.addEventListener('click', async () => {
-        const filter = document.getElementById('st_ns_log_level')?.value || 'all';
-        const lines = consoleLogBuffer.filter((entry) => {
-            if (filter === 'error') return entry.level === 'error';
-            if (filter === 'warn') return entry.level === 'error' || entry.level === 'warn';
-            if (filter === 'info') return entry.level === 'error' || entry.level === 'warn' || entry.level === 'info';
-            if (filter === 'plugin') return entry.text.includes('st-native-smooth') || entry.text.includes('st_ns');
-            return true;
-        }).map((e) => `[${e.ts}] ${e.level.toUpperCase()} ${e.text}`).join('\n');
+        const src = document.getElementById('st_ns_log_source')?.value || 'console';
+        let lines = '';
+        if (src === 'server') {
+            lines = lastServerLogsText;
+        } else {
+            const filter = document.getElementById('st_ns_log_level')?.value || 'all';
+            lines = consoleLogBuffer.filter((entry) => {
+                if (filter === 'error') return entry.level === 'error';
+                if (filter === 'warn') return entry.level === 'error' || entry.level === 'warn';
+                if (filter === 'info') return entry.level === 'error' || entry.level === 'warn' || entry.level === 'info';
+                if (filter === 'plugin') return entry.text.includes('st-native-smooth') || entry.text.includes('st_ns');
+                return true;
+            }).map((e) => `[${e.ts}] ${e.level.toUpperCase()} ${e.text}`).join('\n');
+        }
         try {
             await navigator.clipboard.writeText(lines);
             if (typeof toastr !== 'undefined') toastr.success('已复制日志到剪贴板');
@@ -3456,7 +4297,7 @@ function renderSettingsUi() {
                 pane.classList.toggle('is-active', pane.getAttribute('data-st-ns-pane') === targetTab);
             });
             if (targetTab === 'server') refreshServerStatus();
-            if (targetTab === 'diag') renderConsoleLogs();
+            if (targetTab === 'diag') renderActiveLogView();
         });
     });
 
@@ -3482,6 +4323,9 @@ function renderSettingsUi() {
     bindCheckbox('st_ns_mp4_bg_enabled', 'mp4BgEnabled');
     bindCheckbox('st_ns_mp4_bg_sound', 'mp4BgSound');
     bindCheckbox('st_ns_bg_prewarm', 'backgroundPrewarmCache');
+    bindCheckbox('st_ns_v2_stream_resume', 'v2StreamResume');
+    bindCheckbox('st_ns_keep_alive_gen', 'keepAliveGen');
+    bindCheckbox('st_ns_v2_explicit_only', 'v2ExplicitOnly');
 
     const bindInputField = (id, key) => {
         const el = document.getElementById(id);
@@ -3502,6 +4346,7 @@ function renderSettingsUi() {
     bindInputField('st_ns_web_user', 'webUser');
     bindInputField('st_ns_web_pass', 'webPass');
     bindInputField('st_ns_local_dir', 'localVideoDir');
+    bindInputField('st_ns_v2_relay_domains', 'v2RelayDomains');
 
     const webProtoEl = document.getElementById('st_ns_web_protocol');
     webProtoEl?.addEventListener('change', () => {
@@ -3523,15 +4368,65 @@ function renderSettingsUi() {
     });
 
     const sourceModeEl = document.getElementById('st_ns_video_source_mode');
+    const overrideToggleEl = document.getElementById('st_ns_playlist_override_toggle');
+    if (settings.videoSourceMode && settings.videoSourceMode !== 'none') {
+        settings.lastVideoSourceMode = settings.videoSourceMode;
+    }
+    overrideToggleEl?.addEventListener('change', () => {
+        if (overrideToggleEl.checked) {
+            const nextMode = settings.lastVideoSourceMode && settings.lastVideoSourceMode !== 'none'
+                ? settings.lastVideoSourceMode
+                : 'playlist';
+            settings.videoSourceMode = nextMode;
+            settings.smbBgEnabled = nextMode === 'smb';
+            if (sourceModeEl) sourceModeEl.value = nextMode;
+            try { localStorage.setItem(PLAYLIST_ACTIVE_LS_KEY, '1'); } catch { /* ignore */ }
+            saveSettingsDebounced();
+            globalThis.__stNsPlayerBar?.syncVisibility?.();
+            globalThis.__stNsSmbController?.start?.(true);
+        } else {
+            if (settings.videoSourceMode !== 'none') settings.lastVideoSourceMode = settings.videoSourceMode;
+            settings.videoSourceMode = 'none';
+            settings.smbBgEnabled = false;
+            settings.videoResumePoster = '';
+            if (sourceModeEl) sourceModeEl.value = 'none';
+            try {
+                localStorage.setItem(PLAYLIST_ACTIVE_LS_KEY, '0');
+                localStorage.removeItem(PLAYLIST_POSTER_LS_KEY);
+                localStorage.removeItem(PLAYLIST_POSTER_PATH_LS_KEY);
+                delete document.documentElement.dataset.stNsPlaylistBoot;
+                document.documentElement.style.removeProperty('--st-ns-playlist-poster');
+            } catch { /* ignore */ }
+            saveSettingsDebounced();
+            globalThis.__stNsPlayerBar?.syncVisibility?.();
+            globalThis.__stNsSmbController?.stop?.();
+        }
+    });
     sourceModeEl?.addEventListener('change', () => {
+        if (sourceModeEl.value !== 'none') settings.lastVideoSourceMode = sourceModeEl.value;
+        if (overrideToggleEl) overrideToggleEl.checked = sourceModeEl.value !== 'none';
         settings.videoSourceMode = sourceModeEl.value;
         settings.smbBgEnabled = settings.videoSourceMode === 'smb';
+        if (settings.videoSourceMode === 'none') {
+            settings.videoResumePoster = '';
+            try {
+                localStorage.setItem(PLAYLIST_ACTIVE_LS_KEY, '0');
+                localStorage.removeItem(PLAYLIST_POSTER_LS_KEY);
+                localStorage.removeItem(PLAYLIST_POSTER_PATH_LS_KEY);
+                delete document.documentElement.dataset.stNsPlaylistBoot;
+                document.documentElement.style.removeProperty('--st-ns-playlist-poster');
+            } catch { /* ignore */ }
+        } else {
+            try {
+                localStorage.setItem(PLAYLIST_ACTIVE_LS_KEY, '1');
+            } catch { /* ignore */ }
+        }
         saveSettingsDebounced();
-        try {
-            localStorage.setItem(PLAYLIST_ACTIVE_LS_KEY, settings.videoSourceMode !== 'none' ? '1' : '0');
-        } catch { /* ignore */ }
+        globalThis.__stNsPlayerBar?.syncVisibility?.();
         if (settings.videoSourceMode === 'none') {
             globalThis.__stNsSmbController?.stop?.();
+        } else {
+            globalThis.__stNsSmbController?.start?.(true);
         }
     });
 
@@ -3641,6 +4536,71 @@ function renderSettingsUi() {
         saveSettingsDebounced();
         renderPanelPlaylistManager();
         globalThis.__stNsPlayerBar?.refresh?.();
+    });
+
+    const galleryPickBtn = document.getElementById('st_ns_pl_gallery_pick_btn');
+    const galleryPickInput = document.getElementById('st_ns_pl_gallery_pick_input');
+    const addPickedFilesToPlaylist = async (filesWithHandles) => {
+        if (!Array.isArray(filesWithHandles) || filesWithHandles.length === 0) return;
+        const activePl = getActivePlaylistObj();
+        let added = 0;
+        let persistedHandles = 0;
+        for (const entry of filesWithHandles) {
+            const file = entry.file;
+            if (!file) continue;
+            const handle = entry.handle || null;
+            const entryId = `gal_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+            const objUrl = URL.createObjectURL(file);
+            galleryBlobUrlMap.set(entryId, objUrl);
+            if (handle) {
+                await saveFsHandle(entryId, handle);
+                persistedHandles++;
+            }
+            activePl.items.push({
+                id: entryId,
+                name: file.name,
+                path: entryId,
+                sourceType: handle ? 'fs_handle' : 'gallery_blob',
+                addedAt: Date.now(),
+            });
+            added++;
+        }
+        if (added > 0) {
+            saveSettingsDebounced();
+            renderPanelPlaylistManager();
+            globalThis.__stNsPlayerBar?.refresh?.();
+            if (typeof toastr !== 'undefined') {
+                const msg = persistedHandles > 0
+                    ? `已零上传加入 ${added} 个视频（已记住文件位置，刷新可用）`
+                    : `已零上传加入 ${added} 个相册视频（当前会话有效，不占空间；刷新后需重选）`;
+                toastr.success(msg, '酒馆伴侣');
+            }
+        }
+    };
+    galleryPickBtn?.addEventListener('click', async () => {
+        if (typeof window.showOpenFilePicker === 'function') {
+            try {
+                const handles = await window.showOpenFilePicker({
+                    multiple: true,
+                    types: [{ description: '视频文件', accept: { 'video/*': ['.mp4', '.webm', '.mkv', '.mov', '.m4v'] } }],
+                });
+                const pairs = [];
+                for (const h of handles) {
+                    const f = await h.getFile();
+                    pairs.push({ file: f, handle: h });
+                }
+                await addPickedFilesToPlaylist(pairs);
+                return;
+            } catch (err) {
+                if (err?.name === 'AbortError') return;
+            }
+        }
+        galleryPickInput?.click();
+    });
+    galleryPickInput?.addEventListener('change', async () => {
+        const files = Array.from(galleryPickInput.files || []);
+        galleryPickInput.value = '';
+        await addPickedFilesToPlaylist(files.map((f) => ({ file: f, handle: null })));
     });
 
     document.getElementById('st_ns_pl_new_btn')?.addEventListener('click', () => {
@@ -4002,13 +4962,62 @@ function renderSettingsUi() {
             }
         } catch { /* ignore */ }
     };
-    syncCacheConfig({ maxMB: Math.max(100, Number(settings.smbCacheMaxMB) || 1024) });
+    syncCacheConfig({
+        maxMB: Math.max(100, Number(settings.smbCacheMaxMB) || 1024),
+        videoMaxKBps: Math.max(0, Number(settings.videoMaxKBps ?? 1536)),
+        videoGenMaxKBps: Math.max(0, Number(settings.videoGenMaxKBps ?? 512)),
+        pausePrefetchDuringGen: settings.pausePrefetchDuringGen !== false,
+    });
     cacheMaxMbEl?.addEventListener('change', () => {
         const val = Math.max(100, Math.min(51200, Math.round(Number(cacheMaxMbEl.value) || 1024)));
         cacheMaxMbEl.value = String(val);
         settings.smbCacheMaxMB = val;
         saveSettingsDebounced();
         syncCacheConfig({ maxMB: val });
+    });
+    const pauseOnGenEl = document.getElementById('st_ns_video_pause_on_gen');
+    const videoMaxKbpsEl = document.getElementById('st_ns_video_max_kbps');
+    const videoGenMaxKbpsEl = document.getElementById('st_ns_video_gen_max_kbps');
+    const videoSlowKbpsEl = document.getElementById('st_ns_video_slow_kbps');
+    const videoSlowSecEl = document.getElementById('st_ns_video_slow_sec');
+    const syncSlowSecDisabled = () => {
+        if (!videoSlowSecEl) return;
+        const off = Number(settings.videoSlowThresholdKBps ?? 100) <= 0;
+        videoSlowSecEl.disabled = off;
+        videoSlowSecEl.style.opacity = off ? '0.45' : '';
+    };
+    syncSlowSecDisabled();
+    videoSlowKbpsEl?.addEventListener('change', () => {
+        const val = Math.max(0, Math.min(51200, Math.round(Number(videoSlowKbpsEl.value) || 0)));
+        videoSlowKbpsEl.value = String(val);
+        settings.videoSlowThresholdKBps = val;
+        syncSlowSecDisabled();
+        saveSettingsDebounced();
+    });
+    videoSlowSecEl?.addEventListener('change', () => {
+        const val = Math.max(2, Math.min(60, Math.round(Number(videoSlowSecEl.value) || 5)));
+        videoSlowSecEl.value = String(val);
+        settings.videoSlowDurationSec = val;
+        saveSettingsDebounced();
+    });
+    pauseOnGenEl?.addEventListener('change', () => {
+        settings.pausePrefetchDuringGen = Boolean(pauseOnGenEl.checked);
+        saveSettingsDebounced();
+        syncCacheConfig({ pausePrefetchDuringGen: settings.pausePrefetchDuringGen });
+    });
+    videoMaxKbpsEl?.addEventListener('change', () => {
+        const val = Math.max(0, Math.min(102400, Math.round(Number(videoMaxKbpsEl.value) || 0)));
+        videoMaxKbpsEl.value = String(val);
+        settings.videoMaxKBps = val;
+        saveSettingsDebounced();
+        syncCacheConfig({ videoMaxKBps: val });
+    });
+    videoGenMaxKbpsEl?.addEventListener('change', () => {
+        const val = Math.max(0, Math.min(102400, Math.round(Number(videoGenMaxKbpsEl.value) || 0)));
+        videoGenMaxKbpsEl.value = String(val);
+        settings.videoGenMaxKBps = val;
+        saveSettingsDebounced();
+        syncCacheConfig({ videoGenMaxKBps: val });
     });
     document.getElementById('st_ns_smb_cache_clear_btn')?.addEventListener('click', async () => {
         await syncCacheConfig({ clear: true });
@@ -4380,7 +5389,7 @@ function renderSettingsUi() {
         await idbClearCdnCache();
         await refreshCdnStatsUi();
         if (globalThis.toastr?.success) {
-            globalThis.toastr.success('已清空本地 CDN 资源缓存', '原生流畅优化');
+            globalThis.toastr.success('已清空本地 CDN 资源缓存', '酒馆伴侣');
         }
     });
     document.getElementById('st_ns_css_snapshot_opt')?.addEventListener('change', () => {
@@ -4395,7 +5404,7 @@ function renderSettingsUi() {
             localStorage.removeItem(CSS_SNAPSHOT_KEY);
             document.getElementById('st_ns_css_snapshot')?.remove();
             if (globalThis.toastr?.success) {
-                globalThis.toastr.success('已清除本地 CSS 样式快照', '原生流畅优化');
+                globalThis.toastr.success('已清除本地 CSS 样式快照', '酒馆伴侣');
             }
         } catch { /* ignore */ }
     });
@@ -4539,7 +5548,17 @@ function installEventStagger() {
 
     const origEmit = eventSource.emit.bind(eventSource);
     const activeEventTokens = new Map();
-    const yieldFrame = () => new Promise((resolve) => {
+    const yieldFrame = (extraMs = 0) => new Promise((resolve) => {
+        if (extraMs > 0) {
+            setTimeout(() => {
+                if (typeof requestAnimationFrame === 'function') {
+                    requestAnimationFrame(() => setTimeout(resolve, 0));
+                } else {
+                    resolve();
+                }
+            }, extraMs);
+            return;
+        }
         if (typeof requestAnimationFrame === 'function') {
             requestAnimationFrame(() => setTimeout(resolve, 0));
         } else {
@@ -4564,7 +5583,7 @@ function installEventStagger() {
         const listeners = this.events[event].slice();
         const emitStart = performance.now();
         let budgetStart = emitStart;
-        const thresholdMs = isInitEvent ? 20 : 14;
+        const thresholdMs = isInitEvent ? 20 : 8;
         try {
             for (let i = 0; i < listeners.length; i++) {
                 if (activeEventTokens.get(event) !== eventToken) {
@@ -4580,12 +5599,22 @@ function installEventStagger() {
                 if (activeEventTokens.get(event) !== eventToken) {
                     return;
                 }
-                // 累计耗时超过阈值或用户正在滑动/打字时，主动让出渲染帧保持手势丝滑
+                // 累计耗时超过阈值或用户正在滑动/打字时，主动让出渲染帧；手势活跃时多让出一段惯性滚动窗口
                 const elapsed = performance.now() - budgetStart;
-                const recentPointer = (performance.now() - (globalThis.__stNsLastPointerAt || 0)) < 180;
+                const recentPointer = (performance.now() - (globalThis.__stNsLastPointerAt || 0)) < 650;
                 const userBusy = !isInitEvent && (isUserScrolling() || isUserTyping() || recentPointer);
                 if (i + 1 < listeners.length && (elapsed >= thresholdMs || userBusy)) {
-                    await yieldFrame();
+                    if (userBusy) {
+                        let waited = 0;
+                        while (waited < 420 && activeEventTokens.get(event) === eventToken) {
+                            await yieldFrame(140);
+                            waited += 140;
+                            const stillPointer = (performance.now() - (globalThis.__stNsLastPointerAt || 0)) < 450;
+                            if (!isUserScrolling() && !stillPointer) break;
+                        }
+                    } else {
+                        await yieldFrame(16);
+                    }
                     budgetStart = performance.now();
                 }
             }
@@ -4609,7 +5638,14 @@ function installEventStagger() {
 }
 
 function applyLastChatPreviewEarly() {
+    try {
+        localStorage.setItem(DISABLE_EARLY_PREVIEW_LS_KEY, (settings.enabled && settings.autoRestoreLastChat) ? '0' : '1');
+    } catch { /* ignore */ }
     if (!settings.enabled || !settings.autoRestoreLastChat) return;
+    if (globalThis.__stNsPreviewApplied || document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]')) {
+        setTailSyncStatus('syncing', '⚡ 正在恢复上次聊天画面（后台加载扩展中）...');
+        return;
+    }
     if (typeof this_chid !== 'undefined' && characters?.[this_chid]?.chat) return;
     const chatEl = document.getElementById('chat');
     if (!chatEl) return;
@@ -4689,53 +5725,123 @@ function installAutoRestoreLastChat() {
         domSaveTimer = window.setTimeout(saveCurrentChatDomSnapshot, 1200);
     };
 
-    const recordCurrentChat = () => {
+    const recordCurrentChat = (useKeepalive = false) => {
+        if (selected_group) {
+            const gFile = getCurrentChatId?.() || '';
+            if (!gFile) return;
+            const entry = { isGroup: true, groupId: String(selected_group), file: String(gFile), updatedAt: Date.now() };
+            try {
+                localStorage.setItem(LAST_ACTIVE_CHAT_KEY, JSON.stringify(entry));
+            } catch { /* ignore */ }
+            fetch('/api/plugins/st-native-smooth-server/last-active-chat', {
+                method: 'POST',
+                headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                body: JSON.stringify({ groupId: String(selected_group), file: String(gFile) }),
+                ...(useKeepalive ? { keepalive: true } : {}),
+            }).catch(() => {});
+            return;
+        }
         if (typeof this_chid === 'undefined' || !characters?.[this_chid]) return;
         const avatar = characters[this_chid].avatar;
         const file = characters[this_chid].chat;
         if (!avatar || !file) return;
+        const entry = { isGroup: false, avatar, file, updatedAt: Date.now() };
         try {
-            localStorage.setItem(LAST_ACTIVE_CHAT_KEY, JSON.stringify({
-                avatar,
-                file,
-                updatedAt: Date.now(),
-            }));
+            localStorage.setItem(LAST_ACTIVE_CHAT_KEY, JSON.stringify(entry));
         } catch { /* ignore */ }
-        scheduleDomSnapshot();
+        fetch('/api/plugins/st-native-smooth-server/last-active-chat', {
+            method: 'POST',
+            headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ avatar, file }),
+            ...(useKeepalive ? { keepalive: true } : {}),
+        }).catch(() => {});
+        if (!useKeepalive) scheduleDomSnapshot();
     };
 
-    eventSource.on(event_types.CHAT_CHANGED, recordCurrentChat);
-    window.addEventListener('pagehide', saveCurrentChatDomSnapshot, { passive: true });
+    eventSource.on(event_types.CHAT_CHANGED, () => recordCurrentChat(false));
+    window.addEventListener('pagehide', () => {
+        saveCurrentChatDomSnapshot();
+        recordCurrentChat(true);
+    }, { passive: true });
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') saveCurrentChatDomSnapshot();
+        if (document.visibilityState === 'hidden') {
+            saveCurrentChatDomSnapshot();
+            recordCurrentChat(true);
+        }
     }, { passive: true });
 
     eventSource.once(event_types.APP_READY, () => {
         if (!settings.enabled || !settings.autoRestoreLastChat) return;
-        if (typeof this_chid !== 'undefined' && characters?.[this_chid]?.chat) return;
-
-        let saved = null;
-        try {
-            const raw = localStorage.getItem(LAST_ACTIVE_CHAT_KEY);
-            if (raw) saved = JSON.parse(raw);
-        } catch { /* ignore */ }
-
-        if (!saved?.avatar || !saved?.file || !Array.isArray(characters)) return;
-        const chidIdx = characters.findIndex((c) => c?.avatar === saved.avatar);
-        if (chidIdx === -1) return;
 
         window.setTimeout(async () => {
             if (!settings.enabled || !settings.autoRestoreLastChat) return;
-            if (typeof this_chid !== 'undefined' && characters?.[this_chid]?.chat) return;
+
+            let localSaved = null;
             try {
-                await selectCharacterById(String(chidIdx), { switchMenu: false });
-                if (characters?.[chidIdx]?.chat !== saved.file) {
-                    await openCharacterChat(saved.file);
+                const raw = localStorage.getItem(LAST_ACTIVE_CHAT_KEY);
+                if (raw) localSaved = JSON.parse(raw);
+            } catch { /* ignore */ }
+
+            let serverSaved = null;
+            try {
+                const res = await fetch('/api/plugins/st-native-smooth-server/last-active-chat');
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data?.ok && data.entry?.file && (data.entry?.avatar || data.entry?.groupId)) {
+                        serverSaved = data.entry;
+                    }
                 }
-            } catch (err) {
-                console.warn('[st-native-smooth] 自动恢复上次聊天失败:', err);
+            } catch { /* ignore */ }
+
+            const isValidEntry = (e) => Boolean(e?.file && (e?.avatar || e?.groupId));
+            // 若服务端记录比本地更新（另一浏览器最后打开或关闭了别的聊天），以服务端最新记录为准
+            const useServer = Boolean(
+                isValidEntry(serverSaved) &&
+                (!isValidEntry(localSaved) || (Number(serverSaved.updatedAt) || 0) > (Number(localSaved.updatedAt) || 0))
+            );
+            const target = useServer ? serverSaved : (isValidEntry(localSaved) ? localSaved : serverSaved);
+
+            const curGroupId = selected_group ? String(selected_group) : '';
+            const curAvatar = (!curGroupId && typeof this_chid !== 'undefined' && characters?.[this_chid]?.avatar) || '';
+            const curFile = curGroupId
+                ? (getCurrentChatId?.() || '')
+                : ((!curGroupId && typeof this_chid !== 'undefined' && characters?.[this_chid]?.chat) || '');
+
+            const isSameAsCurrent = target?.groupId
+                ? (curGroupId === String(target.groupId) && curFile === target.file)
+                : (!curGroupId && curAvatar === target?.avatar && curFile === target?.file);
+
+            if (isValidEntry(target) && (!curFile || (useServer && !isSameAsCurrent))) {
+                try {
+                    localStorage.setItem(LAST_ACTIVE_CHAT_KEY, JSON.stringify(target));
+                } catch { /* ignore */ }
+                if (target.groupId) {
+                    try {
+                        await openGroupById(String(target.groupId));
+                        return;
+                    } catch (err) {
+                        console.warn('[st-native-smooth] 自动恢复群聊失败:', err);
+                    }
+                } else if (target.avatar && Array.isArray(characters)) {
+                    const chidIdx = characters.findIndex((c) => c?.avatar === target.avatar);
+                    if (chidIdx !== -1) {
+                        try {
+                            await selectCharacterById(String(chidIdx), { switchMenu: false });
+                            if (characters?.[chidIdx]?.chat !== target.file) {
+                                await openCharacterChat(target.file);
+                            }
+                            return;
+                        } catch (err) {
+                            console.warn('[st-native-smooth] 自动恢复/同步聊天失败:', err);
+                        }
+                    }
+                }
             }
-        }, 80);
+
+            if ((curAvatar || curGroupId) && curFile) {
+                recordCurrentChat(false);
+            }
+        }, 0);
     });
 }
 
@@ -5060,22 +6166,29 @@ function installAnimatedBgOptimizer() {
         let video = document.getElementById('st_ns_bg_video');
         let swappedOld = null;
 
+        const demoteOldVideo = (oldEl) => {
+            if (!oldEl) return null;
+            oldEl.id = 'st_ns_bg_video_old';
+            oldEl.onended = null;
+            oldEl.onerror = null;
+            oldEl.onplaying = null;
+            oldEl.onpause = null;
+            oldEl.ontimeupdate = null;
+            oldEl.onprogress = null;
+            oldEl.ondurationchange = null;
+            oldEl.onloadedmetadata = null;
+            oldEl.onloadeddata = null;
+            oldEl.onseeked = null;
+            oldEl.muted = true;
+            try { oldEl.pause(); } catch { /* ignore */ }
+            oldEl.style.zIndex = '1';
+            return oldEl;
+        };
+
         if (pre && pre.getAttribute('src') === videoUrl) {
             if (video) {
                 // 双缓冲交接：先让旧视频垫底保持最后一帧，待新视频首帧出画后再销毁旧视频，避免黑屏闪烁
-                video.id = 'st_ns_bg_video_old';
-                video.onended = null;
-                video.onerror = null;
-                video.onplaying = null;
-                video.onpause = null;
-                video.ontimeupdate = null;
-                video.onprogress = null;
-                video.ondurationchange = null;
-                video.onloadedmetadata = null;
-                video.onloadeddata = null;
-                video.muted = true;
-                video.style.zIndex = '1';
-                swappedOld = video;
+                swappedOld = demoteOldVideo(video);
             }
             pre.id = 'st_ns_bg_video';
             pre.style.zIndex = '2';
@@ -5083,6 +6196,11 @@ function installAnimatedBgOptimizer() {
             video = pre;
         } else {
             if (pre) removeVideoNodeSafely(pre);
+            if (video && video.getAttribute('src') !== videoUrl) {
+                // 手动切换或未命中预热时，同样保留旧视频最后一帧垫底，避免直接换 src 导致黑屏闪烁
+                swappedOld = demoteOldVideo(video);
+                video = null;
+            }
             if (!video) {
                 video = document.createElement('video');
                 video.id = 'st_ns_bg_video';
@@ -5090,6 +6208,10 @@ function installAnimatedBgOptimizer() {
                 video.playsInline = true;
                 video.setAttribute('playsinline', '');
                 video.setAttribute('webkit-playsinline', '');
+                if (swappedOld) {
+                    video.style.opacity = '0';
+                    video.style.zIndex = '2';
+                }
                 bg1.appendChild(video);
             }
         }
@@ -5113,11 +6235,19 @@ function installAnimatedBgOptimizer() {
             }
         };
         if (swappedOld) {
+            let swappedDone = false;
+            const safeFinalizeSwap = () => {
+                if (swappedDone) return;
+                swappedDone = true;
+                finalizeSwap();
+            };
             if (video.readyState >= 3) {
-                requestAnimationFrame(finalizeSwap);
+                requestAnimationFrame(safeFinalizeSwap);
             } else {
-                video.addEventListener('playing', finalizeSwap, { once: true });
-                window.setTimeout(finalizeSwap, 180);
+                video.addEventListener('playing', safeFinalizeSwap, { once: true });
+                video.addEventListener('loadeddata', () => requestAnimationFrame(safeFinalizeSwap), { once: true });
+                // 若有静止帧兜底或网络较慢，最多垫底 2.5s
+                window.setTimeout(safeFinalizeSwap, 2500);
             }
         } else {
             video.style.opacity = '';
@@ -5167,24 +6297,44 @@ function installAnimatedBgOptimizer() {
         return 'none';
     };
     const getPlaylistPosterSync = () => {
-        if (settings.videoResumePoster) return settings.videoResumePoster;
-        try { return localStorage.getItem(PLAYLIST_POSTER_LS_KEY) || ''; } catch { return ''; }
+        try {
+            const activePath = localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || settings.videoResumePath || '';
+            const lsPoster = localStorage.getItem(PLAYLIST_POSTER_LS_KEY) || '';
+            const lsPosterPath = localStorage.getItem(PLAYLIST_POSTER_PATH_LS_KEY) || '';
+            if (lsPoster && (!activePath || lsPosterPath === activePath)) {
+                return lsPoster;
+            }
+            if (settings.videoResumePoster && (!activePath || settings.videoResumePath === activePath)) {
+                return settings.videoResumePoster;
+            }
+            return '';
+        } catch {
+            return settings.videoResumePoster || '';
+        }
     };
-    const syncBootLock = (active, poster = '') => {
+    const syncBootLock = (active, poster = '', posterPath = '') => {
         try {
             localStorage.setItem(PLAYLIST_ACTIVE_LS_KEY, active ? '1' : '0');
             if (active) {
                 document.documentElement.dataset.stNsPlaylistBoot = '1';
                 document.documentElement.style.setProperty('--st-ns-playlist-poster', poster ? `url("${poster}")` : 'none');
                 if (poster) {
+                    const resolvedPath = posterPath || settings.videoResumePath || localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || '';
                     localStorage.setItem(PLAYLIST_POSTER_LS_KEY, poster);
+                    if (resolvedPath) {
+                        localStorage.setItem(PLAYLIST_POSTER_PATH_LS_KEY, resolvedPath);
+                    } else {
+                        localStorage.removeItem(PLAYLIST_POSTER_PATH_LS_KEY);
+                    }
                 } else {
                     localStorage.removeItem(PLAYLIST_POSTER_LS_KEY);
+                    localStorage.removeItem(PLAYLIST_POSTER_PATH_LS_KEY);
                 }
             } else {
                 delete document.documentElement.dataset.stNsPlaylistBoot;
                 document.documentElement.style.removeProperty('--st-ns-playlist-poster');
                 localStorage.removeItem(PLAYLIST_POSTER_LS_KEY);
+                localStorage.removeItem(PLAYLIST_POSTER_PATH_LS_KEY);
             }
         } catch { /* ignore */ }
     };
@@ -5249,8 +6399,8 @@ function installAnimatedBgOptimizer() {
             }
             return;
         }
-        if (!settings.bgAnimatedDefer) return;
         const url = extractBgUrl(bg1.style.backgroundImage);
+        if (!settings.bgAnimatedDefer && !(url && isMp4Url(url) && settings.mp4BgEnabled)) return;
         if (!url) {
             deferredToken++;
             activeWebpUrl = '';
@@ -5279,8 +6429,8 @@ function installAnimatedBgOptimizer() {
             return;
         }
 
-        // 若已经激活同一个动图/视频 URL，拦截重复赋值导致的帧重置闪烁
-        if (activeWebpUrl === url) return;
+        // 若已经激活同一个动图/视频 URL，且视频标签仍在，才拦截重复赋值导致的帧重置闪烁
+        if (activeWebpUrl === url && (!isMp4Url(url) || document.getElementById('st_ns_bg_video'))) return;
 
         const token = ++deferredToken;
         if (isStartupBusy()) {
@@ -5467,10 +6617,14 @@ function installAnimatedBgOptimizer() {
         }).catch(() => {});
     };
 
+    let prefetchScheduleTimer = 0;
+    let onCurrentCacheFinished = null;
     const clearPlaybackTimers = () => {
         if (activeCacheTimer) { clearInterval(activeCacheTimer); activeCacheTimer = 0; }
         if (prebufferGateTimer) { clearInterval(prebufferGateTimer); prebufferGateTimer = 0; }
         if (waitingNextCacheTimer) { clearInterval(waitingNextCacheTimer); waitingNextCacheTimer = 0; }
+        if (prefetchScheduleTimer) { clearTimeout(prefetchScheduleTimer); prefetchScheduleTimer = 0; }
+        onCurrentCacheFinished = null;
         prebufferGateBypassed = false;
     };
 
@@ -5687,6 +6841,9 @@ function installAnimatedBgOptimizer() {
         activeCacheTarget = cacheTarget;
         activeCacheProgress = mode === 'local' || (settings.smbCacheMode || 'preload') === 'off' ? 1 : 0;
 
+        const switchedVideo = settings.videoResumePath !== item.path;
+        let hasCapturedCurrentPoster = false;
+        const currentPosterResumeKey = `playlist::${mode}::${item.path}`;
         let savedTime = getSavedProgressForPath(item.path);
         const hasSavedTime = savedTime > 1;
         let restoredResumeTime = !hasSavedTime;
@@ -5698,7 +6855,21 @@ function installAnimatedBgOptimizer() {
             if (settings.videoResumeName) localStorage.setItem(VIDEO_RESUME_NAME_LS_KEY, settings.videoResumeName);
             localStorage.setItem(VIDEO_RESUME_TIME_LS_KEY, String(settings.videoResumeTime));
         } catch { /* ignore */ }
+        if (switchedVideo) {
+            const cachedOwnPoster = getPosterSync(currentPosterResumeKey);
+            if (cachedOwnPoster) {
+                settings.videoResumePoster = cachedOwnPoster;
+                syncBootLock(true, cachedOwnPoster, item.path);
+            }
+        }
 
+        globalThis.__stNsActiveBeaconVideo = {
+            mode,
+            path: item.path,
+            sid: cacheTarget?.sid || '',
+            posterKey: currentPosterResumeKey,
+            getTime: () => (vEl && Number.isFinite(vEl.currentTime) ? vEl.currentTime : 0),
+        };
         let lastTimePersistAt = 0;
         const persistCurrentTime = (force = false) => {
             if (!restoredResumeTime || !vEl || !Number.isFinite(vEl.duration) || vEl.duration <= 0) return;
@@ -5715,6 +6886,23 @@ function installAnimatedBgOptimizer() {
             if (force) saveSettingsDebounced();
         };
 
+        let posterCaptureTimer = 0;
+        const scheduleBackgroundPosterCapture = (skipDark = false, delayMs = 350) => {
+            clearTimeout(posterCaptureTimer);
+            posterCaptureTimer = window.setTimeout(() => {
+                if (runId !== smbRunId || getActivePlaylistMode() === 'none') return;
+                const frame = grabFrameFromVideoElement(vEl, 480, skipDark)
+                    || (skipDark ? grabFrameFromVideoElement(vEl, 480, false) : null);
+                if (frame) {
+                    saveCurrentPosterFrame(frame);
+                } else if (settings.videoResumePath !== item.path) {
+                    settings.videoResumePath = item.path;
+                    saveSettingsDebounced();
+                }
+            }, delayMs);
+        };
+
+        let lastPosterCaptureAt = 0;
         vEl.onplaying = () => {
             smbConsecutiveErrors = 0;
             if (item.invalid) {
@@ -5724,6 +6912,18 @@ function installAnimatedBgOptimizer() {
             }
             unavailableItemIds.delete(item.id);
             globalThis.__stNsPlayerBar?.refresh?.();
+            const now = Date.now();
+            if (!hasCapturedCurrentPoster || now - lastPosterCaptureAt > 1500) {
+                lastPosterCaptureAt = now;
+                scheduleBackgroundPosterCapture(!hasCapturedCurrentPoster, 350);
+            }
+        };
+        vEl.onseeked = () => {
+            if (runId !== smbRunId) return;
+            const now = Date.now();
+            if (now - lastPosterCaptureAt < 1000) return;
+            lastPosterCaptureAt = now;
+            scheduleBackgroundPosterCapture(false, 250);
         };
         vEl.onpause = () => {
             persistCurrentTime(true);
@@ -5732,6 +6932,12 @@ function installAnimatedBgOptimizer() {
         vEl.ontimeupdate = () => {
             persistCurrentTime(false);
             globalThis.__stNsPlayerBar?.updateProgress?.();
+            // 低频（每 8s）兜底更新静止帧，即使无 ffmpeg 也能贴近最后播放画面
+            const now = Date.now();
+            if (now - lastPosterCaptureAt > 8000 && vEl.readyState >= 2 && !vEl.paused) {
+                lastPosterCaptureAt = now;
+                scheduleBackgroundPosterCapture(false, 50);
+            }
         };
         vEl.onprogress = () => globalThis.__stNsPlayerBar?.updateProgress?.();
         vEl.ondurationchange = () => globalThis.__stNsPlayerBar?.updateProgress?.();
@@ -5748,23 +6954,35 @@ function installAnimatedBgOptimizer() {
                 if (st?.ok) {
                     activeCacheProgress = st.status === 'cached' ? 1 : Math.max(activeCacheProgress, Number(st.progress) || 0);
                     globalThis.__stNsPlayerBar?.updateProgress?.();
-                    if (st.status === 'cached' || st.status === 'error') {
+                    if (st.status === 'cached' || st.status === 'partial' || st.status === 'error') {
                         if (activeCacheTimer) { clearInterval(activeCacheTimer); activeCacheTimer = 0; }
+                        if ((st.status === 'cached' || st.status === 'partial') && typeof onCurrentCacheFinished === 'function') {
+                            const cb = onCurrentCacheFinished;
+                            onCurrentCacheFinished = null;
+                            cb();
+                        }
                         return;
                     }
                     if (st.status === 'downloading') {
+                        const slowThresholdKBps = Math.max(0, Number(settings.videoSlowThresholdKBps ?? 100));
+                        const slowLimitSec = Math.max(2, Math.min(60, Number(settings.videoSlowDurationSec ?? 5)));
+                        if (slowThresholdKBps <= 0) {
+                            slowStreakSec = 0;
+                            return;
+                        }
                         const elapsed = Number(st.elapsedSec) || 0;
                         const speedBps = Number(st.speedBps) || 0;
                         const totalSize = Number(st.totalSize) || 0;
                         const dur = Number(vEl?.duration) || 0;
                         const bitrateBps = dur > 0 && totalSize > 0 ? totalSize / dur : 0;
-                        const isTooSlow = elapsed >= 5 && (
-                            (speedBps > 0 && speedBps < 100 * 1024)
-                            || (elapsed >= 6 && Number(st.downloadedBytes || 0) < 64 * 1024)
-                            || (bitrateBps > 0 && speedBps > 0 && speedBps < 250 * 1024 && speedBps < bitrateBps * 0.25)
+                        const thresholdBps = slowThresholdKBps * 1024;
+                        const isTooSlow = elapsed >= 4 && (
+                            (speedBps > 0 && speedBps < thresholdBps)
+                            || (elapsed >= Math.max(5, slowLimitSec) && Number(st.downloadedBytes || 0) < 64 * 1024)
+                            || (bitrateBps > 0 && speedBps > 0 && speedBps < Math.max(thresholdBps, 250 * 1024) && speedBps < bitrateBps * 0.25)
                         );
                         slowStreakSec = isTooSlow ? (slowStreakSec + 1) : 0;
-                        if (slowStreakSec >= 5) {
+                        if (slowStreakSec >= slowLimitSec) {
                             slowAborted = true;
                             clearPlaybackTimers();
                             abortServerCache(cacheTarget.type, cacheTarget.sid, cacheTarget.path);
@@ -5817,8 +7035,8 @@ function installAnimatedBgOptimizer() {
 
             const st = await queryCacheStatus(cacheTarget.type, cacheTarget.sid, cacheTarget.path);
             if (runId !== smbRunId || prebufferGateBypassed || !st?.ok) return;
-            if (st.status === 'cached') {
-                activeCacheProgress = 1;
+            if (st.status === 'cached' || st.status === 'partial') {
+                activeCacheProgress = st.status === 'cached' ? 1 : (Number(st.progress) || 0);
                 globalThis.__stNsPlayerBar?.updateProgress?.();
                 return;
             }
@@ -5868,59 +7086,51 @@ function installAnimatedBgOptimizer() {
             runPrebufferGate();
         }
 
+        const saveCurrentPosterFrame = (frameUrl) => {
+            if (!frameUrl || runId !== smbRunId || getActivePlaylistMode() === 'none') return;
+            hasCapturedCurrentPoster = true;
+            // 超大 base64 同步压缩一个 480px 轻量版写入 localStorage，防止超限跳过导致残留下一个旧视频的静止帧
+            let lsPoster = frameUrl;
+            if (lsPoster.length > 240 * 1024) {
+                lsPoster = grabFrameFromVideoElement(vEl, 480, false) || '';
+            }
+            // 先即时把新帧贴到 #bg1 底层，避免等网络请求期间仍显示旧视频静止帧
+            if (lsPoster && lsPoster.length <= 240 * 1024) {
+                syncBootLock(true, lsPoster, item.path);
+            }
+            isSelfMutating = true;
+            bg1.style.backgroundImage = `url("${frameUrl}")`;
+            window.setTimeout(() => { isSelfMutating = false; }, 0);
+
+            savePoster(currentPosterResumeKey, frameUrl).then((shortUrl) => {
+                if (runId !== smbRunId || getActivePlaylistMode() === 'none') return;
+                const finalPoster = shortUrl || frameUrl;
+                settings.videoResumePath = item.path;
+                settings.videoResumePoster = finalPoster;
+                const persistLsPoster = finalPoster.length <= 240 * 1024 ? finalPoster : lsPoster;
+                if (persistLsPoster && persistLsPoster.length <= 240 * 1024) {
+                    syncBootLock(true, persistLsPoster, item.path);
+                }
+                isSelfMutating = true;
+                bg1.style.backgroundImage = `url("${finalPoster}")`;
+                window.setTimeout(() => { isSelfMutating = false; }, 0);
+                saveSettingsDebounced();
+            }).catch(() => {});
+        };
+
         let handledLoaded = false;
         const handleLoaded = () => {
             if (handledLoaded || runId !== smbRunId) return;
             handledLoaded = true;
-            const saveFrame = (frameUrl) => {
-                if (!frameUrl) return;
-                // 先即时把新帧贴到 #bg1 底层，避免等网络请求期间仍显示旧视频静止帧
-                syncBootLock(true, frameUrl);
-                isSelfMutating = true;
-                bg1.style.backgroundImage = `url("${frameUrl}")`;
-                window.setTimeout(() => { isSelfMutating = false; }, 0);
-
-                const resumeKey = `playlist::${mode}::${item.path}`;
-                savePoster(resumeKey, frameUrl).then((shortUrl) => {
-                    if (runId !== smbRunId) return;
-                    const finalPoster = shortUrl || frameUrl;
-                    settings.videoResumePath = item.path;
-                    settings.videoResumePoster = finalPoster;
-                    syncBootLock(true, finalPoster);
-                    isSelfMutating = true;
-                    bg1.style.backgroundImage = `url("${finalPoster}")`;
-                    window.setTimeout(() => { isSelfMutating = false; }, 0);
-                    try {
-                        if (finalPoster.length <= 240 * 1024) {
-                            localStorage.setItem(PLAYLIST_POSTER_LS_KEY, finalPoster);
-                        }
-                    } catch { /* ignore */ }
-                    saveSettingsDebounced();
-                }).catch(() => {});
-            };
-            const frameDataUrl = grabFrameFromVideoElement(vEl, 720, true);
-            const layoutResult = applyVideoFitAndRotation(vEl, frameDataUrl || '');
+            const layoutResult = applyVideoFitAndRotation(vEl, '');
             if (layoutResult === 'skip') {
                 smbFailedPaths.add(item.path);
                 setSmbStatus(`跳过横向视频: ${item.name}`);
                 window.setTimeout(() => playNextOrPrev(1, runId), 100);
                 return;
             }
-            if (frameDataUrl) {
-                saveFrame(frameDataUrl);
-            } else {
-                window.setTimeout(() => {
-                    if (runId !== smbRunId) return;
-                    const retryFrame = grabFrameFromVideoElement(vEl, 720, false);
-                    if (retryFrame) {
-                        applyVideoFitAndRotation(vEl, retryFrame);
-                        saveFrame(retryFrame);
-                    } else if (settings.videoResumePath !== item.path) {
-                        settings.videoResumePath = item.path;
-                        saveSettingsDebounced();
-                    }
-                }, 700);
-            }
+            // 后台空闲时再抓静止帧，不阻塞当前视频切换与播放进程
+            scheduleBackgroundPosterCapture(true, 450);
         };
 
         vEl.onloadeddata = handleLoaded;
@@ -5929,10 +7139,11 @@ function installAnimatedBgOptimizer() {
         }
     };
 
-    const markItemInvalid = (item) => {
+    const markItemInvalid = (item, permanent = false) => {
         if (!item) return;
         if (item.id) unavailableItemIds.add(item.id);
-        if (!item.invalid) {
+        // 仅明确永久失效（如本地授权句柄丢失且无路径）才持久化 invalid；网络/SMB/临时离线绝不永久标红列表
+        if (permanent && !item.invalid) {
             item.invalid = true;
             saveSettingsDebounced();
         }
@@ -5942,6 +7153,40 @@ function installAnimatedBgOptimizer() {
 
     const resolveAndPlayPlaylistEntry = async (runId, item) => {
         if (runId !== smbRunId || !item) return false;
+        if (item.sourceType === 'gallery_blob' || item.sourceType === 'fs_handle') {
+            let blobUrl = galleryBlobUrlMap.get(item.id) || '';
+            if (!blobUrl && item.sourceType === 'fs_handle') {
+                const handle = await loadFsHandle(item.id);
+                if (handle) {
+                    try {
+                        let perm = await handle.queryPermission?.({ mode: 'read' });
+                        if (perm !== 'granted') perm = await handle.requestPermission?.({ mode: 'read' });
+                        if (perm === 'granted') {
+                            const file = await handle.getFile();
+                            blobUrl = URL.createObjectURL(file);
+                            galleryBlobUrlMap.set(item.id, blobUrl);
+                        }
+                    } catch { /* ignore */ }
+                }
+            }
+            if (runId !== smbRunId) return false;
+            if (!blobUrl) {
+                markItemInvalid(item, true);
+                return false;
+            }
+            unavailableItemIds.delete(item.id);
+            currentPlayingItem = item;
+            setSmbStatus(`播放列表: ${item.name}`);
+            globalThis.__stNsBgState = { mode: 'playlist-gallery', url: item.name, switchedAt: Math.round(performance.now()) };
+            mountVideoPlayer(blobUrl, {
+                playlistMode: true,
+                item,
+                resumeTime: getSavedProgressForPath(item.path),
+            });
+            bindActiveVideoEvents(runId, item, item.sourceType, null);
+            globalThis.__stNsPlayerBar?.refresh?.();
+            return true;
+        }
         if (item.sourceType === 'web') {
             try {
                 let data = null;
@@ -5988,7 +7233,11 @@ function installAnimatedBgOptimizer() {
                     const cacheTarget = { type: 'web', sid: data.sessionId, path: data.url };
                     resolvedSessionCache.set(item.id, cacheTarget);
                     bindActiveVideoEvents(runId, item, 'web', cacheTarget);
-                    schedulePlaylistNextPrefetch(runId);
+                    if ((settings.smbCacheMode || 'preload') === 'preload') {
+                        onCurrentCacheFinished = () => schedulePlaylistNextPrefetch(runId);
+                    } else {
+                        schedulePlaylistNextPrefetch(runId);
+                    }
                     globalThis.__stNsPlayerBar?.refresh?.();
                     return true;
                 }
@@ -6131,7 +7380,11 @@ function installAnimatedBgOptimizer() {
                 const cacheTarget = { type: 'smb', sid: data.sessionId, path: data.path };
                 resolvedSessionCache.set(item.id, cacheTarget);
                 bindActiveVideoEvents(runId, item, 'smb', cacheTarget);
-                schedulePlaylistNextPrefetch(runId);
+                if ((settings.smbCacheMode || 'preload') === 'preload') {
+                    onCurrentCacheFinished = () => schedulePlaylistNextPrefetch(runId);
+                } else {
+                    schedulePlaylistNextPrefetch(runId);
+                }
                 globalThis.__stNsPlayerBar?.refresh?.();
                 return true;
             }
@@ -6271,7 +7524,9 @@ function installAnimatedBgOptimizer() {
         pendingNextPlaylistItem = nextItem;
         if (upcoming.length === 0) return;
 
-        window.setTimeout(async () => {
+        clearTimeout(prefetchScheduleTimer);
+        prefetchScheduleTimer = window.setTimeout(async () => {
+            prefetchScheduleTimer = 0;
             if (runId !== smbRunId) return;
             const preloadEnabled = (settings.smbCacheMode || 'preload') === 'preload';
             for (let idx = 0; idx < upcoming.length; idx++) {
@@ -6320,7 +7575,9 @@ function installAnimatedBgOptimizer() {
         const nextItem = upcoming[0] || candidates[(curIndex + 1) % candidates.length];
         pendingNextPlaylistItem = nextItem;
         if (!smbSessionId) return;
-        window.setTimeout(async () => {
+        clearTimeout(prefetchScheduleTimer);
+        prefetchScheduleTimer = window.setTimeout(async () => {
+            prefetchScheduleTimer = 0;
             if (runId !== smbRunId) return;
             const preloadEnabled = (settings.smbCacheMode || 'preload') === 'preload';
             for (let idx = 0; idx < upcoming.length; idx++) {
@@ -6575,12 +7832,17 @@ function installAnimatedBgOptimizer() {
         currentPlayingItem = null;
         syncBootLock(false);
         setSmbStatus('已停止');
+        deferredToken++;
+        activeWebpUrl = '';
         unmountVideoPlayer();
         bg1.style.backgroundColor = '';
         if (background_settings?.url) {
             isSelfMutating = true;
             bg1.style.backgroundImage = background_settings.url;
-            window.setTimeout(() => { isSelfMutating = false; }, 0);
+            window.setTimeout(() => {
+                isSelfMutating = false;
+                handleBg1Mutation();
+            }, 0);
         }
         globalThis.__stNsPlayerBar?.refresh?.();
     };
@@ -6901,10 +8163,57 @@ function installAnimatedBgOptimizer() {
         },
     };
 
+    const syncLatestBackendPosterOnHide = () => {
+        if (getActivePlaylistMode() === 'none') return;
+        const info = globalThis.__stNsActiveBeaconVideo;
+        if (!info?.path) return;
+        try {
+            const time = info.getTime();
+            const payload = JSON.stringify({
+                mode: info.mode,
+                path: info.path,
+                sid: info.sid,
+                time,
+                posterKey: info.posterKey,
+                userScope: USER_SCOPE_ID,
+            });
+            fetch('/api/plugins/st-native-smooth-server/video-poster-sync', {
+                method: 'POST',
+                headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                body: payload,
+                keepalive: true,
+            }).catch(() => {});
+        } catch { /* ignore */ }
+    };
+    window.addEventListener('pagehide', syncLatestBackendPosterOnHide);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+            syncLatestBackendPosterOnHide();
+        }
+    });
+
     const activeModeOnBoot = getActivePlaylistMode();
     if (activeModeOnBoot !== 'none') {
         // 冷启动先接管主题背景并贴上次记住的局域网/本地视频首帧静图，完全不阻塞主线程
         applyPlaylistPosterToBg1();
+        // 若后端在网页关闭期间用 ffmpeg 抽出了最新秒数的静止帧，静默拉取并同步覆盖
+        const bootResumePath = (() => {
+            try { return localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || settings.videoResumePath || ''; } catch { return settings.videoResumePath || ''; }
+        })();
+        if (bootResumePath) {
+            fetch(`/api/plugins/st-native-smooth-server/latest-video-poster?userScope=${encodeURIComponent(USER_SCOPE_ID)}&path=${encodeURIComponent(bootResumePath)}`)
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d) => {
+                    if (d?.ok && d.entry?.posterUrl && d.entry.path === bootResumePath && getActivePlaylistMode() !== 'none') {
+                        settings.videoResumePoster = d.entry.posterUrl;
+                        syncBootLock(true, d.entry.posterUrl, bootResumePath);
+                        isSelfMutating = true;
+                        bg1.style.backgroundImage = `url("${d.entry.posterUrl}")`;
+                        window.setTimeout(() => { isSelfMutating = false; }, 0);
+                        saveSettingsDebounced();
+                    }
+                }).catch(() => {});
+        }
         window.setTimeout(() => startSmbPlaylist(false), 1400);
     }
 }
@@ -6933,6 +8242,7 @@ function installTopVideoPlayerBar() {
             <span id="st_ns_pb_time" class="st-ns-pb-time">00:00 / 00:00</span>
         </div>
         <div class="st-ns-pb-main-row">
+            <button id="st_ns_pb_hide" type="button" class="st-ns-pb-btn" title="隐藏控制器（需连续点两次确认，可在扩展中重新打开）"><i class="fa-solid fa-eye-slash"></i></button>
             <div class="st-ns-pb-title" title="点击查看/收起播放列表">
                 <span id="st_ns_pb_dot" class="st-ns-pb-dot"></span>
                 <span id="st_ns_pb_name" class="st-ns-pb-name">背景视频就绪</span>
@@ -6947,7 +8257,6 @@ function installTopVideoPlayerBar() {
                 <button id="st_ns_pb_fav" type="button" class="st-ns-pb-btn st-ns-pb-fav" title="点击加入「喜欢」列表"><i class="fa-solid fa-heart"></i></button>
                 <button id="st_ns_pb_list_btn" type="button" class="st-ns-pb-btn" title="切换与查看播放列表"><i class="fa-solid fa-list"></i></button>
                 <button id="st_ns_pb_collapse" type="button" class="st-ns-pb-btn" title="收起为小按钮"><i class="fa-solid fa-chevron-up"></i></button>
-                <button id="st_ns_pb_hide" type="button" class="st-ns-pb-btn" title="隐藏（可在扩展中重新打开）"><i class="fa-solid fa-eye-slash"></i></button>
             </div>
         </div>
     `;
@@ -7248,7 +8557,16 @@ function installTopVideoPlayerBar() {
         let browserBufPct = 0;
         if (v && dur > 0 && v.buffered && v.buffered.length > 0) {
             try {
-                browserBufPct = Math.min(100, Math.max(0, (v.buffered.end(v.buffered.length - 1) / dur) * 100));
+                // 仅取覆盖当前播放位置的连续缓冲区间终点，避免把远端碎片缓冲误画成从头到尾已缓存
+                let continuousEnd = 0;
+                for (let i = 0; i < v.buffered.length; i++) {
+                    const start = v.buffered.start(i);
+                    const end = v.buffered.end(i);
+                    if (cur >= start - 0.5 && cur <= end + 0.5) {
+                        continuousEnd = Math.max(continuousEnd, end);
+                    }
+                }
+                browserBufPct = Math.min(100, Math.max(0, (continuousEnd / dur) * 100));
             } catch { /* ignore */ }
         }
         const serverCachePct = Math.min(100, Math.max(0, (Number(globalThis.__stNsSmbController?.getCacheProgress?.()) || 0) * 100));
@@ -7260,14 +8578,25 @@ function installTopVideoPlayerBar() {
     };
 
     const syncVisibility = () => {
-        const visible = settings.enabled && settings.playerBarVisible !== false;
+        const playlistActive = (settings.videoSourceMode || 'none') !== 'none';
+        const visible = settings.enabled && playlistActive && settings.playerBarVisible !== false;
         const collapsed = !!settings.playerBarCollapsed;
         bar.classList.toggle('is-open', visible && !collapsed);
         mini.classList.toggle('is-open', visible && collapsed);
         if (!visible || collapsed) pop.classList.remove('is-open');
         updateTopbarAnchor();
         const cb = document.getElementById('st_ns_player_bar_visible');
-        if (cb) cb.checked = settings.playerBarVisible !== false;
+        if (cb) {
+            cb.checked = settings.playerBarVisible !== false;
+            cb.disabled = !playlistActive;
+            const lbl = cb.closest('label');
+            if (lbl) {
+                lbl.classList.toggle('st-ns-disabled-label', !playlistActive);
+                lbl.title = playlistActive
+                    ? '显示或隐藏消息页顶部视频播放控制器'
+                    : '当前为酒馆背景模式，切回播放列表后可调整';
+            }
+        }
     };
 
     const refresh = () => {
@@ -7459,11 +8788,26 @@ function installTopVideoPlayerBar() {
         saveSettingsDebounced();
         syncVisibility();
     });
-    document.getElementById('st_ns_pb_hide')?.addEventListener('click', () => {
+    let hideConfirmTimer = 0;
+    document.getElementById('st_ns_pb_hide')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const hideBtn = e.currentTarget;
+        if (!(hideBtn instanceof HTMLElement)) return;
+        if (!hideBtn.classList.contains('is-confirming')) {
+            hideBtn.classList.add('is-confirming');
+            clearTimeout(hideConfirmTimer);
+            hideConfirmTimer = window.setTimeout(() => {
+                hideBtn.classList.remove('is-confirming');
+            }, 2500);
+            showPlayerMiniToast('再点一次隐藏播放控制器', 'info');
+            return;
+        }
+        clearTimeout(hideConfirmTimer);
+        hideBtn.classList.remove('is-confirming');
         settings.playerBarVisible = false;
         saveSettingsDebounced();
         syncVisibility();
-        if (typeof toastr !== 'undefined') toastr.info('已隐藏顶部视频控制器，可在「原生流畅优化 → 界面与背景」重新开启');
+        if (typeof toastr !== 'undefined') toastr.info('已隐藏顶部视频控制器，可在「酒馆伴侣 → 视频背景」重新开启');
     });
 
     document.getElementById('st_ns_pb_mode')?.addEventListener('click', () => {
@@ -7513,6 +8857,171 @@ function installTopVideoPlayerBar() {
     refresh();
 }
 
+function installNativeBgCompanionTabs() {
+    if (globalThis.__stNsBgTabsInstalled) return;
+    globalThis.__stNsBgTabsInstalled = true;
+
+    const THUMB_PREFIX = 'st_ns_bg_thumb_v1:';
+    const thumbQueue = [];
+    let thumbBusy = false;
+
+    const captureVideoThumb = (videoSrc) => new Promise((resolve) => {
+        const video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'auto';
+        let done = false;
+        const finish = (dataUrl) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try {
+                video.pause();
+                video.removeAttribute('src');
+                video.load();
+            } catch { /* ignore */ }
+            resolve(dataUrl || null);
+        };
+        const timer = setTimeout(() => finish(null), 10000);
+        const grabFrame = () => {
+            if (done || video.readyState < 2) return;
+            try {
+                if (!video.videoWidth || !video.videoHeight) return finish(null);
+                const canvas = document.createElement('canvas');
+                const w = 240;
+                const h = Math.max(80, Math.min(360, Math.round((video.videoHeight / video.videoWidth) * w)));
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return finish(null);
+                ctx.drawImage(video, 0, 0, w, h);
+                finish(canvas.toDataURL('image/jpeg', 0.72));
+            } catch {
+                finish(null);
+            }
+        };
+        video.addEventListener('loadedmetadata', () => {
+            try {
+                const dur = Number(video.duration);
+                if (Number.isFinite(dur) && dur > 0.3) {
+                    video.currentTime = Math.min(0.3, dur * 0.15);
+                }
+                video.play().catch(() => {});
+            } catch { /* ignore */ }
+        }, { once: true });
+        video.addEventListener('seeked', grabFrame);
+        video.addEventListener('loadeddata', grabFrame);
+        video.addEventListener('canplay', grabFrame);
+        video.addEventListener('timeupdate', grabFrame);
+        video.addEventListener('error', () => finish(null), { once: true });
+        video.src = videoSrc;
+    });
+
+    const drainThumbQueue = async () => {
+        if (thumbBusy) return;
+        thumbBusy = true;
+        try {
+            while (thumbQueue.length > 0) {
+                const task = thumbQueue.shift();
+                if (!task || !task.clipper?.isConnected) continue;
+                const key = THUMB_PREFIX + task.bgfile;
+                let cached = null;
+                try { cached = localStorage.getItem(key); } catch { /* ignore */ }
+                if (!cached) {
+                    cached = await captureVideoThumb(task.src);
+                    if (cached) {
+                        try { localStorage.setItem(key, cached); } catch { /* ignore */ }
+                    }
+                }
+                if (cached && task.clipper?.isConnected) {
+                    task.clipper.classList.remove('lazy-load-background');
+                    task.clipper.style.setProperty('--st-ns-thumb', `url("${cached}")`);
+                    task.clipper.style.backgroundImage = `url("${cached}")`;
+                    task.clipper.dataset.stNsThumbApplied = '1';
+                }
+            }
+        } finally {
+            thumbBusy = false;
+        }
+    };
+
+    const hydrateVideoThumbnails = () => {
+        const bgRoot = document.getElementById('Backgrounds');
+        if (!bgRoot) return;
+        const cards = bgRoot.querySelectorAll('.bg_example[bgfile$=".mp4" i], .bg_example[bgfile$=".webm" i]');
+        for (const card of cards) {
+            const bgfile = card.getAttribute('bgfile');
+            const clipper = card.querySelector('.thumbnail-clipper');
+            if (!bgfile || !clipper || clipper.dataset.stNsThumbApplied === '1') continue;
+            let cached = null;
+            try { cached = localStorage.getItem(THUMB_PREFIX + bgfile); } catch { /* ignore */ }
+            if (cached) {
+                clipper.classList.remove('lazy-load-background');
+                clipper.style.setProperty('--st-ns-thumb', `url("${cached}")`);
+                clipper.style.backgroundImage = `url("${cached}")`;
+                clipper.dataset.stNsThumbApplied = '1';
+                continue;
+            }
+            const isCustom = card.getAttribute('custom') === 'true';
+            const src = isCustom ? bgfile : `backgrounds/${encodeURIComponent(bgfile)}`;
+            if (!thumbQueue.some((t) => t.bgfile === bgfile && t.clipper === clipper)) {
+                thumbQueue.push({ bgfile, src, clipper });
+            }
+        }
+        if (thumbQueue.length > 0) drainThumbQueue();
+    };
+
+    const ensureSubtabs = () => {
+        const bgRoot = document.getElementById('Backgrounds');
+        const bgGlobalTab = document.getElementById('bg_global_tab');
+        if (!bgRoot || !bgGlobalTab) return;
+        if (!bgRoot.dataset.stNsBgTab) {
+            bgRoot.dataset.stNsBgTab = 'native';
+        }
+        if (document.getElementById('st_ns_bg_subtabs')) return;
+
+        const bar = document.createElement('div');
+        bar.id = 'st_ns_bg_subtabs';
+        bar.className = 'st-ns-bg-subtabs';
+        bar.innerHTML = `
+            <button type="button" class="st-ns-bg-subtab-btn is-active" data-st-ns-bg-subtab="native">原生</button>
+            <button type="button" class="st-ns-bg-subtab-btn" data-st-ns-bg-subtab="companion">伴侣</button>
+        `;
+        bgGlobalTab.insertAdjacentElement('afterbegin', bar);
+
+        bar.addEventListener('click', (e) => {
+            const btn = e.target?.closest?.('.st-ns-bg-subtab-btn');
+            if (!btn) return;
+            const mode = btn.getAttribute('data-st-ns-bg-subtab') || 'native';
+            bgRoot.dataset.stNsBgTab = mode;
+            bar.querySelectorAll('.st-ns-bg-subtab-btn').forEach((b) => {
+                b.classList.toggle('is-active', b === btn);
+            });
+            if (mode === 'companion') {
+                hydrateVideoThumbnails();
+            }
+        });
+    };
+
+    ensureSubtabs();
+    const bgMenu = document.getElementById('bg_menu_content');
+    const bgCustom = document.getElementById('bg_custom_content');
+    const obs = new MutationObserver(() => {
+        ensureSubtabs();
+        if (document.getElementById('Backgrounds')?.dataset?.stNsBgTab === 'companion') {
+            hydrateVideoThumbnails();
+        }
+    });
+    if (bgMenu) obs.observe(bgMenu, { childList: true });
+    if (bgCustom) obs.observe(bgCustom, { childList: true });
+    document.getElementById('Backgrounds')?.addEventListener('click', () => {
+        ensureSubtabs();
+        if (document.getElementById('Backgrounds')?.dataset?.stNsBgTab === 'companion') {
+            hydrateVideoThumbnails();
+        }
+    }, { passive: true });
+}
+
 function init() {
     globalThis.__stNsLoaded = true;
     globalThis.__stNsPendingFullLoad = () => !!pendingFullLoad;
@@ -7536,7 +9045,39 @@ function init() {
         activateOptimizers();
         renderSettingsUi();
         installTopVideoPlayerBar();
+        installNativeBgCompanionTabs();
+        installStreamResumeClient(() => settings);
         fetch('/api/plugins/st-native-smooth-server/status', { credentials: 'same-origin' }).catch(() => {});
+        // 同步检测数据库插件 (shujuku) 是否隐藏了桌面宠物，供下次开屏 0ms 预隐藏并释放临时遮罩
+        const syncAcuDeskPetState = () => {
+            try {
+                let petDisabled = null;
+                if (typeof globalThis.AutoCardUpdaterAPI?.features?.get === 'function') {
+                    const f = globalThis.AutoCardUpdaterAPI.features.get();
+                    if (typeof f?.desktopPetEnabled === 'boolean') petDisabled = !f.desktopPetEnabled;
+                }
+                if (petDisabled === null) {
+                    const petEl = document.querySelector('.acu-desk-pet-layer');
+                    if (petEl) {
+                        const cs = getComputedStyle(petEl);
+                        petDisabled = petEl.childElementCount === 0 || cs.display === 'none' || cs.visibility === 'hidden';
+                    }
+                }
+                if (petDisabled !== null) {
+                    localStorage.setItem(HIDE_ACU_PET_LS_KEY, petDisabled ? '1' : '0');
+                    if (!petDisabled) {
+                        delete document.documentElement.dataset.stNsHideAcuPet;
+                    } else {
+                        document.documentElement.dataset.stNsHideAcuPet = '1';
+                    }
+                }
+            } catch { /* ignore */ }
+            try {
+                localStorage.setItem(QRA_ENABLED_LS_KEY, document.body.classList.contains('qra-enabled') ? '1' : '0');
+            } catch { /* ignore */ }
+        };
+        eventSource.once(event_types.APP_READY, () => setTimeout(syncAcuDeskPetState, 6000));
+        setTimeout(syncAcuDeskPetState, 18000);
     };
 
     if (typeof requestIdleCallback === 'function') {

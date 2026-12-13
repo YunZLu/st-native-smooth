@@ -64,7 +64,7 @@ html[data-st-ns-ime="1"] #bg1 {
 /* 键盘弹起/收起过渡期间，把移动端聊天区暗色遮罩从会随键盘缩放的 #chat 移到纹丝不动的 body::before (100lvh)，
    彻底消除键盘收起瞬间 #chat 重绘滞后导致底下高亮 #bg1 露出的割裂感 */
 @media screen and (max-width: 1000px) {
-    html[data-st-ns-ime="1"] body::before {
+    html[data-st-ns-ime="1"][data-st-ns-ime-anim="1"] body::before {
         content: "";
         position: fixed;
         left: 0;
@@ -77,7 +77,7 @@ html[data-st-ns-ime="1"] #bg1 {
         z-index: 0;
     }
 
-    html[data-st-ns-ime="1"] #chat {
+    html[data-st-ns-ime="1"][data-st-ns-ime-anim="1"] #chat {
         background-color: transparent !important;
     }
 
@@ -90,6 +90,12 @@ html[data-st-ns-ime="1"] #bg1 {
 
 /* 编辑楼层期间禁用上方离屏消息的滚动锚点，防止 content-visibility 展开时把编辑框挤出视口 */
 html[data-st-ns-chat-cv="1"] #chat:has(.edit_textarea, .reasoning_edit_textarea) > .mes:not(:has(.edit_textarea, .reasoning_edit_textarea)) {
+    overflow-anchor: none !important;
+}
+
+/* Swipe 切换楼层期间禁用上方非最后一楼的滚动锚点，防止高度重排时视口跳到上方离屏楼层 */
+html[data-st-ns-chat-cv="1"] body[data-swiping="true"] #chat > .mes:not(.last_mes),
+html[data-st-ns-chat-cv="1"] body.st-ns-swiping #chat > .mes:not(.last_mes) {
     overflow-anchor: none !important;
 }
 
@@ -156,8 +162,11 @@ html[data-st-ns-bg-defer="1"] #bg2 {
 }
 
 /* 当主题 --blurStrength 为 0 时去掉全屏 #chat / #top-bar 的无效 blur(0px) 离屏合成，大幅降低背景视频掉帧 */
-html[data-st-ns-zero-blur="1"] #chat,
-html[data-st-ns-zero-blur="1"] #top-bar {
+html[data-st-ns-zero-blur="1"] body #chat,
+html[data-st-ns-zero-blur="1"] body #top-bar,
+html[data-st-ns-zero-blur="1"] body .drawer-content,
+html[data-st-ns-zero-blur="1"] #top-settings-holder .drawer .drawer-content,
+html[data-st-ns-zero-blur="1"] body #send_form {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
 }
@@ -348,16 +357,22 @@ html[data-st-ns-instant-menus="1"] #left-nav-panel .inline-drawer {
 }
 
 /* 扩展面板 (#rm_extensions_block, 5200+ 节点)：虚拟化扩展卡片、正则分组与字体列表（排除空容器与隐藏容器，避免虚增占位高度） */
-html[data-st-ns-instant-menus="1"] #rm_extensions_block .extension_container:not(:empty):not(.mc3-hidden),
-html[data-st-ns-instant-menus="1"] #rm_extensions_block .inline-drawer:not(.mc3-hidden),
-html[data-st-ns-instant-menus="1"] #extensions_settings > div:not(:empty):not(.mc3-hidden),
-html[data-st-ns-instant-menus="1"] #extensions_settings2 > div:not(:empty):not(.mc3-hidden),
-html[data-st-ns-instant-menus="1"] .bai-bai-regex-group-list > *,
-html[data-st-ns-instant-menus="1"] #nytw_imported_fonts > *,
-html[data-st-ns-instant-menus="1"] #image_list > * {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 48px;
-    contain: style;
+html[data-st-ns-instant-menus="1"] body .drawer-content,
+html[data-st-ns-instant-menus="1"] #top-settings-holder .drawer .drawer-content {
+    transition: none !important;
+    clip-path: none !important;
+}
+
+html[data-st-ns-instant-menus="1"] body #rm_extensions_block .extension_container:not(:empty):not(.mc3-hidden),
+html[data-st-ns-instant-menus="1"] body #rm_extensions_block .inline-drawer:not(.mc3-hidden),
+html[data-st-ns-instant-menus="1"] body #extensions_settings > div:not(:empty):not(.mc3-hidden),
+html[data-st-ns-instant-menus="1"] body #extensions_settings2 > div:not(:empty):not(.mc3-hidden),
+html[data-st-ns-instant-menus="1"] body .bai-bai-regex-group-list > *,
+html[data-st-ns-instant-menus="1"] body #nytw_imported_fonts > *,
+html[data-st-ns-instant-menus="1"] body #image_list > * {
+    content-visibility: auto !important;
+    contain-intrinsic-size: auto 48px !important;
+    contain: layout style !important;
 }
 
 /* 用户设置抽屉 (#user-settings-block)：虚拟化分组并隔离重型 WebComponent 调色盘 */
@@ -401,7 +416,6 @@ html[data-st-ns-panel-isolation="1"] .ta-console-shell[style*="display:none"],
 html[data-st-ns-panel-isolation="1"] #acu-app-v2[style*="display: none"],
 html[data-st-ns-panel-isolation="1"] #acu-app-v2[style*="display:none"],
 html[data-st-ns-panel-isolation="1"] .inline-drawer-content[data-st-ns-iso="1"]:not([style*="display: block"]):not([style*="display:block"]):not([style*="display: flex"]):not([style*="display:flex"]):not(.th-modern-wi-active-editor-content) {
-    content-visibility: hidden !important;
     contain: layout style paint !important;
 }
 
@@ -685,6 +699,13 @@ html[data-st-ns-syncing="1"] #send_but {
     color: var(--SmartThemeBodyColor, #e8e8e4);
 }
 
+.st-ns-card select.text_pole {
+    text-align: center;
+    text-align-last: center;
+    padding: 0 8px !important;
+    line-height: 30px !important;
+}
+
 .st-ns-card .menu_button {
     width: 100% !important;
     min-width: 0;
@@ -734,6 +755,76 @@ html[data-st-ns-syncing="1"] #send_but {
     grid-template-columns: auto minmax(72px, 1fr) auto;
     gap: 6px;
     align-items: center;
+}
+
+.st-ns-kv-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.st-ns-kv-row .st-ns-kv-label {
+    font-size: 11.5px;
+    opacity: 0.88;
+    line-height: 1.35;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.st-ns-kv-row .st-ns-kv-input {
+    width: 96px !important;
+    flex: 0 0 96px;
+    text-align: center;
+}
+
+/* QR 助手开启时，先隐藏 #qr--bar 内未确认白名单的按钮，避免先闪出再隐藏 */
+body.qra-enabled #qr--bar > .qr--buttons:not(.qrq-wrapper-visible):not(.qrq-whitelisted-original),
+body.qra-enabled #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-original):not(.qrq-wrapper-visible) {
+    display: none !important;
+}
+
+/* 酒馆原生背景抽屉：原生 / 伴侣 双标签切换与视频卡片过滤 */
+.st-ns-bg-subtabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px 4px 10px;
+}
+
+.st-ns-bg-subtab-btn {
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor, #e8e8e4) 18%, transparent);
+    background: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 6%, transparent);
+    color: var(--SmartThemeBodyColor, #e8e8e4);
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.st-ns-bg-subtab-btn.is-active {
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #9ad6cf) 22%, transparent);
+    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, #9ad6cf) 55%, transparent);
+    color: var(--SmartThemeQuoteColor, #9ad6cf);
+}
+
+#Backgrounds[data-st-ns-bg-tab="native"] .bg_example[bgfile$=".mp4" i],
+#Backgrounds[data-st-ns-bg-tab="native"] .bg_example[bgfile$=".webm" i] {
+    display: none !important;
+}
+
+#Backgrounds[data-st-ns-bg-tab="companion"] .bg_example:not([bgfile$=".mp4" i]):not([bgfile$=".webm" i]),
+#Backgrounds[data-st-ns-bg-tab="companion"] #bg_folder_grid,
+#Backgrounds[data-st-ns-bg-tab="companion"] #bg_chat_hint {
+    display: none !important;
+}
+
+#Backgrounds .thumbnail-clipper[data-st-ns-thumb-applied="1"] {
+    background-image: var(--st-ns-thumb) !important;
+    background-size: cover !important;
+    background-position: center !important;
 }
 
 .st-ns-card .menu_button:hover {
@@ -1482,4 +1573,56 @@ html[data-st-ns-syncing="1"] #send_but {
 @keyframes st-ns-import-slide {
     0% { left: -42%; }
     100% { left: 100%; }
+}
+
+/* 扩展未全部加载完成（APP_READY 前）柔和锁定发送按钮，避免记忆/数据库等扩展漏触发 */
+#send_but[data-st-ns-boot-lock="1"] {
+    opacity: 0.45 !important;
+    cursor: wait !important;
+}
+
+/* 酒馆背景模式下置灰“显示顶部播放器”开关（不改勾选状态） */
+.st-ns-disabled-label {
+    opacity: 0.45 !important;
+    cursor: not-allowed !important;
+}
+
+/* 顶部播放器左置隐藏按钮：二次确认防误触高亮 */
+#st_ns_pb_hide.is-confirming {
+    color: #ff7b72 !important;
+    background: rgba(255, 123, 114, 0.18) !important;
+    box-shadow: 0 0 0 1px rgba(255, 123, 114, 0.45);
+}
+
+/* 后端助手未连接/未安装引导卡片 */
+.st-ns-srv-guide {
+    margin: 6px 0 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 166, 87, 0.45);
+    background: rgba(255, 166, 87, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.st-ns-srv-guide-title {
+    font-weight: 600;
+    font-size: 13px;
+    color: #ffa657;
+}
+
+.st-ns-srv-cmd-box {
+    margin: 0;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: all;
+    max-height: 88px;
+    overflow-y: auto;
 }

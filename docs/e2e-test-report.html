@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SillyTavern 三端流式断点续传 — 前端与全链路 E2E 测试报告</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --pass: #22c55e;
+      --pass-bg: rgba(34, 197, 94, 0.12);
+      --fix: #38bdf8;
+      --fix-bg: rgba(56, 189, 248, 0.12);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.12);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container { max-width: 1120px; margin: 0 auto; }
+    h1 { font-size: 24px; margin: 0 0 6px; }
+    .subtitle { color: var(--muted); font-size: 14px; margin-bottom: 24px; }
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .stat-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-val { font-size: 26px; font-weight: 700; margin-top: 6px; }
+    .stat-val.pass { color: var(--pass); }
+    .stat-val.fix { color: var(--fix); }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .section h2 {
+      font-size: 17px;
+      margin: 0 0 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    tr:last-child td { border-bottom: none; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge-pass { background: var(--pass-bg); color: var(--pass); }
+    .badge-fix { background: var(--fix-bg); color: var(--fix); }
+    .badge-warn { background: var(--warn-bg); color: var(--warn); }
+    code {
+      background: rgba(15, 23, 42, 0.8);
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      color: #cbd5e1;
+    }
+    .bug-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      margin-bottom: 12px;
+      background: rgba(15, 23, 42, 0.45);
+    }
+    .bug-item:last-child { margin-bottom: 0; }
+    .bug-title { font-weight: 600; margin-bottom: 6px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .bug-desc { font-size: 13.5px; color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>SillyTavern 三端流式断点续传 — 前端浏览器 &amp; 全链路回归测试报告</h1>
+    <div class="subtitle">
+      测试环境：Chromium (MCP <code>bwb</code> @ port 9222) ↔ SillyTavern <code>http://127.0.0.1:8000</code> (<code>st-native-smooth</code> + <code>st-native-smooth-server</code>) ↔ 公网中转站 <code>https://yunzl.qzz.io</code> (<code>mock-stream-resume</code>，零真实配额消耗) · 日期：2026-12-12
+    </div>
+
+    <div class="summary-grid">
+      <div class="stat-card">
+        <div class="stat-label">MCP ↔ Chrome 连通性</div>
+        <div class="stat-val pass">已连通</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">前端浏览器真实用例</div>
+        <div class="stat-val pass">7 / 7 PASS</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">后端全场景回归套件</div>
+        <div class="stat-val pass">16 / 16 PASS</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">定位并修复真实 Bug</div>
+        <div class="stat-val fix">5 处 (已闭环)</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>一、MCP 调用 Chrome 跳转 SillyTavern 连通性检查</h2>
+      <table>
+        <thead>
+          <tr><th>检查项</th><th>结果</th><th>观测细节</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>browser_goto</code> 跳转 <code>http://127.0.0.1:8000/</code></td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td><code>mode: "browser"</code>，页面标题 <code>SillyTavern</code>，<code>timedOut: false</code></td>
+          </tr>
+          <tr>
+            <td><code>browser_status</code> CDP 连接状态</td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td><code>connected: true</code>，<code>actualPort: 9222</code>，<code>attached: true</code></td>
+          </tr>
+          <tr>
+            <td>扩展与伴侣插件状态检查</td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td><code>__stNsStreamResumeInstalled: true</code>；<code>/plugin-status</code> 与 <code>/gen-status</code> 均返回 HTTP <code>200</code></td>
+          </tr>
+          <tr>
+            <td>Console Error 监控</td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td>回归测试期间 0 条插件报错（仅 1 条 jQuery 自带 <code>Permissions policy violation: unload</code> 提示）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <h2>二、前端真实测试中发现并修复的 5 个真实 Bug</h2>
+
+      <div class="bug-item">
+        <div class="bug-title">
+          <span class="badge badge-fix">Bug-FE-1 · 已修复</span>
+          <span>第三方扩展预处理后台请求误拦 &amp; 5s 窗口过短导致主聊天请求漏拦</span>
+        </div>
+        <div class="bug-desc">
+          <strong>现象：</strong>真实浏览器中装有 <code>shujuku</code> 等记忆检索扩展，会在 <code>GENERATION_STARTED</code> 后先发送 <code>stream: false</code> 的后台请求；原逻辑将其误拦进 <code>/gen-proxy</code>，且 5000ms 窗口过期后导致真正的主聊天请求漏过 <code>/gen-proxy</code> 直连 <code>/v1</code>。<br />
+          <strong>修复：</strong>在 <code>stream-resume-client.js</code> 中持续追踪 <code>GENERATION_STARTED</code> / <code>GENERATION_ENDED</code> / <code>GENERATION_STOPPED</code> 生命周期（兜底放宽至 120s），并过滤主设置开启流式时的 <code>stream === false</code>、<code>json_schema</code> 及并发占位请求。
+        </div>
+      </div>
+
+      <div class="bug-item">
+        <div class="bug-title">
+          <span class="badge badge-fix">Bug-FE-2 · 已修复</span>
+          <span><code>gen_started</code> SSE 广播竞态导致发起端自身误挂接 <code>attachToRunningJob</code></span>
+        </div>
+        <div class="bug-desc">
+          <strong>现象：</strong><code>gen_started</code> 事件比 <code>fetch('/gen-proxy')</code> 响应头更早到达，此时 <code>activeOnlineJob</code> 尚未赋值，导致发起端自身可能重复创建 <code>.st-ns-attach-mes</code>。<br />
+          <strong>修复：</strong>在发起 <code>/gen-proxy</code> 前设置 <code>pendingProxyLaunch</code> 栅栏，在 <code>gen_started</code> 回调中屏蔽本端刚发起的会话。
+        </div>
+      </div>
+
+      <div class="bug-item">
+        <div class="bug-title">
+          <span class="badge badge-fix">Bug-BE-1 / FE-3 · 已修复</span>
+          <span><code>res.on('close')</code> 在收到 <code>[DONE]</code> 后误判客户端断连触发多余服务端写盘</span>
+        </div>
+        <div class="bug-desc">
+          <strong>现象：</strong>浏览器流式读取器收到 <code>data: [DONE]</code> 后立即关闭连接，此时 Express <code>res.writableEnded</code> 尚未为 <code>true</code>，导致 <code>stream-resume.js</code> 误判为意外断连（<code>detached = true</code>, <code>epoch = 1</code>），触发多余写盘与 <code>409</code>。<br />
+          <strong>修复：</strong>记录 <code>job.sawDone || streamDoneWritten</code>，已下发完整结束帧后的连接关闭不再触发 <code>detached</code> 与 <code>epoch++</code>；同步修复 <code>regenerate</code> 替换旧 DOM 节点的清理逻辑。
+        </div>
+      </div>
+
+      <div class="bug-item">
+        <div class="bug-title">
+          <span class="badge badge-fix">Bug-BE-2 · 已修复</span>
+          <span><code>/gen-client-saved</code> 误将在线任务标为 <code>savedByServer: true</code> 导致刷新重复插楼</span>
+        </div>
+        <div class="bug-desc">
+          <strong>现象：</strong>在线正常保存的消息在 <code>.jsonl</code> 中不带 <code>st_ns_job_id</code>；由于 <code>/gen-client-saved</code> 将 <code>job.savedByServer</code> 置为 <code>true</code>，页面刷新后 <code>syncCurrentChatState()</code> 误判漏楼而重复 <code>push</code>。<br />
+          <strong>修复：</strong>区分 <code>job.clientSaved = true</code> 与 <code>job.savedByServer</code>（仅服务端实际写盘时置 <code>true</code>），回归验证刷新后 <code>matchingChatCount === 1</code> 且 <code>matchingDomCount === 1</code>。
+        </div>
+      </div>
+
+      <div class="bug-item">
+        <div class="bug-title">
+          <span class="badge badge-fix">Bug-FE-5 &amp; 探测优化 · 已修复</span>
+          <span>点击 <code>#mes_stop</code> 中止 <code>attachedJob</code> 未清理临时徽标，及无头探测缺密</span>
+        </div>
+        <div class="bug-desc">
+          <strong>现象：</strong>接管流式期间点击 <code>#mes_stop</code> 后，<code>.st-ns-attach-mes</code> 与 <code>"后台续传中..."</code> 徽标残留；直接调用 <code>/gen-capabilities</code> 未传 <code>Authorization</code> 时返回 401。<br />
+          <strong>修复：</strong>点击停止时将已接收快照提交并移除临时类名与徽标（无内容则移除节点）；<code>/gen-capabilities</code> 无头时自动回退 <code>readSecret()</code> 读取 <code>api_key_custom</code>。
+        </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>三、前端浏览器真实操作与回归测试结果（7 / 7 PASS）</h2>
+      <table>
+        <thead>
+          <tr><th>用例编号</th><th>测试场景</th><th>结果</th><th>实测关键观测</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>TC-FE-01</code></td>
+            <td>在线正常流式生成 + 原生保存 + <code>/gen-client-saved</code> 触发 ACK</td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td><code>mode: "v2"</code>，<code>epoch: 0</code>，<code>detached: false</code>，<code>lastSeq: 51</code>，<code>sawAttachMes: false</code></td>
+          </tr>
+          <tr>
+            <td><code>TC-FE-02a</code></td>
+            <td>生成中途执行 <code>location.reload()</code> 整页刷新恢复与唯一写盘</td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td><code>epoch: 1</code>，<code>detached: true</code>，<code>savedByServer: true</code>，<code>matchingDomCount: 1</code>，<code>matchingChatCount: 1</code></td>
+          </tr>
+          <tr>
+            <td><code>TC-FE-02b</code></td>
+            <td>接管运行中长流：停止按钮同步 + <code>/gen-attach</code> 实时吐字 + 就地绑定 <code>mesid</code></td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td><code>sawStop: true</code>，<code>textLenSamples: [0,35,99,157,212,369,408,415]</code>，结束后 <code>attachLeftover: 0</code></td>
+          </tr>
+          <tr>
+            <td><code>TC-FE-03</code></td>
+            <td>接管流式期间真实点击 <code>#mes_stop</code> 停止生成并清理气泡</td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td><code>jobStatus: "aborted"</code>，<code>stopHiddenAfter: true</code>，<code>attachLeftover: 0</code>，<code>badgeLeftover: 0</code></td>
+          </tr>
+          <tr>
+            <td><code>TC-FE-04</code></td>
+            <td>浏览器内异常注入：中途断流续传 + 发头前断连幂等重发 + 并发互斥 409</td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td><code>Drop-After-Frames: 4</code>（3139B, <code>[DONE]</code>）、<code>Drop-Before-Headers: 1</code>（2160B, <code>[DONE]</code>）、并发返回 <code>409</code></td>
+          </tr>
+          <tr>
+            <td><code>TC-FE-05</code></td>
+            <td>分支生成接管回归：<code>swipe</code> / <code>continue</code> / <code>regenerate</code></td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td>三种分支均 <code>status: "completed"</code> 且 <code>attachLeftover: 0</code></td>
+          </tr>
+          <tr>
+            <td><code>TC-FE-06</code></td>
+            <td>无头 <code>/gen-capabilities</code> 零配额探测回归</td>
+            <td><span class="badge badge-pass">PASS</span></td>
+            <td>返回 <code>ok: true, supported: true, status: 200</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <h2>四、全场景后端自动化回归结果（16 / 16 PASS）</h2>
+      <p style="font-size:13px;color:var(--muted);margin-top:0;">
+        命令：<code>node plugins/st-native-smooth-server/scripts/test-stream-resume-e2e.mjs</code> · 总计 55s · <code>PASS=16 FAIL=0</code>
+      </p>
+      <table>
+        <thead>
+          <tr><th>编号</th><th>场景覆盖（模型后缀 / 传输方式 / 分支 / 异常）</th><th>结果</th><th>耗时</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>1.1</code></td><td>OpenAI <code>/v2/chat/completions</code> (<code>model=mock-stream-resume</code>)</td><td><span class="badge badge-pass">PASS</span></td><td>3483ms</td></tr>
+          <tr><td><code>1.2</code></td><td>OpenAI <code>/v2/chat/completions</code> (真实模型名后缀 + <code>X-Mock-Stream: 1</code>)</td><td><span class="badge badge-pass">PASS</span></td><td>3284ms</td></tr>
+          <tr><td><code>1.3</code></td><td>Gemini <code>/v2beta/:streamGenerateContent</code> (<code>makersuite</code> + <code>reverse_proxy</code>，无 <code>[DONE]</code>)</td><td><span class="badge badge-pass">PASS</span></td><td>3272ms</td></tr>
+          <tr><td><code>1.4</code></td><td>Text Completion <code>/v1/completions</code> (非 <code>/v2</code> 端点透传保活)</td><td><span class="badge badge-pass">PASS</span></td><td>116ms</td></tr>
+          <tr><td><code>2.1</code></td><td>非流式 <code>stream: false</code> 走酒馆后端 <code>/v1</code> 单端保活</td><td><span class="badge badge-pass">PASS</span></td><td>41ms</td></tr>
+          <tr><td><code>3.1</code></td><td>分支写入：<code>genType=normal</code> 断连后后端唯一写盘</td><td><span class="badge badge-pass">PASS</span></td><td>7335ms</td></tr>
+          <tr><td><code>3.2</code></td><td>分支写入：<code>genType=regenerate</code> 断连后后端唯一替换末尾旧 AI 楼</td><td><span class="badge badge-pass">PASS</span></td><td>8129ms</td></tr>
+          <tr><td><code>3.3</code></td><td>分支写入：<code>genType=swipe</code> 断连后后端唯一追加 <code>swipes[]</code></td><td><span class="badge badge-pass">PASS</span></td><td>6761ms</td></tr>
+          <tr><td><code>3.4</code></td><td>分支写入：<code>genType=continue</code> 断连后后端唯一拼接续写</td><td><span class="badge badge-pass">PASS</span></td><td>6990ms</td></tr>
+          <tr><td><code>3.5</code></td><td>同聊天并发互斥（第二端强发请求返回 <code>409</code>）</td><td><span class="badge badge-pass">PASS</span></td><td>1986ms</td></tr>
+          <tr><td><code>4.1</code></td><td>发头前断连 (<code>X-Mock-Drop-Before-Headers: 1</code>) → 同 ID 幂等重发恢复</td><td><span class="badge badge-pass">PASS</span></td><td>4945ms</td></tr>
+          <tr><td><code>4.2</code></td><td>中途断流 (<code>X-Mock-Drop-After-Frames: 3</code>) → 自动 <code>/resume</code> 接回</td><td><span class="badge badge-pass">PASS</span></td><td>4359ms</td></tr>
+          <tr><td><code>4.3</code></td><td><code>501</code> / <code>404</code> 精准降级回 <code>/v1</code> 单端保活（本地老中转站）</td><td><span class="badge badge-pass">PASS</span></td><td>66ms</td></tr>
+          <tr><td><code>4.4</code></td><td><code>429</code> 临时限流绝不误降级</td><td><span class="badge badge-pass">PASS</span></td><td>1211ms</td></tr>
+          <tr><td><code>4.5</code></td><td><code>mid-error-frame</code> 异常帧透传与结束</td><td><span class="badge badge-pass">PASS</span></td><td>1357ms</td></tr>
+          <tr><td><code>4.6</code></td><td>环回桥接器安全防护（带 <code>Origin</code> 头返回 <code>403</code>）</td><td><span class="badge badge-pass">PASS</span></td><td>9ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <h2>五、环境恢复与收尾状态</h2>
+      <ul style="margin:0;padding-left:20px;font-size:13.5px;color:#cbd5e1;">
+        <li>已将浏览器恢复至原聊天 <code>《斗破苍穹》（校对版全本）作者：天蚕土豆 全部 - 635幕 试手 分支</code> 与原模型 <code>gemini-4-argon-流式-不抗截断</code>。</li>
+        <li>已清理临时测试聊天文件，<code>pending-gen-jobs.json</code> 已归零为 <code>[]</code>。</li>
+      </ul>
+    </div>
+  </div>
+</body>
+</html>
