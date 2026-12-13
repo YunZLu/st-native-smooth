@@ -3610,7 +3610,7 @@ function renderSettingsUi() {
                 </label>
                 <label class="checkbox_label">
                     <input id="st_ns_snappy" type="checkbox" ${settings.snappyUi ? 'checked' : ''} />
-                    <span>紧凑原生级过渡动画 (120ms)</span>
+                    <span>紧凑轻量过渡动画 (120ms)</span>
                 </label>
                 <label class="checkbox_label">
                     <input id="st_ns_instant_menus" type="checkbox" ${settings.instantMenus ? 'checked' : ''} />
