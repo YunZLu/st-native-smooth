@@ -889,11 +889,21 @@ function installInstantLastFloor() {
         }
     };
 
+    const ensureShowMoreBeforeFirstMes = () => {
+        if (!chatEl) return null;
+        const btn = document.getElementById('show_more_messages');
+        const firstMes = chatEl.querySelector(':scope > .mes');
+        if (btn && firstMes && (btn.compareDocumentPosition(firstMes) & Node.DOCUMENT_POSITION_PRECEDING)) {
+            chatEl.insertBefore(btn, firstMes);
+        }
+        return btn;
+    };
+
     const runBackfill = async (token) => {
         if (token !== backfillToken) return;
         if (!settings.enabled || !settings.smartTruncation || !settings.instantLastFloor) return;
 
-        const showMoreBtn = document.getElementById('show_more_messages');
+        const showMoreBtn = ensureShowMoreBeforeFirstMes();
         if (!chatEl || !showMoreBtn) return;
 
         const targetTotal = Math.max(2, Number(settings.smartTruncationCount) || 25);
@@ -1019,7 +1029,7 @@ function installInstantLastFloor() {
         const now = performance.now();
         if (now - lastAutoLoadAt < 250) return;
         if (chatEl.scrollTop > 480) return;
-        const showMoreBtn = document.getElementById('show_more_messages');
+        const showMoreBtn = ensureShowMoreBeforeFirstMes();
         if (!showMoreBtn) return;
         if (chatEl.scrollHeight <= chatEl.clientHeight + 40) return;
 
@@ -2614,11 +2624,20 @@ function installTailCacheInstantLoad() {
                                 el.setAttribute('mesid', String(fullMessages.length));
                                 if (el.dataset) el.dataset.mesid = String(fullMessages.length);
                             });
-                            if (startIdx > 0 && !document.getElementById('show_more_messages')) {
-                                const btn = document.createElement('div');
-                                btn.id = 'show_more_messages';
-                                btn.textContent = 'Show more messages';
-                                chatEl.insertBefore(btn, chatEl.firstChild);
+                            const existingBtn = document.getElementById('show_more_messages');
+                            const firstMesEl = chatEl.querySelector(':scope > .mes');
+                            if (startIdx > 0) {
+                                const btn = existingBtn || (() => {
+                                    const el = document.createElement('div');
+                                    el.id = 'show_more_messages';
+                                    el.textContent = 'Show more messages';
+                                    return el;
+                                })();
+                                if (firstMesEl && (!existingBtn || (btn.compareDocumentPosition(firstMesEl) & Node.DOCUMENT_POSITION_PRECEDING))) {
+                                    chatEl.insertBefore(btn, firstMesEl);
+                                } else if (!existingBtn) {
+                                    chatEl.insertBefore(btn, chatEl.firstChild);
+                                }
                             }
                         } else {
                             chatEl.innerHTML = '';
@@ -2854,8 +2873,11 @@ function installTailCacheInstantLoad() {
                             const nodes = document.querySelectorAll('#chat > .mes:not([data-st-ns-chat-preview="1"])');
                             if (nodes.length > 0 && nodes.length <= cached.tail.length) {
                                 nodes.forEach((el, idx) => {
+                                    const realIdx = baseRealIdx + idx;
+                                    el.setAttribute('mesid', String(realIdx));
+                                    if (el.dataset) el.dataset.mesid = String(realIdx);
                                     const idEl = el.querySelector('.mesIDDisplay');
-                                    if (idEl) idEl.textContent = `#${baseRealIdx + idx}`;
+                                    if (idEl) idEl.textContent = `#${realIdx}`;
                                 });
                             }
                             if (nodes.length < cached.tail.length) {

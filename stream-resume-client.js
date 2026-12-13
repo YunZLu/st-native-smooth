@@ -1497,7 +1497,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
     };
 
     globalThis.__stNsOnChatLoadingDone = () => {
-        if (fsm.reloading) return;
+        if (fsm.reloading || isHostChatLoading()) return;
         if (fsm.state === 'LOADING') {
             enterIdle(true);
         } else if (fsm.state === 'IDLE') {
