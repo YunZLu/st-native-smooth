@@ -40,6 +40,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         continuePrefixText: '',
         lockedSaveChatKey: '',
         observerStopConfirmUntil: 0,
+        recoverStopConfirmUntil: 0,
         recoverTimer: null,
         recoverStartedAt: 0,
         persistFallbackTimer: null,
@@ -206,6 +207,9 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             attachedStream = null;
         }
         clearPreviewDom(removeTempBubbles);
+        if (fsm.state === 'RECOVERING') {
+            syncActionButtonsByFsm();
+        }
     }
 
     function setRecoverBanner(visible, text = '') {
@@ -235,6 +239,131 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         bar.appendChild(btn);
     }
 
+    let isSyncingButtons = false;
+    let guardedSendBtn = null;
+    let guardedStopBtn = null;
+    const buttonGuardObserver = typeof MutationObserver === 'function'
+        ? new MutationObserver(() => {
+            if (isSyncingButtons) return;
+            if (fsm.state !== 'IDLE') {
+                syncActionButtonsByFsm();
+            }
+        })
+        : null;
+
+    function setAttrIfDiff(el, name, value) {
+        if (el.getAttribute(name) !== value) {
+            el.setAttribute(name, value);
+        }
+    }
+
+    function removeAttrIfHas(el, name) {
+        if (el.hasAttribute(name)) {
+            el.removeAttribute(name);
+        }
+    }
+
+    function setStyleDisplayIfDiff(el, value, priority = '') {
+        if (el.style.getPropertyValue('display') !== value || el.style.getPropertyPriority('display') !== priority) {
+            el.style.setProperty('display', value, priority);
+        }
+    }
+
+    function isRecoverStreamAttached() {
+        return fsm.state === 'RECOVERING' && Boolean(attachedStream?.es && attachedStream.es.readyState === 1);
+    }
+
+    function syncActionButtonsByFsm() {
+        isSyncingButtons = true;
+        try {
+            setAttrIfDiff(document.documentElement, 'data-st-ns-fsm-state', fsm.state);
+            if (fsm.state === 'RECOVERING') {
+                setAttrIfDiff(document.documentElement, 'data-st-ns-recover-phase', isRecoverStreamAttached() ? 'attached' : 'waiting');
+            } else {
+                removeAttrIfHas(document.documentElement, 'data-st-ns-recover-phase');
+            }
+            const sendBtn = document.getElementById('send_but');
+            const stopBtn = document.getElementById('mes_stop');
+
+            if (buttonGuardObserver) {
+                if (sendBtn && sendBtn !== guardedSendBtn) {
+                    guardedSendBtn = sendBtn;
+                    buttonGuardObserver.observe(sendBtn, { attributes: true, attributeFilter: ['style', 'class', 'disabled', 'aria-disabled'] });
+                }
+                if (stopBtn && stopBtn !== guardedStopBtn) {
+                    guardedStopBtn = stopBtn;
+                    buttonGuardObserver.observe(stopBtn, { attributes: true, attributeFilter: ['style', 'class', 'disabled'] });
+                }
+            }
+
+            if (sendBtn) {
+                if (sendBtn.dataset.stNsFsmOrigTitle === undefined) {
+                    sendBtn.dataset.stNsFsmOrigTitle = sendBtn.getAttribute('title') || '';
+                }
+                if (fsm.state === 'LOADING') {
+                    if (!sendBtn.classList.contains('disabled')) sendBtn.classList.add('disabled');
+                    if (!sendBtn.classList.contains('st-ns-fsm-disabled')) sendBtn.classList.add('st-ns-fsm-disabled');
+                    setAttrIfDiff(sendBtn, 'aria-disabled', 'true');
+                    setAttrIfDiff(sendBtn, 'title', '聊天同步中，请稍候...');
+                } else if (fsm.state === 'OWNER_STREAMING' || fsm.state === 'RECOVERING' || fsm.state === 'OBSERVER_STREAMING') {
+                    setStyleDisplayIfDiff(sendBtn, 'none', 'important');
+                    if (sendBtn.classList.contains('st-ns-fsm-disabled')) sendBtn.classList.remove('st-ns-fsm-disabled');
+                    removeAttrIfHas(sendBtn, 'aria-disabled');
+                } else {
+                    if (sendBtn.classList.contains('st-ns-fsm-disabled')) sendBtn.classList.remove('st-ns-fsm-disabled');
+                    removeAttrIfHas(sendBtn, 'aria-disabled');
+                    if (!sendBtn.hasAttribute('data-st-ns-boot-lock')) {
+                        if (sendBtn.classList.contains('disabled')) sendBtn.classList.remove('disabled');
+                        const origTitle = sendBtn.dataset.stNsFsmOrigTitle || '';
+                        if (origTitle) setAttrIfDiff(sendBtn, 'title', origTitle);
+                        else removeAttrIfHas(sendBtn, 'title');
+                    }
+                    if (sendBtn.style.getPropertyValue('display') === 'none' && sendBtn.style.getPropertyPriority('display') === 'important') {
+                        sendBtn.style.removeProperty('display');
+                    }
+                }
+            }
+
+            if (stopBtn) {
+                if (stopBtn.dataset.stNsFsmOrigTitle === undefined) {
+                    stopBtn.dataset.stNsFsmOrigTitle = stopBtn.getAttribute('title') || '';
+                }
+                if (fsm.state === 'OWNER_STREAMING' || fsm.state === 'RECOVERING' || fsm.state === 'OBSERVER_STREAMING') {
+                    setStyleDisplayIfDiff(stopBtn, 'flex', 'important');
+                    if (!stopBtn.classList.contains('st-ns-fsm-stop-active')) stopBtn.classList.add('st-ns-fsm-stop-active');
+                    if (fsm.state === 'RECOVERING') {
+                        setAttrIfDiff(
+                            stopBtn,
+                            'title',
+                            isRecoverStreamAttached()
+                                ? '正在后台续传，点击可停止生成并保留已生成正文'
+                                : '后端断连等待中，3 秒内连点两次可中止恢复并同步聊天',
+                        );
+                    } else if (fsm.state === 'OBSERVER_STREAMING') {
+                        setAttrIfDiff(stopBtn, 'title', '另一端正在生成中，3 秒内连点两次可强制停止并保留已生成正文');
+                    } else {
+                        setAttrIfDiff(stopBtn, 'title', '停止当前生成');
+                    }
+                } else {
+                    if (stopBtn.classList.contains('st-ns-fsm-stop-active')) stopBtn.classList.remove('st-ns-fsm-stop-active');
+                    const origStopTitle = stopBtn.dataset.stNsFsmOrigTitle || '';
+                    if (origStopTitle) setAttrIfDiff(stopBtn, 'title', origStopTitle);
+                    else removeAttrIfHas(stopBtn, 'title');
+                    if (fsm.state === 'LOADING') {
+                        setStyleDisplayIfDiff(stopBtn, 'none', 'important');
+                    } else if (stopBtn.style.getPropertyPriority('display') === 'important') {
+                        stopBtn.style.removeProperty('display');
+                        stopBtn.style.display = 'none';
+                    }
+                }
+            }
+        } finally {
+            // 清空本次同步自身触发的 MutationRecord，防止微任务阶段重入死循环
+            try { buttonGuardObserver?.takeRecords(); } catch { /* ignore */ }
+            isSyncingButtons = false;
+        }
+    }
+
     // ===================== 状态迁移函数 =====================
 
     function enterLoading(reason = '') {
@@ -248,9 +377,11 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.continuePrefixText = '';
         fsm.lockedSaveChatKey = '';
         fsm.observerStopConfirmUntil = 0;
+        fsm.recoverStopConfirmUntil = 0;
         const ctx = getActiveChatContext();
         fsm.chatKey = ctx?.chatKey || '';
         fsm.rawChatKey = ctx?.rawChatKey || '';
+        syncActionButtonsByFsm();
         if (reason) console.debug('[st-native-smooth/fsm] -> LOADING:', reason, 'epoch=', fsm.chatEpoch);
     }
 
@@ -267,8 +398,10 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.continuePrefixText = '';
         fsm.lockedSaveChatKey = '';
         fsm.observerStopConfirmUntil = 0;
+        fsm.recoverStopConfirmUntil = 0;
         snapshotChatJobIdsSeen();
         try { activateSendButtons(); } catch { /* ignore */ }
+        syncActionButtonsByFsm();
         if (triggerReconcile && fsm.chatKey) {
             const ep = fsm.chatEpoch;
             scheduleReconcile(ep, 60);
@@ -288,6 +421,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.baseChatLength = Number(baseChatLength) || 0;
         fsm.lockedSaveChatKey = '';
         fsm.observerStopConfirmUntil = 0;
+        fsm.recoverStopConfirmUntil = 0;
+        syncActionButtonsByFsm();
     }
 
     function enterRecovering(reason = '') {
@@ -303,7 +438,9 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.lockedSaveChatKey = lockKey;
         fsm.recoverStartedAt = Date.now();
         fsm.observerStopConfirmUntil = 0;
+        fsm.recoverStopConfirmUntil = 0;
         try { deactivateSendButtons(); } catch { /* ignore */ }
+        syncActionButtonsByFsm();
         console.warn('[st-native-smooth/fsm] -> RECOVERING:', reason, 'job=', fsm.activeJobId, 'lockKey=', lockKey);
 
         // 25s 仍未重连恢复成功则展示可手动解锁的提示条，杜绝永久死锁
@@ -342,7 +479,9 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         fsm.baseChatLength = baseLen;
         fsm.lockedSaveChatKey = ctx.rawChatKey;
         fsm.observerStopConfirmUntil = 0;
+        fsm.recoverStopConfirmUntil = 0;
         try { deactivateSendButtons(); } catch { /* ignore */ }
+        syncActionButtonsByFsm();
         attachToRunningJobStream(jobSnap, myEpoch, false);
     }
 
@@ -530,6 +669,12 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             latestSnapshot: jobSnap,
         };
 
+        es.onopen = () => {
+            if (myEpoch !== fsm.chatEpoch) return;
+            fsm.recoverStopConfirmUntil = 0;
+            syncActionButtonsByFsm();
+        };
+
         es.addEventListener('init', (ev) => {
             if (myEpoch !== fsm.chatEpoch) return;
             try {
@@ -582,6 +727,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                 if (!fsm.authFailed) {
                     scheduleReconcile(myEpoch, 1500);
                 }
+            } else {
+                syncActionButtonsByFsm();
             }
         };
     }
@@ -966,15 +1113,17 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         const target = ev.target;
         if (!(target instanceof Element)) return;
 
-        // 2.1 RECOVERING / OBSERVER_STREAMING 期间锁定发送、重生成、编辑、删除操作
-        if (fsm.state === 'RECOVERING' || fsm.state === 'OBSERVER_STREAMING') {
+        // 2.1 LOADING / RECOVERING / OBSERVER_STREAMING 期间锁定发送、重生成、编辑、删除操作
+        if (fsm.state === 'LOADING' || fsm.state === 'RECOVERING' || fsm.state === 'OBSERVER_STREAMING') {
             if (target.closest('#send_but, #option_regenerate, #option_continue, #mes_continue, #mes_impersonate, .swipe_right, .swipe_left, .mes_edit, .mes_edit_done, .mes_edit_delete, #option_delete_mes')) {
                 ev.preventDefault();
                 ev.stopImmediatePropagation();
                 notifyToast(
-                    fsm.state === 'RECOVERING'
-                        ? '后端断连恢复中，请稍候完成后再操作'
-                        : '另一端正在生成中，暂不可发送、编辑或删楼',
+                    fsm.state === 'LOADING'
+                        ? '聊天同步中，请稍候完成后再操作'
+                        : (fsm.state === 'RECOVERING'
+                            ? '后端断连恢复中，请稍候完成后再操作'
+                            : '另一端正在生成中，暂不可发送、编辑或删楼'),
                     'info',
                 );
                 return;
@@ -1024,10 +1173,19 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             return;
         }
 
-        // 断连恢复态停止：后端已脱离原生流，若正文非空由后端落盘保留，空则放弃 → 完整重载
+        // 断连恢复态停止：未连上续传流（等待期）需 3 秒内二次确认防误触；已连上续传则直接停并保留非空正文
         if (fsm.state === 'RECOVERING') {
             ev.preventDefault();
             ev.stopImmediatePropagation();
+            if (!isRecoverStreamAttached()) {
+                const now = Date.now();
+                if (now > fsm.recoverStopConfirmUntil) {
+                    fsm.recoverStopConfirmUntil = now + 3000;
+                    notifyToast('正在等待后端重连，3 秒内再点一次「停止」将中止恢复并保留已有正文', 'warning');
+                    return;
+                }
+            }
+            fsm.recoverStopConfirmUntil = 0;
             const targetJobId = fsm.activeJobId || attachedStream?.jobId || '';
             if (targetJobId) markJobAbortedLocally(targetJobId);
             if (ctx?.rawChatKey) markSelfChatActivity(ctx.rawChatKey);
@@ -1359,6 +1517,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         reloading: fsm.reloading,
     });
 
+    syncActionButtonsByFsm();
     connectGlobalEvents();
     // 初始若宿主未处于加载且已有聊天则转入 IDLE 并对账
     setTimeout(() => {

@@ -1626,3 +1626,24 @@ body.qra-enabled #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-or
     max-height: 88px;
     overflow-y: auto;
 }
+
+/* 状态机统一接管发送/停止按钮外观 */
+#send_but.st-ns-fsm-disabled {
+    opacity: 0.42 !important;
+    filter: grayscale(0.5);
+    pointer-events: auto !important;
+    cursor: not-allowed !important;
+}
+
+html[data-st-ns-fsm-state="RECOVERING"] #mes_stop.st-ns-fsm-stop-active {
+    color: #ffa657 !important;
+}
+
+html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #mes_stop.st-ns-fsm-stop-active {
+    color: #58a6ff !important;
+}
+
+html[data-st-ns-fsm-state="OBSERVER_STREAMING"] #mes_stop.st-ns-fsm-stop-active {
+    color: #ff6b6b !important;
+}
+
