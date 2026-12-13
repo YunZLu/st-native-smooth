@@ -2607,9 +2607,16 @@ function installTailCacheInstantLoad() {
                     globalThis.__stNsTailReprint = tailChanged;
 
                     if (chatEl) {
+                        chatEl.querySelectorAll(':scope > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
                         const renderedMes = Array.from(chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"]):not(.st-ns-attach-mes)'));
                         const count = renderedMes.length;
-                        if (!tailChanged && count > 0 && fullMessages.length >= count) {
+                        const hasBrokenOrder = renderedMes.some((el, idx) => {
+                            if (idx === 0) return false;
+                            const prev = Number(renderedMes[idx - 1].getAttribute('mesid'));
+                            const cur = Number(el.getAttribute('mesid'));
+                            return !Number.isFinite(prev) || !Number.isFinite(cur) || cur !== prev + 1;
+                        });
+                        if (!tailChanged && !hasBrokenOrder && count > 0 && fullMessages.length >= count) {
                             const startIdx = fullMessages.length - count;
                             renderedMes.forEach((el, idx) => {
                                 const newId = startIdx + idx;
@@ -2865,6 +2872,7 @@ function installTailCacheInstantLoad() {
                         }
                     } catch { /* ignore */ }
                     setTailSyncStatus('syncing', '⚡ 尾楼已秒开 · 后台同步全量中（暂不可发送）');
+                    document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
                     if (typeof cached.totalCount === 'number' && cached.totalCount > cached.tail.length) {
                         const baseRealIdx = cached.totalCount - cached.tail.length;
                         const activeToken = token;
@@ -2873,11 +2881,8 @@ function installTailCacheInstantLoad() {
                             const nodes = document.querySelectorAll('#chat > .mes:not([data-st-ns-chat-preview="1"])');
                             if (nodes.length > 0 && nodes.length <= cached.tail.length) {
                                 nodes.forEach((el, idx) => {
-                                    const realIdx = baseRealIdx + idx;
-                                    el.setAttribute('mesid', String(realIdx));
-                                    if (el.dataset) el.dataset.mesid = String(realIdx);
                                     const idEl = el.querySelector('.mesIDDisplay');
-                                    if (idEl) idEl.textContent = `#${realIdx}`;
+                                    if (idEl) idEl.textContent = `#${baseRealIdx + idx}`;
                                 });
                             }
                             if (nodes.length < cached.tail.length) {
@@ -2897,6 +2902,7 @@ function installTailCacheInstantLoad() {
 
                 // 首次打开尚未缓存的聊天时给予明确状态提示，加载完自动写入尾楼缓存并通知续传状态机对账
                 setTailSyncStatus('syncing', '📥 首次加载该聊天，完成后自动建立秒开缓存...');
+                document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
                 const t0 = performance.now();
                 try { globalThis.__stNsOnChatLoadingStart?.('native_chat_get'); } catch { /* ignore */ }
                 activeChatGetInFlight++;
