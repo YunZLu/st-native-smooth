@@ -7123,6 +7123,15 @@ function installAnimatedBgOptimizer() {
             sid: cacheTarget?.sid || '',
             posterKey: currentPosterResumeKey,
             getTime: () => (vEl && Number.isFinite(vEl.currentTime) ? vEl.currentTime : 0),
+            captureOnHide: () => {
+                try { persistCurrentTime(true); } catch { /* ignore */ }
+                if (vEl && vEl.readyState >= 2) {
+                    const frame = grabFrameFromVideoElement(vEl, 480, false);
+                    if (frame) {
+                        saveCurrentPosterFrame(frame);
+                    }
+                }
+            },
         };
         let lastTimePersistAt = 0;
         const persistCurrentTime = (force = false) => {
@@ -7186,9 +7195,9 @@ function installAnimatedBgOptimizer() {
         vEl.ontimeupdate = () => {
             persistCurrentTime(false);
             globalThis.__stNsPlayerBar?.updateProgress?.();
-            // 低频（每 8s）兜底更新静止帧，即使无 ffmpeg 也能贴近最后播放画面
+            // 超低频（每 60s）兜底更新静止帧，兼顾省电；离开瞬间会再同步补抓当前帧
             const now = Date.now();
-            if (now - lastPosterCaptureAt > 8000 && vEl.readyState >= 2 && !vEl.paused) {
+            if (now - lastPosterCaptureAt > 60000 && vEl.readyState >= 2 && !vEl.paused) {
                 lastPosterCaptureAt = now;
                 scheduleBackgroundPosterCapture(false, 50);
             }
@@ -8421,6 +8430,7 @@ function installAnimatedBgOptimizer() {
         if (getActivePlaylistMode() === 'none') return;
         const info = globalThis.__stNsActiveBeaconVideo;
         if (!info?.path) return;
+        try { info.captureOnHide?.(); } catch { /* ignore */ }
         try {
             const time = info.getTime();
             const payload = JSON.stringify({
