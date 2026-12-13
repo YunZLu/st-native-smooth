@@ -592,8 +592,8 @@ function getRenderedHomePage(userHandle = 'default-user') {
     let injectedCss = false;
     let headInject = '';
 
-    // 仅注入精简版首屏 SSR 样式（上限 380KB，防止臃肿的非首屏抽屉样式拖慢 HTML 解析）
-    if (userSnap && typeof userSnap.stylesCss === 'string' && userSnap.stylesCss.length > 0 && userSnap.stylesCss.length <= 380 * 1024) {
+    // 注入全量首屏与菜单页 SSR 样式（上限 1MB，由 gzip 预压缩极速下发）
+    if (userSnap && typeof userSnap.stylesCss === 'string' && userSnap.stylesCss.length > 0 && userSnap.stylesCss.length <= 1024 * 1024) {
         const ssrCssContent = buildSsrStyleContent(userSnap.rootVarsCss, userSnap.stylesCss);
         headInject += `<style id="st_ns_ssr_css">${ssrCssContent}</style>\n`;
         injectedCss = true;
@@ -1412,13 +1412,13 @@ async function init(router, app) {
         }
     });
 
-    router.post('/css-snapshot', express.json({ limit: '512kb' }), (req, res) => {
+    router.post('/css-snapshot', express.json({ limit: '1536kb' }), (req, res) => {
         const body = req.body;
         if (!body || typeof body !== 'object' || typeof body.stylesCss !== 'string') {
             return res.status(400).json({ ok: false, error: 'Invalid snapshot' });
         }
-        // 防御上限：仅接受精简后的首屏关键样式（<= 380KB）
-        if (body.stylesCss.length > 380 * 1024) {
+        // 防御上限：接受完整现代化界面快照（<= 1MB）
+        if (body.stylesCss.length > 1024 * 1024) {
             return res.status(413).json({ ok: false, error: 'Snapshot exceeds critical CSS budget' });
         }
         const uHandle = sanitize(String(req.user?.profile?.handle || 'default-user').trim()) || 'default-user';
