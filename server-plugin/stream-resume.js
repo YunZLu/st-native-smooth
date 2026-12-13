@@ -938,6 +938,7 @@ function installStreamResume(router, helpers = {}) {
                         const hasStreamEnd = Boolean(job.streamEndStatus);
                         const isComplete = Boolean(job.sawDone || hasStreamEnd || sawFinishReason || completedByStatus);
 
+                        try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
                         resolve({
                             ok: true,
                             headersSent: true,
@@ -949,6 +950,7 @@ function installStreamResume(router, helpers = {}) {
                     });
 
                     upRes.on('error', (err) => {
+                        try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
                         resolve({
                             ok: false,
                             headersSent: true,
@@ -965,6 +967,7 @@ function installStreamResume(router, helpers = {}) {
             };
 
             req.on('error', (err) => {
+                try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
                 resolve({
                     ok: false,
                     headersSent: false,
@@ -1813,9 +1816,28 @@ function installStreamResume(router, helpers = {}) {
         targetJob.forceObserverAbort = forceObserver;
         targetJob.status = 'aborted';
         try { targetJob.cancelDetachGrace?.(); } catch { /* ignore */ }
-        try { targetJob.abortStReq?.(); } catch { /* ignore */ }
-        try { targetJob.activeUpstreamDestroy?.(); } catch { /* ignore */ }
-        await sendRelayAbort(targetJob);
+        if (targetJob.mode === 'v2' && targetJob.activeUpstreamDestroy && !targetJob.finalized) {
+            // 先通知中转站停止推流并留出短暂收尾窗口收完在途帧，再断流落盘（防中转站日志与前端差 1 帧）
+            const waitDrain = new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                    targetJob._onUpstreamDrain = null;
+                    resolve();
+                }, 350);
+                targetJob._onUpstreamDrain = () => {
+                    clearTimeout(timer);
+                    targetJob._onUpstreamDrain = null;
+                    resolve();
+                };
+            });
+            await Promise.allSettled([sendRelayAbort(targetJob), waitDrain]);
+            targetJob._onUpstreamDrain = null;
+            try { targetJob.abortStReq?.(); } catch { /* ignore */ }
+            try { targetJob.activeUpstreamDestroy?.(); } catch { /* ignore */ }
+        } else {
+            try { targetJob.abortStReq?.(); } catch { /* ignore */ }
+            try { targetJob.activeUpstreamDestroy?.(); } catch { /* ignore */ }
+            await sendRelayAbort(targetJob);
+        }
         await finalizeJob(targetJob, 'aborted');
         return res.json({
             ok: true,
