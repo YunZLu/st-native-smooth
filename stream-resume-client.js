@@ -570,28 +570,42 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                     nameWrap.appendChild(badge);
                 }
             } else {
-                const wrapper = document.createElement('div');
-                wrapper.className = 'mes st-ns-attach-mes';
-                wrapper.setAttribute('mesid', String(mesId));
-                wrapper.setAttribute('is_user', 'false');
-                wrapper.setAttribute('is_system', 'false');
-                wrapper.innerHTML = `
-                    <div class="mes_block">
-                        <div class="ch_name flex-container justifySpaceBetween">
-                            <span class="name_text"></span>
-                            <span class="st-ns-attach-badge" style="font-size:11px;opacity:0.78;"></span>
+                const existingAttaches = Array.from(chatEl.querySelectorAll(':scope > .mes.st-ns-attach-mes'));
+                const reusable = existingAttaches.length > 0 ? existingAttaches[existingAttaches.length - 1] : null;
+                if (reusable) {
+                    for (let i = 0; i < existingAttaches.length - 1; i++) {
+                        try { existingAttaches[i].remove(); } catch { /* ignore */ }
+                    }
+                    reusable.setAttribute('mesid', String(mesId));
+                    const badgeEl = reusable.querySelector('.st-ns-attach-badge');
+                    if (badgeEl) {
+                        badgeEl.textContent = isRecoverOwner ? '后台续传恢复中...' : '另一端生成中（只读预览）...';
+                    }
+                    targetMes = reusable;
+                } else {
+                    const wrapper = document.createElement('div');
+                    wrapper.className = 'mes st-ns-attach-mes';
+                    wrapper.setAttribute('mesid', String(mesId));
+                    wrapper.setAttribute('is_user', 'false');
+                    wrapper.setAttribute('is_system', 'false');
+                    wrapper.innerHTML = `
+                        <div class="mes_block">
+                            <div class="ch_name flex-container justifySpaceBetween">
+                                <span class="name_text"></span>
+                                <span class="st-ns-attach-badge" style="font-size:11px;opacity:0.78;"></span>
+                            </div>
+                            <div class="mes_reasoning_details" style="display:none;">
+                                <div class="mes_reasoning_header"><span class="mes_reasoning_header_title">思考过程</span></div>
+                                <div class="mes_reasoning"></div>
+                            </div>
+                            <div class="mes_text"></div>
                         </div>
-                        <div class="mes_reasoning_details" style="display:none;">
-                            <div class="mes_reasoning_header"><span class="mes_reasoning_header_title">思考过程</span></div>
-                            <div class="mes_reasoning"></div>
-                        </div>
-                        <div class="mes_text"></div>
-                    </div>
-                `;
-                wrapper.querySelector('.name_text').textContent = jobSnap.charName || 'Assistant';
-                wrapper.querySelector('.st-ns-attach-badge').textContent = isRecoverOwner ? '后台续传恢复中...' : '另一端生成中（只读预览）...';
-                chatEl.appendChild(wrapper);
-                targetMes = wrapper;
+                    `;
+                    wrapper.querySelector('.name_text').textContent = jobSnap.charName || 'Assistant';
+                    wrapper.querySelector('.st-ns-attach-badge').textContent = isRecoverOwner ? '后台续传恢复中...' : '另一端生成中（只读预览）...';
+                    chatEl.appendChild(wrapper);
+                    targetMes = wrapper;
+                }
             }
 
             attachedStream.domEl = targetMes;
