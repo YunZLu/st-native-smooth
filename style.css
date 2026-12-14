@@ -475,6 +475,12 @@ html[data-st-ns-dragging-pet="1"][data-st-ns-blur="smart"] #chat .mes {
     -webkit-backdrop-filter: none !important;
 }
 
+html[data-st-ns-dragging-pet="1"] #top-settings-holder *,
+html[data-st-ns-dragging-pet="1"] #chat *,
+html[data-st-ns-dragging-pet="1"] #bg1 {
+    animation-play-state: paused !important;
+}
+
 html[data-st-ns-panel-isolation="1"] body:has(#daoyuan-feature-orb[aria-expanded="false"]) #daoyuan-feature-hud {
     content-visibility: hidden !important;
     pointer-events: none !important;

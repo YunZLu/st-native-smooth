@@ -1355,15 +1355,34 @@ function installScrollOptimizer() {
 
     const PET_DRAG_SELECTOR = '#izumi-floating-window-v1, #daoyuan-feature-orb, #bp-switch-bubble, .acu-desk-pet-layer';
     let petDragTimer = 0;
+    let pausedVideosDuringDrag = [];
     const endPetDrag = () => {
         clearTimeout(petDragTimer);
         setRootFlag('stNsDraggingPet', false);
+        if (pausedVideosDuringDrag.length > 0) {
+            const list = pausedVideosDuringDrag.splice(0, pausedVideosDuringDrag.length);
+            for (const v of list) {
+                try {
+                    if (v && v.isConnected && v.paused) v.play()?.catch?.(() => {});
+                } catch { /* ignore */ }
+            }
+        }
     };
     const onPetPointerDown = (ev) => {
         if (!settings.enabled) return;
         const target = ev.target;
         if (target && target.nodeType === 1 && target.closest(PET_DRAG_SELECTOR)) {
             setRootFlag('stNsDraggingPet', true);
+            if (pausedVideosDuringDrag.length === 0) {
+                document.querySelectorAll('video').forEach((v) => {
+                    if (!v.paused) {
+                        try {
+                            v.pause();
+                            pausedVideosDuringDrag.push(v);
+                        } catch { /* ignore */ }
+                    }
+                });
+            }
             clearTimeout(petDragTimer);
             petDragTimer = window.setTimeout(endPetDrag, 4000);
         }
