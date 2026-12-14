@@ -1108,7 +1108,7 @@ function installImeGuard() {
             iframeKeyboardOpen = false;
             reconcileOtherFocus();
         }
-        // 零延迟同步更新：直接在当前帧同步设置 #sheld 高度，省去多等一帧 rAF 的滞后感
+        // 零延迟同步更新：直接在当前帧同步设置 #sheld 高度，并开启硬件加速丝滑过渡曲线
         syncViewportMetrics();
     };
 
