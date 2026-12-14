@@ -10953,6 +10953,31 @@ function init() {
         if (!settings.enabled) {
             try { delete document.documentElement.dataset.stNsAcuGate; } catch { /* ignore */ }
         }
+        // 桌宠本体防闪：闸门放开(发送按钮解禁)后，若数据库已关闭桌宠，则持续隐藏 .acu-desk-pet 本体（不影响同层 NoticeBubble 提示）
+        // 开关状态以数据库 API 为准，记录到本地，下次开屏第 0ms 由 CSS 预隐藏
+        {
+            const applyAcuPetFlag = (disabled) => {
+                try {
+                    localStorage.setItem(HIDE_ACU_PET_LS_KEY, disabled ? '1' : '0');
+                    if (disabled) document.documentElement.dataset.stNsHideAcuPet = '1';
+                    else delete document.documentElement.dataset.stNsHideAcuPet;
+                } catch { /* ignore */ }
+            };
+            if (!document.getElementById('st_ns_hide_acu_pet_css')) {
+                const petCss = document.createElement('style');
+                petCss.id = 'st_ns_hide_acu_pet_css';
+                petCss.textContent = 'html[data-st-ns-hide-acu-pet="1"] .acu-desk-pet{display:none!important;}';
+                document.head.appendChild(petCss);
+            }
+            const pollAcuPet = () => {
+                try {
+                    const f = globalThis.AutoCardUpdaterAPI?.features?.get?.();
+                    if (typeof f?.desktopPetEnabled === 'boolean') applyAcuPetFlag(!f.desktopPetEnabled);
+                } catch { /* ignore */ }
+            };
+            setInterval(pollAcuPet, 2000);
+            pollAcuPet();
+        }
         const syncQraBootState = () => {
             try {
                 localStorage.setItem(QRA_ENABLED_LS_KEY, document.body.classList.contains('qra-enabled') ? '1' : '0');
