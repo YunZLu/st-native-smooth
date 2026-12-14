@@ -1014,11 +1014,14 @@ function installImeGuard() {
                 if (isVisibleNonMainIframe(ae)) iframeKeyboardOpen = true;
             }
         } else if (kbJustClosed) {
-            // 软键盘收起瞬间：立即释放隐藏锁，让主输入框 0ms 自动回来，无需用户再点击页面其他位置取消焦点
+            // 软键盘收起瞬间：立即释放隐藏锁，并在主输入框仍保留假焦点时主动 blur，避免下次点击不触发 focusin
             clearOtherInputPending();
             iframeKeyboardOpen = false;
             otherKbDismissed = true;
             setRootFlag('stNsOtherFocus', false);
+            if (document.activeElement === textarea) {
+                try { textarea.blur(); } catch { /* ignore */ }
+            }
         }
 
         reconcileOtherFocus();
@@ -1098,18 +1101,12 @@ function installImeGuard() {
         const target = ev.target;
         if (!(target instanceof Element)) return;
 
-        // 1. 点击主输入区/发送栏：最高优先级恢复主输入框并在点击第 0ms 立即预起跳到缓存展开高度
+        // 1. 点击主输入区/发送栏：仅恢复状态标志，不在 pointerdown 移走输入框，避免 pointerup/click 落空打断点击与焦点
         if (isMainInputNode(target)) {
             clearOtherInputPending();
             iframeKeyboardOpen = false;
             otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
-            if ((target === textarea || target.closest('#send_textarea')) && cachedKbHeight > 0 && !wasKbOpen) {
-                const curW = window.innerWidth || 0;
-                if (curW > 0 && curW <= 1000) {
-                    setImeLift(cachedKbHeight);
-                }
-            }
             requestAnimationFrame(captureChatNearBottom);
             return;
         }
@@ -1137,6 +1134,12 @@ function installImeGuard() {
             iframeKeyboardOpen = false;
             otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
+            if ((target === textarea || target.closest('#send_textarea')) && cachedKbHeight > 0 && !wasKbOpen) {
+                const curW = window.innerWidth || 0;
+                if (curW > 0 && curW <= 1000) {
+                    setImeLift(cachedKbHeight);
+                }
+            }
             return;
         }
         if (target.closest('input, textarea, [contenteditable], label, iframe')) return;
@@ -1208,6 +1211,12 @@ function installImeGuard() {
             iframeKeyboardOpen = false;
             otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
+            if ((target === textarea || target.closest('#send_textarea')) && cachedKbHeight > 0 && !wasKbOpen) {
+                const curW = window.innerWidth || 0;
+                if (curW > 0 && curW <= 1000) {
+                    setImeLift(cachedKbHeight);
+                }
+            }
             return;
         }
         if (isNonMainTextInput(target)) {
