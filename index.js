@@ -10947,15 +10947,52 @@ function init() {
                 }
             }, 500);
         }
-        // 彻底清理开屏隐藏桌宠/提示层的缓存标记与旧后端残留 CSS 规则，交由数据库插件 (shujuku) 自行控制桌宠与 NoticeBubble 显隐
+        // 数据库桌宠开屏防闪：仅隐藏桌宠本体 .acu-desk-pet，绝不隐藏同层承载 NoticeBubble 提示的 .acu-desk-pet-layer
+        // 原理：数据库设置加载完成前桌宠按默认值先渲染一帧，设置加载后若为关闭才被卸载 → 肉眼看到“闪一下才消失”。
+        // 这里依据桌宠 DOM 是否稳定存在记录“上次是否关闭”，下次开屏第 0ms 由 CSS 预隐藏本体。
         try {
-            delete document.documentElement.dataset.stNsHideAcuPet;
-            localStorage.removeItem(HIDE_ACU_PET_LS_KEY);
             const bootCssEl = document.getElementById('st_ns_playlist_boot_css');
-            if (bootCssEl && bootCssEl.textContent.includes('acu-desk-pet')) {
-                bootCssEl.textContent = bootCssEl.textContent.replace(/html\[data-st-ns-hide-acu-pet="1"\]\s*\.acu-desk-pet(?:-layer)?\{[^}]*\}/g, '');
+            if (bootCssEl && bootCssEl.textContent.includes('.acu-desk-pet-layer{display:none')) {
+                bootCssEl.textContent = bootCssEl.textContent.replace(/html\[data-st-ns-hide-acu-pet="1"\]\s*\.acu-desk-pet-layer\{[^}]*\}/g, '');
+            }
+            if (!document.getElementById('st_ns_hide_acu_pet_css')) {
+                const petCss = document.createElement('style');
+                petCss.id = 'st_ns_hide_acu_pet_css';
+                petCss.textContent = 'html[data-st-ns-hide-acu-pet="1"] .acu-desk-pet{display:none!important;}';
+                document.head.appendChild(petCss);
             }
         } catch { /* ignore */ }
+        const applyAcuPetFlag = (disabled) => {
+            try {
+                localStorage.setItem(HIDE_ACU_PET_LS_KEY, disabled ? '1' : '0');
+                if (disabled) document.documentElement.dataset.stNsHideAcuPet = '1';
+                else delete document.documentElement.dataset.stNsHideAcuPet;
+            } catch { /* ignore */ }
+        };
+        const watchAcuPet = () => {
+            let tries = 0;
+            const finder = setInterval(() => {
+                const layer = document.querySelector('.acu-desk-pet-layer');
+                if (!layer) {
+                    if (++tries > 120) clearInterval(finder);
+                    return;
+                }
+                clearInterval(finder);
+                let settleTimer = 0;
+                const evaluate = () => {
+                    settleTimer = 0;
+                    const hasPet = Boolean(layer.querySelector('.acu-desk-pet'));
+                    applyAcuPetFlag(!hasPet);
+                };
+                const schedule = () => {
+                    clearTimeout(settleTimer);
+                    settleTimer = setTimeout(evaluate, 1500);
+                };
+                new MutationObserver(schedule).observe(layer, { childList: true });
+                schedule();
+            }, 250);
+        };
+        watchAcuPet();
         const syncQraBootState = () => {
             try {
                 localStorage.setItem(QRA_ENABLED_LS_KEY, document.body.classList.contains('qra-enabled') ? '1' : '0');
