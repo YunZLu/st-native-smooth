@@ -446,10 +446,13 @@ html[data-st-ns-panel-isolation="1"] .drawer-content.closedDrawer:not(.openDrawe
 html[data-st-ns-panel-isolation="1"] #izumi-floating-window-v1,
 html[data-st-ns-panel-isolation="1"] #daoyuan-feature-orb,
 html[data-st-ns-panel-isolation="1"] #daoyuan-feature-hud,
-html[data-st-ns-panel-isolation="1"] #bp-switch-bubble,
-html[data-st-ns-panel-isolation="1"] .acu-desk-pet-layer {
+html[data-st-ns-panel-isolation="1"] #bp-switch-bubble {
     contain: style;
     will-change: transform, left, top;
+}
+
+html[data-st-ns-panel-isolation="1"] .acu-desk-pet {
+    contain: style;
 }
 
 /* 拖动悬浮窗独占模式：屏蔽背景与 1.6 万个设置面板节点的渲染/命中/布局重算，只关注当前悬浮窗 */

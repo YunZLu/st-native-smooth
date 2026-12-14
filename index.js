@@ -613,6 +613,7 @@ function installImeGuard() {
     let vvSettleSyncTimer = 0;
     let lastMainTextareaPointerAt = 0;
     let lastMainTextareaPointerTouch = false;
+    let lastMainActionPointerAt = 0;
 
     const isTouchLikePointer = (ev) => {
         const pt = String(ev?.pointerType || '').toLowerCase();
@@ -1158,9 +1159,12 @@ function installImeGuard() {
             if (target === textarea || target.closest('#send_textarea')) {
                 lastMainTextareaPointerAt = Date.now();
                 lastMainTextareaPointerTouch = isTouchLikePointer(ev);
+                lastMainActionPointerAt = 0;
             } else {
+                // 点击了发送按钮 (#send_but) 或输入栏其他功能按钮：记录时间戳，防止随后 focusout(relatedTarget=null) 瞬间把输入框撤下来导致 click 落空无法发送
                 lastMainTextareaPointerAt = 0;
                 lastMainTextareaPointerTouch = false;
+                lastMainActionPointerAt = Date.now();
             }
             clearOtherInputPending();
             iframeKeyboardOpen = false;
@@ -1171,6 +1175,7 @@ function installImeGuard() {
         }
         lastMainTextareaPointerAt = 0;
         lastMainTextareaPointerTouch = false;
+        lastMainActionPointerAt = 0;
 
         // 2. 点击任何非主输入文本控件（即便上次收起键盘后它仍保持焦点）：在键盘弹起前第 0ms 同步隐藏主输入框
         const editableTarget = target.closest('input, textarea, [contenteditable]');
@@ -1237,6 +1242,10 @@ function installImeGuard() {
 
     const onMainFocusOut = (ev) => {
         if (!settings.enabled || !settings.imeGuard) return;
+        // 若用户刚按下发送栏按钮（如 <div id="send_but">，不可聚焦导致 relatedTarget 为 null），绝不在 focusout 瞬间撤下输入框，保证 click 稳定命中发送
+        if ((Date.now() - lastMainActionPointerAt) < 450) {
+            return;
+        }
         // 最高优先级：失焦瞬间立刻回到收起键盘的缓存基线位置（0px）
         const nextTarget = ev?.relatedTarget;
         if (!isMainInputNode(nextTarget)) {
@@ -10938,41 +10947,18 @@ function init() {
                 }
             }, 500);
         }
-        // 同步检测数据库插件 (shujuku) 是否隐藏了桌面宠物（仅隐藏 .acu-desk-pet 本身，绝不隐藏承载 NoticeBubble 提示的 .acu-desk-pet-layer）
-        const syncAcuDeskPetState = () => {
-            try {
-                let petDisabled = null;
-                if (typeof globalThis.AutoCardUpdaterAPI?.features?.get === 'function') {
-                    const f = globalThis.AutoCardUpdaterAPI.features.get();
-                    if (typeof f?.desktopPetEnabled === 'boolean') petDisabled = !f.desktopPetEnabled;
-                }
-                if (petDisabled === null) {
-                    const layerEl = document.querySelector('.acu-desk-pet-layer');
-                    if (layerEl) {
-                        const petEl = layerEl.querySelector('.acu-desk-pet');
-                        if (!petEl) {
-                            petDisabled = true;
-                        } else {
-                            const cs = getComputedStyle(petEl);
-                            petDisabled = cs.display === 'none' || cs.visibility === 'hidden';
-                        }
-                    }
-                }
-                if (petDisabled !== null) {
-                    localStorage.setItem(HIDE_ACU_PET_LS_KEY, petDisabled ? '1' : '0');
-                    if (!petDisabled) {
-                        delete document.documentElement.dataset.stNsHideAcuPet;
-                    } else {
-                        document.documentElement.dataset.stNsHideAcuPet = '1';
-                    }
-                }
-            } catch { /* ignore */ }
+        // 彻底清理开屏隐藏桌宠/提示层的缓存标记，交由数据库插件 (shujuku) 自行控制桌宠与 NoticeBubble 显隐，避免误隐藏或闪烁
+        try {
+            delete document.documentElement.dataset.stNsHideAcuPet;
+            localStorage.removeItem(HIDE_ACU_PET_LS_KEY);
+        } catch { /* ignore */ }
+        const syncQraBootState = () => {
             try {
                 localStorage.setItem(QRA_ENABLED_LS_KEY, document.body.classList.contains('qra-enabled') ? '1' : '0');
             } catch { /* ignore */ }
         };
-        eventSource.once(event_types.APP_READY, () => setTimeout(syncAcuDeskPetState, 6000));
-        setTimeout(syncAcuDeskPetState, 18000);
+        eventSource.once(event_types.APP_READY, () => setTimeout(syncQraBootState, 6000));
+        setTimeout(syncQraBootState, 18000);
     };
 
     if (typeof requestIdleCallback === 'function') {
