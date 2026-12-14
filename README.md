@@ -19,21 +19,19 @@ SillyTavern 实用流畅度优化、断点续传与视频背景辅助扩展（�
    ```
 3. 点击安装并刷新页面。
 
-### 第二步：安装后端助手（只需执行一次）
-> 由于 SillyTavern 安全限制，浏览器端无法直接安装 Node.js 后端插件，需在终端执行一次安装。安装脚本自带**自动寻找 SillyTavern 目录**，退出一键脚本后无论停在根目录还是项目目录均可直接运行。
+### 第二步：安装后端助手（只需执行一次，无需联网下载）
+> 由于 SillyTavern 安全限制，浏览器端无法直接安装 Node.js 后端插件，需在终端执行一次本地安装脚本。
 
-#### Windows 一行命令（PowerShell 或 CMD 均可，任意目录运行）
-打开 **PowerShell** 或 **CMD（命令提示符）**，粘贴下方这一行命令回车即可（会自动搜索 `C:` / `D:` / `E:` 等盘符中的 SillyTavern 目录、同步 `server-plugin/`、安装依赖并开启 `enableServerPlugins: true`）：
+#### Windows 安装步骤（通用命令，兼容“为所有人安装”与“仅当前用户安装”）
+1. 打开你的 `SillyTavern` 根目录文件夹（能看到 `server.js`、`Start.bat` 的那个文件夹）；
+2. 在文件夹空白处 **按住 `Shift` + 鼠标右键**，选择 **「在此处打开 PowerShell 窗口」**（Windows 11 可直接右键选 **「在终端中打开」**）；
+3. 粘贴下面这行通用命令并回车（会自动在 `public\scripts\extensions\third-party` 或 `data\` 下找到本地脚本运行，安装依赖并自动在 `config.yaml` 中开启 `enableServerPlugins: true`）：
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/YunZLu/st-native-smooth/main/scripts/install-server.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = Get-ChildItem -Path 'public\scripts\extensions\third-party','data' -Filter 'install-server.ps1' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*st-native-smooth*' } | Select-Object -First 1; if (-not $s) { throw '未找到 install-server.ps1，请确认已在 SillyTavern 根目录运行且已安装前端扩展' }; & $s.FullName"
 ```
-> 若无法访问 `raw.githubusercontent.com`，也可直接在 `SillyTavern` 根目录打开终端执行：
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File .\public\scripts\extensions\third-party\st-native-smooth\scripts\install-server.ps1
-> ```
 
 #### Termux / Linux / macOS
-打开酒馆设置里的 **「酒馆伴侣 → 后端助手」**，点击 **「一键复制 Termux / Linux / macOS 安装命令」** 粘贴到终端回车执行即可。
+在 `SillyTavern` 根目录（或主目录）打开终端，运行酒馆设置 **「酒馆伴侣 → 后端助手」** 里提供的一键命令即可（自动定位本地 `install-server.sh`）。
 
 执行完成后，**重启 SillyTavern**，回到网页点击 **「重新检测后端」** 即可。
 

@@ -256,7 +256,7 @@ const DEFAULT_SETTINGS = {
     snappyUi: true,
     thScriptStagger: true,
     keepAliveGen: true,
-    v2StreamResume: true,
+    v2StreamResume: false,
     v2ExplicitOnly: false,
     v2RelayDomains: '',
 };
@@ -5203,11 +5203,13 @@ function renderSettingsUi() {
                         <div class="st-ns-desc" style="margin:0;">
                             未连接后端时：首屏 SSR 防闪、断线/切后台保活续传、聊天尾楼同步、WebDAV/SMB 与 ffmpeg 静止帧均不可用；纯前端流畅度优化仍正常运行。
                         </div>
-                        <div class="st-ns-row" style="gap:6px;flex-wrap:wrap;">
-                            <label for="st_ns_srv_repo_input" style="white-space:nowrap;font-size:12px;">后端仓库地址（可选）</label>
-                            <input id="st_ns_srv_repo_input" type="text" class="text_pole" placeholder="如 https://github.com/你的账号/st-native-smooth-server.git" value="${String(settings.serverRepoUrl || '').replace(/"/g, '&quot;')}" style="flex:1;min-width:160px;" />
+                        <div class="st-ns-desc" style="margin:0; line-height:1.55;">
+                            <b>安装步骤：</b><br>
+                            ① 打开你的 <code>SillyTavern</code> 根目录文件夹（能看到 <code>server.js</code> 和 <code>Start.bat</code> 的文件夹）；<br>
+                            ② Windows 在文件夹空白处<b>按住 Shift + 鼠标右键</b>，选择「在此处打开 PowerShell 窗口」（Win11 可直接右键选「在终端中打开」）；<br>
+                            ③ 复制下方命令粘贴进终端回车运行（自动兼容「为所有人安装」与「仅为当前用户安装」两种路径，无需联网下载）；<br>
+                            ④ 完成后<b>重启酒馆</b>并点击下方「重新检测后端」。
                         </div>
-                        <div class="st-ns-desc" style="margin:0;">下面命令自带「自动寻找 SillyTavern 目录」，退出一键脚本后无论停在根目录还是项目目录都能直接执行：</div>
                         ${/Windows/i.test(navigator.userAgent || '') ? `
                         <button id="st_ns_srv_copy_ps" type="button" class="menu_button st-ns-btn-primary">一键复制 Windows PowerShell 安装命令</button>
                         <pre id="st_ns_srv_cmd_ps" class="st-ns-srv-cmd-box"></pre>
@@ -5318,13 +5320,9 @@ function renderSettingsUi() {
     container.insertAdjacentHTML('beforeend', html);
 
     const buildServerInstallCommands = () => {
-        const repoRaw = String(settings.serverRepoUrl || '').trim().replace(/['"`$\\]/g, '');
-        const repoArgSh = repoRaw ? ` --repo '${repoRaw}'` : '';
-        const repoEnvPs = repoRaw ? `$env:ST_NS_SERVER_REPO='${repoRaw}'; ` : '';
-        // 自动定位前端已安装的 install-server 脚本（SillyTavern 扩展目录距 $HOME 通常有 8~9 层深度，需 maxdepth 10）
-        const shCmd = `s=$(find . "$HOME" -maxdepth 10 -not -path "*/node_modules/*" -path "*/st-native-smooth/scripts/install-server.sh" 2>/dev/null | head -n1); if [ -n "$s" ]; then bash "$s"${repoArgSh}; else echo "未找到 install-server.sh，请先在 SillyTavern 安装前端扩展"; fi`;
-        // Windows 端同时兼容 PowerShell 与 CMD，且能自动搜索 C/D/E/F 盘下的 SillyTavern 目录
-        const psCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "${repoEnvPs}irm https://raw.githubusercontent.com/YunZLu/st-native-smooth/main/scripts/install-server.ps1 | iex"`;
+        // 自动定位本地已安装的 install-server 脚本（同时兼容“为所有人安装”与“仅当前用户安装”，无需联网下载）
+        const shCmd = `s=$(find . "$HOME" -maxdepth 10 -not -path "*/node_modules/*" -path "*/st-native-smooth/scripts/install-server.sh" 2>/dev/null | head -n1); if [ -n "$s" ]; then bash "$s"; else echo "未找到 install-server.sh，请先在 SillyTavern 安装前端扩展"; fi`;
+        const psCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = Get-ChildItem -Path 'public\\scripts\\extensions\\third-party','data' -Filter 'install-server.ps1' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*st-native-smooth*' } | Select-Object -First 1; if (-not $s) { throw '未找到 install-server.ps1，请确认已在 SillyTavern 根目录运行且已安装前端扩展' }; & $s.FullName"`;
         return { shCmd, psCmd };
     };
 
@@ -5599,11 +5597,6 @@ function renderSettingsUi() {
     });
     document.getElementById('st_ns_srv_recheck_btn')?.addEventListener('click', (e) => {
         refreshServerStatus({ showFeedback: true, triggerBtn: e.currentTarget });
-    });
-    document.getElementById('st_ns_srv_repo_input')?.addEventListener('input', (e) => {
-        settings.serverRepoUrl = String(e.target?.value || '').trim();
-        saveSettingsDebounced();
-        updateServerGuideCommands();
     });
     document.getElementById('st_ns_srv_copy_sh')?.addEventListener('click', () => {
         const { shCmd } = buildServerInstallCommands();
