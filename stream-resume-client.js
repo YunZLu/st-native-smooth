@@ -1244,6 +1244,14 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         const stopBtn = target.closest('#mes_stop');
         if (!stopBtn) return;
 
+        // 托管/恢复/旁观状态下仅允许用户真实手指/鼠标点击（isTrusted === true），拦截脚本模拟点击或返回键 Escape 误停
+        if (fsm.state !== 'IDLE' && !ev.isTrusted) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            console.warn(`[st-native-smooth] 已拦截非用户真实点击的 #mes_stop 触发 (isTrusted=false, state=${fsm.state})`);
+            return;
+        }
+
         const ctx = getActiveChatContext();
         if (fsm.state === 'LOADING') {
             ev.preventDefault();
