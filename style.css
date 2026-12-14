@@ -450,13 +450,13 @@ html[data-st-ns-panel-isolation="1"] .drawer-content.closedDrawer:not(.openDrawe
     contain: layout style paint !important;
 }
 
-/* 5.3 桌面宠物与第三方悬浮窗无损性能优化：隔离绘制/布局边界、收起面板休眠、打字与滑动时暂停动画与命中测试 */
+/* 5.3 桌面宠物与第三方悬浮窗无损性能优化：仅用 contain: style 避免 paint 裁剪溢出气泡，收起面板休眠、打字与滑动时仅暂停动画（不拦截指针） */
 html[data-st-ns-panel-isolation="1"] #izumi-floating-window-v1,
 html[data-st-ns-panel-isolation="1"] #daoyuan-feature-orb,
 html[data-st-ns-panel-isolation="1"] #daoyuan-feature-hud,
 html[data-st-ns-panel-isolation="1"] #bp-switch-bubble,
 html[data-st-ns-panel-isolation="1"] .acu-desk-pet-layer {
-    contain: layout style paint;
+    contain: style;
 }
 
 html[data-st-ns-panel-isolation="1"] body:has(#daoyuan-feature-orb[aria-expanded="false"]) #daoyuan-feature-hud {
@@ -472,7 +472,6 @@ html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] #bp-switch-bubble,
 html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] #bp-switch-bubble *,
 html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] .acu-desk-pet-layer,
 html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] .acu-desk-pet-layer * {
-    pointer-events: none !important;
     animation-play-state: paused !important;
 }
 
