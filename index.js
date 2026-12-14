@@ -3162,12 +3162,21 @@ function installTailCacheInstantLoad() {
     } else {
         syncSendBootLockUi();
     }
-    eventSource.once(event_types.APP_READY, () => {
-        // 留出 350ms 让记忆/数据库等扩展的 APP_READY 回调同步挂钩完毕再解锁发送
-        window.setTimeout(unlockExtensionsBoot, 350);
-    });
+    const scheduleUnlockAfterExtensions = () => {
+        const dp = globalThis.__stNsDeferredExtPromise;
+        if (dp && typeof dp.then === 'function') {
+            Promise.race([
+                dp.catch(() => {}),
+                new Promise((r) => window.setTimeout(r, 12000)),
+            ]).then(() => window.setTimeout(unlockExtensionsBoot, 350));
+        } else {
+            // 留出 350ms 让记忆/数据库等扩展的 APP_READY 回调同步挂钩完毕再解锁发送
+            window.setTimeout(unlockExtensionsBoot, 350);
+        }
+    };
+    eventSource.once(event_types.APP_READY, scheduleUnlockAfterExtensions);
     // 极端兜底：防止个别扩展异常导致永久锁死
-    window.setTimeout(unlockExtensionsBoot, 18000);
+    window.setTimeout(unlockExtensionsBoot, 22000);
 
     const isBlockedByChatLoading = () => Boolean(
         pendingFullLoad || (globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]')),
@@ -9372,6 +9381,18 @@ function init() {
     globalThis.__stNsBootMetrics = bootMetrics;
     eventSource.once(event_types.APP_READY, () => {
         globalThis.__stNsAppReadyFired = true;
+        if (bootMetrics && bootMetrics.loaderGoneMs == null) {
+            const loaderEl = document.getElementById('loader');
+            if (!loaderEl || getComputedStyle(loaderEl).display === 'none') {
+                bootMetrics.loaderGoneMs = Math.round(performance.now());
+            } else {
+                window.setTimeout(() => {
+                    if (bootMetrics.loaderGoneMs == null) {
+                        bootMetrics.loaderGoneMs = Math.round(performance.now());
+                    }
+                }, 120);
+            }
+        }
     });
     // 提前预热 IndexedDB 连接，确保首次拦截 /api/chats/get 时 2ms 内返回尾楼缓存不超时
     openTailCacheDb().catch(() => {});
