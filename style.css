@@ -78,9 +78,15 @@ html[data-st-ns-ime="1"] #bg1 {
         transition: none !important;
     }
 
-    /* 键盘动画期间冻结非末条消息的滚动锚点，避免高度变化时浏览器重算全列表滚动锚点 */
+    /* 键盘动画期间冻结非末条消息的滚动锚点，并暂避模糊合成，防止视频/大图背景逐帧高斯模糊拖垮键盘同步帧率 */
     html[data-st-ns-ime="1"][data-st-ns-ime-anim="1"] #chat > .mes:not(.last_mes) {
         overflow-anchor: none !important;
+    }
+
+    html[data-st-ns-ime="1"][data-st-ns-ime-anim="1"] #chat,
+    html[data-st-ns-ime="1"][data-st-ns-ime-anim="1"] #send_form {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
     }
 
     /* 编辑楼层（正文或思考区）或焦点在任意非主输入框/HTML 渲染页 iframe 内且键盘展开/即将展开时，零延迟收起底部主发送框 #form_sheld */
@@ -91,13 +97,13 @@ html[data-st-ns-ime="1"] #bg1 {
 }
 
 /* 手机单栏模式（<900px，避开双栏主题 900px+ 布局）：保持原生 position: absolute（兼容 html { transform: translateZ(0) }），
-   直接以 100dvh 零过渡直贴视口底边（去掉原版 - 1px 消除底部缝隙；interactive-widget=resizes-content 下由浏览器 C++ 引擎 0ms 紧跟键盘，
-   仅在 resizes-visual 浏览器 vv.height < innerHeight 时由 JS 零过渡补偿像素高度） */
+   结合 VirtualKeyboard overlaysContent=true 下的 env(keyboard-inset-height, 0px) 由浏览器 C++ 动画帧直驱高度，
+   绕过 interactive-widget=resizes-content 约 1 秒的 Layout Viewport 节流延迟；不支持 VirtualKeyboard 的浏览器自动回退为 100dvh + JS 补偿 */
 @media screen and (max-width: 899px) {
     html[data-st-ns-ime="1"] #sheld {
         top: calc(var(--topBarBlockSize) + var(--top-distance, 0px)) !important;
-        height: calc(100dvh - var(--topBarBlockSize) - var(--top-distance, 0px) - var(--bottom-distance, 0px)) !important;
-        max-height: calc(100dvh - var(--topBarBlockSize) - var(--top-distance, 0px) - var(--bottom-distance, 0px)) !important;
+        height: calc(100dvh - var(--topBarBlockSize) - var(--top-distance, 0px) - var(--bottom-distance, 0px) - env(keyboard-inset-height, 0px)) !important;
+        max-height: calc(100dvh - var(--topBarBlockSize) - var(--top-distance, 0px) - var(--bottom-distance, 0px) - env(keyboard-inset-height, 0px)) !important;
     }
 }
 
