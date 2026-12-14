@@ -1778,8 +1778,8 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 2px;
-    padding: 4px 0;
+    gap: 4px;
+    padding: 6px 0;
     border-radius: 0;
     background: transparent !important;
     border: none !important;
@@ -1788,10 +1788,39 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     opacity: 0;
     pointer-events: none;
     transition: opacity 160ms ease, transform 160ms ease;
-    max-height: 70%;
+    max-height: 78%;
     overflow-y: auto;
     scrollbar-width: none;
     touch-action: manipulation;
+}
+
+.st-ns-floor-ruler.is-jumping {
+    pointer-events: none !important;
+    opacity: 0.72 !important;
+}
+
+.st-ns-floor-toast {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-6px);
+    z-index: 46;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(18, 20, 26, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.st-ns-floor-toast.is-visible {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
 }
 
 .st-ns-floor-ruler::-webkit-scrollbar {
@@ -1808,8 +1837,8 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     display: inline-flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 4px;
-    padding: 2px 0 2px 6px;
+    gap: 5px;
+    padding: 3px 0 3px 14px;
     margin: 0;
     border: none;
     background: transparent;
@@ -1818,7 +1847,7 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     cursor: pointer;
     line-height: 1;
     width: 100%;
-    min-height: 12px;
+    min-height: 20px;
 }
 
 .st-ns-ruler-label {

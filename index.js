@@ -1381,7 +1381,7 @@ function installScrollOptimizer() {
     };
 
     const compensateAnchorShift = () => {
-        if (selfAdjustingScroll || isUserTouchingChat || !anchorMesEl || !anchorMesEl.isConnected) return;
+        if (selfAdjustingScroll || isUserTouchingChat || globalThis.__stNsFloorJumping || !anchorMesEl || !anchorMesEl.isConnected) return;
         if (performance.now() > anchorGuardUntil) return;
         if (chatEl.querySelector('.edit_textarea, .reasoning_edit_textarea')) return;
         const curTop = chatEl.scrollTop || 0;
@@ -4644,15 +4644,47 @@ function installFloorRuler() {
         sheldEl.appendChild(rulerEl);
     }
 
+    let toastEl = document.getElementById('st_ns_floor_toast');
+    if (!toastEl) {
+        toastEl = document.createElement('div');
+        toastEl.id = 'st_ns_floor_toast';
+        toastEl.className = 'st-ns-floor-toast';
+        sheldEl.appendChild(toastEl);
+    }
+
     let visible = false;
     let jumping = false;
+    let ignoreScrollUntil = 0;
     let hideTimer = 0;
+    let toastTimer = 0;
     let prevScrollTop = chatEl.scrollTop || 0;
     let prevScrollTime = performance.now();
     let burstUpDist = 0;
     let burstStartTime = prevScrollTime;
     let lastRenderSig = '';
     let activeCenterFloor = null;
+
+    const isRulerUnlocked = () => {
+        const ds = document.documentElement.dataset;
+        if (!settings.enabled) return false;
+        if (ds.stNsEarlyBootLock === '1') return false;
+        if (ds.stNsFsmState && ds.stNsFsmState !== 'IDLE') return false;
+        if (globalThis.__stNsPendingFullLoad?.()) return false;
+        const sendBut = document.getElementById('send_but');
+        if (sendBut && sendBut.classList.contains('st-ns-fsm-disabled')) return false;
+        return true;
+    };
+
+    const showJumpToast = (text, autoHideMs = 0) => {
+        clearTimeout(toastTimer);
+        toastEl.textContent = text;
+        toastEl.classList.add('is-visible');
+        if (autoHideMs > 0) {
+            toastTimer = window.setTimeout(() => {
+                toastEl.classList.remove('is-visible');
+            }, autoHideMs);
+        }
+    };
 
     const getMaxFloor = () => {
         const lastMes = chatEl.querySelector(':scope > .mes:last-of-type');
@@ -4683,11 +4715,11 @@ function installFloorRuler() {
         return closestId;
     };
 
-    const scheduleHide = (delayMs = 2400) => {
+    const scheduleHide = (delayMs = 2000) => {
         clearTimeout(hideTimer);
         hideTimer = window.setTimeout(() => {
             if (jumping) {
-                scheduleHide(1200);
+                scheduleHide(800);
                 return;
             }
             visible = false;
@@ -4734,31 +4766,40 @@ function installFloorRuler() {
     };
 
     const showRuler = (centerFloorOverride = null) => {
-        if (getMaxFloor() < 20) return;
+        if (!isRulerUnlocked() || getMaxFloor() < 20) {
+            visible = false;
+            rulerEl.classList.remove('is-visible');
+            return;
+        }
         renderRuler(centerFloorOverride);
         if (!visible) {
             visible = true;
             rulerEl.classList.add('is-visible');
         }
-        scheduleHide(2500);
+        scheduleHide(2000);
     };
 
     const jumpToFloor = async (targetFloor) => {
-        if (jumping) return;
+        if (jumping || !isRulerUnlocked()) return;
         jumping = true;
+        globalThis.__stNsFloorJumping = true;
+        rulerEl.classList.add('is-jumping');
         activeCenterFloor = targetFloor;
         showRuler(targetFloor);
+        showJumpToast(`正在跳转到 ${targetFloor} 楼...`);
 
         try {
             let targetEl = chatEl.querySelector(`:scope > .mes[mesid="${targetFloor}"]`);
             let guard = 0;
-            while (!targetEl && guard < 25) {
+            while (!targetEl && guard < 30) {
                 guard++;
                 const firstMes = chatEl.querySelector(':scope > .mes[mesid]');
                 const firstId = firstMes ? parseInt(firstMes.getAttribute('mesid') || '0', 10) : 0;
                 const hasMoreBtn = Boolean(document.getElementById('show_more_messages'));
                 if (!hasMoreBtn || firstId <= targetFloor) break;
-                const need = Math.max(10, Math.min(40, firstId - targetFloor + 5));
+                showJumpToast(`正在加载至 ${targetFloor} 楼（当前 ${firstId} → ${targetFloor}）...`);
+                await new Promise((r) => requestAnimationFrame(r));
+                const need = Math.max(10, Math.min(30, firstId - targetFloor + 2));
                 await showMoreMessages(need);
                 targetEl = chatEl.querySelector(`:scope > .mes[mesid="${targetFloor}"]`);
             }
@@ -4778,21 +4819,36 @@ function installFloorRuler() {
                 targetEl = best;
             }
             if (targetEl) {
+                ignoreScrollUntil = performance.now() + 200;
                 targetEl.scrollIntoView({ block: 'center', behavior: 'auto' });
                 prevScrollTop = chatEl.scrollTop || 0;
+                const realFloor = targetEl.getAttribute('mesid') || targetFloor;
+                showJumpToast(`已定位到 ${realFloor} 楼`, 1200);
+            } else {
+                showJumpToast('未找到目标楼层', 1200);
             }
             lastRenderSig = '';
             renderRuler(targetFloor);
         } catch (err) {
             console.debug('[st-native-smooth] floor ruler jump error', err);
+            showJumpToast('跳转失败，请重试', 1200);
         } finally {
             jumping = false;
-            scheduleHide(2500);
+            globalThis.__stNsFloorJumping = false;
+            rulerEl.classList.remove('is-jumping');
+            scheduleHide(2000);
         }
     };
 
     const onScroll = () => {
-        if (!settings.enabled || jumping) return;
+        if (jumping || performance.now() < ignoreScrollUntil) return;
+        if (!isRulerUnlocked()) {
+            if (visible) {
+                visible = false;
+                rulerEl.classList.remove('is-visible');
+            }
+            return;
+        }
         const curTop = chatEl.scrollTop || 0;
         const now = performance.now();
         const delta = curTop - prevScrollTop;
@@ -4825,6 +4881,7 @@ function installFloorRuler() {
     };
 
     const onRulerClick = (ev) => {
+        if (jumping || !isRulerUnlocked()) return;
         const tick = ev.target?.closest?.('.st-ns-ruler-tick');
         if (!tick) return;
         ev.preventDefault();
@@ -4836,7 +4893,7 @@ function installFloorRuler() {
     };
 
     const onRulerTouch = () => {
-        if (visible) scheduleHide(2800);
+        if (visible && !jumping) scheduleHide(2000);
     };
 
     chatEl.addEventListener('scroll', onScroll, { passive: true });
@@ -4844,16 +4901,20 @@ function installFloorRuler() {
     rulerEl.addEventListener('pointerdown', onRulerTouch, { passive: true });
 
     globalThis.__stNsFloorRulerTest = {
+        isUnlocked: isRulerUnlocked,
         show: (floor) => showRuler(floor),
         jumpTo: (floor) => jumpToFloor(floor),
     };
 
     return () => {
         clearTimeout(hideTimer);
+        clearTimeout(toastTimer);
+        globalThis.__stNsFloorJumping = false;
         chatEl.removeEventListener('scroll', onScroll);
         rulerEl.removeEventListener('click', onRulerClick);
         rulerEl.removeEventListener('pointerdown', onRulerTouch);
         rulerEl.remove();
+        toastEl.remove();
         delete globalThis.__stNsFloorRulerTest;
     };
 }
