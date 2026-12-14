@@ -4682,12 +4682,14 @@ async function scanSmbVideos(cfg, recursive = true, scanId = '') {
         const runningHash = hashDirFiles(__dirname);
         const bundledDir = findBundledPluginDir();
         const bundledHash = bundledDir ? hashDirFiles(bundledDir) : '';
-        return { runningHash, bundledHash, bundledDir, updateAvailable: Boolean(bundledHash && bundledHash !== runningHash) };
+        const gitManaged = fs.existsSync(path.join(__dirname, '.git'));
+        return { runningHash, bundledHash, bundledDir, gitManaged, updateAvailable: !gitManaged && Boolean(bundledHash && bundledHash !== runningHash) };
     };
 
     router.post('/self-update', async (_req, res) => {
         try {
             const st = getSelfUpdateInfo();
+            if (st.gitManaged) return res.json({ ok: true, updated: false, message: '后端由 Git 管理，酒馆启动时会自动更新' });
             if (!st.bundledDir) return res.status(404).json({ ok: false, error: '未找到随前端扩展下发的 server-plugin 目录，请先在扩展管理更新「酒馆伴侣」' });
             if (!st.updateAvailable) return res.json({ ok: true, updated: false, message: '后端已是最新' });
             let depsChanged = false;

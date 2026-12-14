@@ -143,6 +143,33 @@ if ($embedded) {
     git clone --depth 1 $Repo $pluginDir
 }
 
+# 绑定 Git 仓库（server 分支），让酒馆每次启动自动更新后端插件
+$backendGitUrl = "https://github.com/YunZLu/st-native-smooth.git"
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    if (-not (Test-Path -LiteralPath (Join-Path $pluginDir ".git"))) {
+        Write-Host "🔗 正在绑定后端更新源 (server 分支)，以便酒馆启动时自动更新..."
+        Push-Location $pluginDir
+        try {
+            git init -q
+            git remote add origin $backendGitUrl 2>$null
+            if ($LASTEXITCODE -ne 0) { git remote set-url origin $backendGitUrl }
+            git fetch -q --depth 1 origin server
+            if ($LASTEXITCODE -ne 0) { throw "fetch failed" }
+            git checkout -q -f -B server origin/server
+            git branch -q --set-upstream-to=origin/server server
+            Write-Host "✅ 已绑定更新源，之后每次启动酒馆会自动更新后端"
+        } catch {
+            Write-Host "⚠️ 绑定更新源失败（可能无法访问 GitHub），已保留本地内置后端，之后可重新运行本命令重试"
+        } finally {
+            Pop-Location
+        }
+    } else {
+        git -C $pluginDir pull --ff-only -q 2>$null
+    }
+} else {
+    Write-Host "⚠️ 未检测到 git，无法启用后端自动更新；请安装 git 后重新运行本命令"
+}
+
 Write-Host "📦 正在安装后端依赖 (npm install --omit=dev)..."
 Push-Location $pluginDir
 try {
@@ -167,6 +194,17 @@ if (Test-Path -LiteralPath $cfgFile) {
         Set-Content -LiteralPath $cfgFile -Value $cfgRaw -Encoding UTF8 -NoNewline
         Write-Host "✅ 已自动在 config.yaml 中开启 enableServerPlugins: true"
     }
+}
+
+if (Test-Path -LiteralPath $cfgFile) {
+    $cfgRaw2 = Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8
+    if ($cfgRaw2 -match '(?m)^\s*#?\s*enableServerPluginsAutoUpdate:.*$') {
+        $cfgRaw2 = [regex]::Replace($cfgRaw2, '(?m)^\s*#?\s*enableServerPluginsAutoUpdate:.*$', 'enableServerPluginsAutoUpdate: true')
+    } else {
+        $cfgRaw2 = $cfgRaw2.TrimEnd() + "`r`nenableServerPluginsAutoUpdate: true`r`n"
+    }
+    Set-Content -LiteralPath $cfgFile -Value $cfgRaw2 -Encoding UTF8 -NoNewline
+    Write-Host "✅ 已开启 enableServerPluginsAutoUpdate: true"
 }
 
 Write-Host ""

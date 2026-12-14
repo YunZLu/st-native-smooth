@@ -190,6 +190,24 @@ else
     git clone --depth 1 "$REPO_URL" "$PLUGIN_DIR"
 fi
 
+# 绑定 Git 仓库（server 分支），让酒馆每次启动自动更新后端插件
+BACKEND_GIT_URL="https://github.com/YunZLu/st-native-smooth.git"
+if command -v git >/dev/null 2>&1; then
+    if [ ! -d "$PLUGIN_DIR/.git" ]; then
+        echo "🔗 正在绑定后端更新源 (server 分支)，以便酒馆启动时自动更新..."
+        if (cd "$PLUGIN_DIR" && git init -q && (git remote add origin "$BACKEND_GIT_URL" 2>/dev/null || git remote set-url origin "$BACKEND_GIT_URL") \
+            && git fetch -q --depth 1 origin server && git checkout -q -f -B server origin/server && git branch -q --set-upstream-to=origin/server server); then
+            echo "✅ 已绑定更新源，之后每次启动酒馆会自动更新后端"
+        else
+            echo "⚠️ 绑定更新源失败（可能无法访问 GitHub），已保留本地内置后端，之后可重新运行本命令重试"
+        fi
+    else
+        git -C "$PLUGIN_DIR" pull --ff-only -q 2>/dev/null || true
+    fi
+else
+    echo "⚠️ 未检测到 git，无法启用后端自动更新；请安装 git 后重新运行本命令"
+fi
+
 echo "📦 正在安装后端依赖 (npm install --omit=dev)..."
 (cd "$PLUGIN_DIR" && npm install --omit=dev --no-audit --no-fund)
 
@@ -210,6 +228,17 @@ if [ -f "$CONFIG_FILE" ]; then
     fi
 else
     echo "⚠️ 未找到 $CONFIG_FILE，请手动确认 enableServerPlugins: true 已开启。"
+fi
+
+# 开启酒馆后端插件自动更新
+if [ -f "$CONFIG_FILE" ]; then
+    if grep -qE '^[[:space:]]*#?[[:space:]]*enableServerPluginsAutoUpdate:' "$CONFIG_FILE"; then
+        sed -i.stns 's/^[[:space:]]*#\{0,1\}[[:space:]]*enableServerPluginsAutoUpdate:.*/enableServerPluginsAutoUpdate: true/' "$CONFIG_FILE"
+        rm -f "$CONFIG_FILE.stns"
+    else
+        printf '\nenableServerPluginsAutoUpdate: true\n' >> "$CONFIG_FILE"
+    fi
+    echo "✅ 已开启 enableServerPluginsAutoUpdate: true"
 fi
 
 echo ""
