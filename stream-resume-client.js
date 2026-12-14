@@ -1524,18 +1524,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                         return resp;
                     }
 
-                    // 旁路/扩展请求：走后端 V1 透传保活（不改状态机、不写 .jsonl、不互斥）
-                    const passthroughBody = JSON.stringify({
-                        payload: parsedBody,
-                        meta: { passthroughOnly: true, enableV2: false },
-                    });
-                    return origFetch(`${API_BASE}/gen-proxy`, {
-                        ...init,
-                        method: 'POST',
-                        headers,
-                        body: passthroughBody,
-                        credentials: 'same-origin',
-                    });
+                    // 旁路/扩展请求（如数据库交火、填表、摘要等）：100% 放行原生请求，不走托管代理
+                    return origFetch(input, init);
                 }
             }
         }

@@ -10947,10 +10947,14 @@ function init() {
                 }
             }, 500);
         }
-        // 彻底清理开屏隐藏桌宠/提示层的缓存标记，交由数据库插件 (shujuku) 自行控制桌宠与 NoticeBubble 显隐，避免误隐藏或闪烁
+        // 彻底清理开屏隐藏桌宠/提示层的缓存标记与旧后端残留 CSS 规则，交由数据库插件 (shujuku) 自行控制桌宠与 NoticeBubble 显隐
         try {
             delete document.documentElement.dataset.stNsHideAcuPet;
             localStorage.removeItem(HIDE_ACU_PET_LS_KEY);
+            const bootCssEl = document.getElementById('st_ns_playlist_boot_css');
+            if (bootCssEl && bootCssEl.textContent.includes('acu-desk-pet')) {
+                bootCssEl.textContent = bootCssEl.textContent.replace(/html\[data-st-ns-hide-acu-pet="1"\]\s*\.acu-desk-pet(?:-layer)?\{[^}]*\}/g, '');
+            }
         } catch { /* ignore */ }
         const syncQraBootState = () => {
             try {
