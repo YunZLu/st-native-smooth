@@ -4648,6 +4648,66 @@ async function scanSmbVideos(cfg, recursive = true, scanId = '') {
         }
     });
 
+    // ===== 后端自更新：对比运行中的后端与随前端扩展下发的 server-plugin 内容哈希 =====
+    const SELF_FILES = ['index.js', 'stream-resume.js', 'package.json', 'package-lock.json'];
+    const hashDirFiles = (dir) => {
+        const h = crypto.createHash('sha1');
+        for (const f of SELF_FILES) {
+            try { h.update(f + '\0'); h.update(fs.readFileSync(path.join(dir, f))); } catch { h.update('missing'); }
+        }
+        return h.digest('hex').slice(0, 12);
+    };
+    const findBundledPluginDir = () => {
+        const roots = [process.cwd(), path.resolve(__dirname, '..', '..')];
+        const cands = [];
+        for (const r of roots) {
+            cands.push(path.join(r, 'public', 'scripts', 'extensions', 'third-party', 'st-native-smooth', 'server-plugin'));
+            try {
+                const dataDir = path.join(r, 'data');
+                for (const u of fs.readdirSync(dataDir)) cands.push(path.join(dataDir, u, 'extensions', 'st-native-smooth', 'server-plugin'));
+            } catch { /* ignore */ }
+        }
+        let best = null;
+        for (const c of cands) {
+            try {
+                if (!fs.existsSync(path.join(c, 'index.js'))) continue;
+                if (path.resolve(c) === path.resolve(__dirname)) continue;
+                const mt = fs.statSync(path.join(c, 'index.js')).mtimeMs;
+                if (!best || mt > best.mt) best = { dir: c, mt };
+            } catch { /* ignore */ }
+        }
+        return best ? best.dir : null;
+    };
+    const getSelfUpdateInfo = () => {
+        const runningHash = hashDirFiles(__dirname);
+        const bundledDir = findBundledPluginDir();
+        const bundledHash = bundledDir ? hashDirFiles(bundledDir) : '';
+        return { runningHash, bundledHash, bundledDir, updateAvailable: Boolean(bundledHash && bundledHash !== runningHash) };
+    };
+
+    router.post('/self-update', async (_req, res) => {
+        try {
+            const st = getSelfUpdateInfo();
+            if (!st.bundledDir) return res.status(404).json({ ok: false, error: '未找到随前端扩展下发的 server-plugin 目录，请先在扩展管理更新「酒馆伴侣」' });
+            if (!st.updateAvailable) return res.json({ ok: true, updated: false, message: '后端已是最新' });
+            let depsChanged = false;
+            try { depsChanged = !fs.readFileSync(path.join(st.bundledDir, 'package.json')).equals(fs.readFileSync(path.join(__dirname, 'package.json'))); } catch { /* ignore */ }
+            const copied = [];
+            for (const f of SELF_FILES) {
+                const src = path.join(st.bundledDir, f);
+                if (!fs.existsSync(src)) continue;
+                const dst = path.join(__dirname, f);
+                const tmp = dst + '.st-ns-new';
+                fs.copyFileSync(src, tmp);
+                fs.renameSync(tmp, dst);
+                copied.push(f);
+            }
+            return res.json({ ok: true, updated: true, copied, depsChanged, needRestart: true, newHash: hashDirFiles(__dirname) });
+        } catch (err) {
+            return res.status(500).json({ ok: false, error: err?.message || 'self-update failed' });
+        }
+    });
+
     router.get('/plugin-status', async (_req, res) => {
         try {
             const cacheStats = await getSmbCacheStats();
@@ -4657,6 +4717,7 @@ async function scanSmbVideos(cfg, recursive = true, scanId = '') {
             return res.json({
                 ok: true,
                 pluginVersion: info.version || '1.0.0',
+                selfUpdate: (() => { try { const u = getSelfUpdateInfo(); return { runningHash: u.runningHash, bundledHash: u.bundledHash, updateAvailable: u.updateAvailable }; } catch { return null; } })(),
                 nodeVersion: process.version,
                 uptimeSec: Math.round(process.uptime()),
                 memoryMB: {
