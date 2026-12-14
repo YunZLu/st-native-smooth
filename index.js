@@ -847,18 +847,32 @@ function installImeGuard() {
         }
         reconcileOtherFocus();
 
-        if (currentH > 0 && currentH !== lastVvHeight) {
-            const chatEl = isMainFocused ? document.getElementById('chat') : null;
-            const wasNearBottom = Boolean(
-                chatEl && (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 72,
-            );
-            lastVvHeight = currentH;
-            const nextVvH = `${currentH}px`;
-            if (doc.style.getPropertyValue('--st-ns-vv-h') !== nextVvH) {
-                doc.style.setProperty('--st-ns-vv-h', nextVvH);
+        const isKbOpenNow = currentH > 0 && Math.max(baselineHeight, window.innerHeight || 0) > 0 && currentH < Math.max(baselineHeight, window.innerHeight || 0) - 24;
+        setRootFlag('stNsKbOpen', isKbOpenNow);
+
+        if (isKbOpenNow && currentH > 0) {
+            if (currentH !== lastVvHeight) {
+                const chatEl = isMainFocused ? document.getElementById('chat') : null;
+                const wasNearBottom = Boolean(
+                    chatEl && (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 72,
+                );
+                lastVvHeight = currentH;
+                const nextVvH = `${currentH}px`;
+                if (doc.style.getPropertyValue('--st-ns-vv-h') !== nextVvH) {
+                    doc.style.setProperty('--st-ns-vv-h', nextVvH);
+                }
+                if (wasNearBottom && chatEl) {
+                    chatEl.scrollTop = chatEl.scrollHeight;
+                }
             }
-            if (wasNearBottom && chatEl) {
-                chatEl.scrollTop = chatEl.scrollHeight;
+            if ((window.scrollY || window.scrollX || doc.scrollTop) && (window.innerWidth || 0) <= 1000) {
+                try { window.scrollTo(0, 0); } catch { /* ignore */ }
+            }
+        } else if (lastVvHeight !== 0 || doc.style.getPropertyValue('--st-ns-vv-h')) {
+            lastVvHeight = 0;
+            doc.style.removeProperty('--st-ns-vv-h');
+            if ((window.scrollY || window.scrollX || doc.scrollTop) && (window.innerWidth || 0) <= 1000) {
+                try { window.scrollTo(0, 0); } catch { /* ignore */ }
             }
         }
 
@@ -874,7 +888,7 @@ function installImeGuard() {
         // --doc-height 供消息内图片等次级布局使用，键盘稳定后再更新，避免动画帧重算全页消息
         clearTimeout(docHeightSettleTimer);
         docHeightSettleTimer = window.setTimeout(() => {
-            commitDocHeight(lastVvHeight || currentH);
+            commitDocHeight(currentH || lastVvHeight);
         }, 140);
     };
 
@@ -1124,6 +1138,7 @@ function installImeGuard() {
         clearTimeout(docHeightSettleTimer);
         clearTimeout(otherInputPendingTimer);
         setRootFlag('stNsImeAnim', false);
+        setRootFlag('stNsKbOpen', false);
         setRootFlag('stNsOtherFocus', false);
         document.documentElement.style.removeProperty('--st-ns-vv-h');
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
@@ -1614,8 +1629,11 @@ function applyCssSnapshotText(parsed) {
         el.id = 'st_ns_css_snapshot';
         (document.head || document.documentElement).appendChild(el);
     }
-    const cleanRootVars = String(parsed.rootVarsCss || '').replace(/--st-ns-playlist-poster\s*:[^;]+;?/gi, '').trim();
-    const cleanStylesCss = String(parsed.stylesCss || '').replace(/--st-ns-playlist-poster\s*:[^;]+;?/gi, '');
+    const cleanRootVars = String(parsed.rootVarsCss || '')
+        .replace(/--(?:st-ns-playlist-poster|st-ns-vv-h|st-ns-textarea-max-h|st-ns-kb-h|doc-height)\s*:[^;]+;?/gi, '')
+        .trim();
+    const cleanStylesCss = String(parsed.stylesCss || '')
+        .replace(/--(?:st-ns-playlist-poster|st-ns-vv-h|st-ns-textarea-max-h|st-ns-kb-h|doc-height)\s*:[^;]+;?/gi, '');
     el.textContent = `${cleanRootVars ? `:root,body {\n${cleanRootVars}\n}\n` : ''}${cleanStylesCss}`;
     if (document.body && Array.isArray(parsed.bodyClasses)) {
         for (const cls of parsed.bodyClasses) {
@@ -1758,7 +1776,15 @@ function captureCssSnapshot() {
             if (!targetStyle) continue;
             for (let i = 0; i < targetStyle.length; i++) {
                 const prop = targetStyle[i];
-                if (prop && prop.startsWith('--') && prop !== '--st-ns-playlist-poster') {
+                if (
+                    prop
+                    && prop.startsWith('--')
+                    && prop !== '--st-ns-playlist-poster'
+                    && prop !== '--st-ns-vv-h'
+                    && prop !== '--st-ns-textarea-max-h'
+                    && prop !== '--st-ns-kb-h'
+                    && prop !== '--doc-height'
+                ) {
                     const val = targetStyle.getPropertyValue(prop);
                     if (val) varMap.set(prop, val.trim());
                 }
@@ -6376,16 +6402,35 @@ function installAutoRestoreLastChat() {
         if (realMes.length === 0) return;
 
         try {
-            const pickHtml = (list) => list.map((el) => {
+            const pickHtml = (list, slimHeavy = false, trimText = false) => list.map((el) => {
                 const clone = el.cloneNode(true);
                 clone.querySelectorAll('script').forEach((s) => s.remove());
+                if (slimHeavy) {
+                    clone.querySelectorAll('style, iframe, canvas, video').forEach((n) => n.remove());
+                    clone.querySelectorAll('img[src^="data:"]').forEach((img) => img.removeAttribute('src'));
+                }
+                if (trimText) {
+                    const mt = clone.querySelector('.mes_text');
+                    if (mt && mt.innerHTML.length > 32 * 1024) {
+                        mt.textContent = (mt.textContent || '').slice(-4000);
+                    }
+                }
                 return clone.outerHTML;
             }).join('');
-            let html = pickHtml(realMes.slice(-2));
+            let html = pickHtml(realMes.slice(-2), false, false);
             if (html.length > 180 * 1024 && realMes.length >= 1) {
-                html = pickHtml(realMes.slice(-1));
+                html = pickHtml(realMes.slice(-1), false, false);
             }
-            if (html && html.length <= 180 * 1024) {
+            if (html.length > 180 * 1024 && realMes.length >= 1) {
+                html = pickHtml(realMes.slice(-2), true, false);
+            }
+            if (html.length > 180 * 1024 && realMes.length >= 1) {
+                html = pickHtml(realMes.slice(-1), true, false);
+            }
+            if (html.length > 180 * 1024 && realMes.length >= 1) {
+                html = pickHtml(realMes.slice(-1), true, true);
+            }
+            if (html && html.length <= 260 * 1024) {
                 localStorage.setItem(LAST_CHAT_DOM_KEY, JSON.stringify({
                     avatar,
                     file,
@@ -6435,6 +6480,8 @@ function installAutoRestoreLastChat() {
     };
 
     eventSource.on(event_types.CHAT_CHANGED, () => recordCurrentChat(false));
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, scheduleDomSnapshot);
+    eventSource.on(event_types.USER_MESSAGE_RENDERED, scheduleDomSnapshot);
     window.addEventListener('pagehide', () => {
         saveCurrentChatDomSnapshot();
         recordCurrentChat(true);
