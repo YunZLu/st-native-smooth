@@ -1791,7 +1791,7 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     max-height: 82%;
     overflow-y: auto;
     scrollbar-width: none;
-    touch-action: manipulation;
+    touch-action: pan-y;
 }
 
 .st-ns-floor-ruler.is-jumping,

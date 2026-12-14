@@ -1359,27 +1359,22 @@ function installScrollOptimizer() {
     let selfAdjustingScroll = false;
     let ignoreSelfScrollUntil = 0;
 
+    let anchorRaf = 0;
+
     const captureViewportAnchor = () => {
         if (!chatEl) return;
         const curTop = chatEl.scrollTop || 0;
-        const viewBottom = curTop + chatEl.clientHeight;
         // 处于最底部贴底且无历史加载需求时，优先随新消息贴底，不锁死旧锚点
         if ((chatEl.scrollHeight - curTop - chatEl.clientHeight) < 28) {
             anchorMesEl = null;
             lockedMesId = '';
             return;
         }
-        const mesList = chatEl.querySelectorAll(':scope > .mes');
-        let best = null;
-        for (let i = mesList.length - 1; i >= 0; i--) {
-            const m = mesList[i];
-            const top = m.offsetTop;
-            const bottom = top + m.offsetHeight;
-            if (top <= viewBottom - 16 && bottom >= curTop + 16) {
-                best = m;
-                break;
-            }
-        }
+        const rect = chatEl.getBoundingClientRect();
+        const midX = rect.left + rect.width * 0.5;
+        const midY = rect.top + rect.height * 0.5;
+        const hit = document.elementFromPoint(midX, midY);
+        const best = hit?.closest?.('#chat > .mes') || null;
         if (best) {
             anchorMesEl = best;
             lockedMesId = best.getAttribute('mesid') || '';
@@ -1411,26 +1406,34 @@ function installScrollOptimizer() {
         }
     };
 
-    const anchorMo = typeof MutationObserver === 'function' ? new MutationObserver(() => {
-        compensateAnchorShift();
+    // 仅监听直接子楼层增删，绝不监听 subtree/attributes，避免打字/视频/滚动时同步重排死循环
+    const anchorMo = typeof MutationObserver === 'function' ? new MutationObserver((mutations) => {
+        if (!anchorMesEl && !lockedMesId) return;
+        for (const m of mutations) {
+            if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
+                if (!anchorRaf) {
+                    anchorRaf = requestAnimationFrame(() => {
+                        anchorRaf = 0;
+                        compensateAnchorShift();
+                    });
+                }
+                break;
+            }
+        }
     }) : null;
     if (anchorMo) {
-        anchorMo.observe(chatEl, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+        anchorMo.observe(chatEl, { childList: true, subtree: false });
     }
+    const anchorRo = null;
 
-    const anchorRo = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
-        compensateAnchorShift();
-    }) : null;
-    if (anchorRo) {
-        anchorRo.observe(chatEl);
-    }
-
-    // 记忆已渲染 .mes 的真实高度到 contain-intrinsic-size，避免快速划过时从默认 180px 展开引发挤压跳变
+    // 记忆已渲染 .mes 的真实高度到 contain-intrinsic-size（直接读取 IO 自带几何信息，零额外重排）
     const mesHeightIo = typeof IntersectionObserver === 'function' ? new IntersectionObserver((entries) => {
         for (const entry of entries) {
-            const el = entry.target;
-            if (!entry.isIntersecting && el.offsetHeight > 40) {
-                el.style.setProperty('contain-intrinsic-size', `auto ${el.offsetHeight}px`);
+            if (!entry.isIntersecting) {
+                const h = Math.round(entry.boundingClientRect?.height || 0);
+                if (h > 40) {
+                    entry.target.style.setProperty('contain-intrinsic-size', `auto ${h}px`);
+                }
             }
         }
     }, { root: chatEl, rootMargin: '600px 0px' }) : null;
@@ -1450,18 +1453,17 @@ function installScrollOptimizer() {
     const onChatTouchStart = () => { isUserTouchingChat = true; };
     const onChatTouchEnd = () => {
         isUserTouchingChat = false;
-        captureViewportAnchor();
     };
 
     const onScroll = () => {
         if (!settings.enabled || selfAdjustingScroll || performance.now() < ignoreSelfScrollUntil) return;
         setRootFlag('stNsScrolling', true);
-        captureViewportAnchor();
         clearTimeout(scrollTimer);
+        if (anchorRaf) cancelAnimationFrame(anchorRaf);
         scrollTimer = window.setTimeout(() => {
             setRootFlag('stNsScrolling', false);
+            captureViewportAnchor();
             scanMesForHeight();
-            compensateAnchorShift();
         }, 160);
     };
 
@@ -1601,6 +1603,7 @@ function installScrollOptimizer() {
         window.removeEventListener('touchend', endPetDrag, { capture: true });
         window.removeEventListener('touchcancel', endPetDrag, { capture: true });
         clearTimeout(scrollTimer);
+        if (anchorRaf) cancelAnimationFrame(anchorRaf);
         clearTimeout(petDragTimer);
         endPetDrag(null);
         setRootFlag('stNsScrolling', false);
@@ -4479,7 +4482,7 @@ function installOffscreenIframeObserver() {
             const shouldFreeze = !entry.isIntersecting && !isRecent;
             applyOffscreenState(el, shouldFreeze);
         }
-    }, { root: chatEl, rootMargin: '2400px 0px' });
+    }, { root: chatEl, rootMargin: '1000px 0px' });
 
     const onIframeLoad = (ev) => {
         const el = ev.currentTarget;
@@ -4927,24 +4930,28 @@ function installFloorRuler() {
             return;
         }
 
+        const absDelta = Math.abs(delta);
+        const speed = absDelta / dt; // px/ms
+
         if (delta < 0) {
-            const upDelta = -delta;
-            const speed = upDelta / dt; // px/ms
             if (now - burstStartTime > 320) {
                 burstStartTime = now;
                 burstUpDist = 0;
             }
-            burstUpDist += upDelta;
+            burstUpDist += absDelta;
             if (visible) {
                 activeCenterFloor = null;
                 showRuler();
-            } else if ((speed >= 1.5 && upDelta >= 42) || (burstUpDist >= 300 && speed >= 1.0)) {
+            } else if ((speed >= 1.5 && absDelta >= 42) || (burstUpDist >= 300 && speed >= 1.0)) {
                 activeCenterFloor = null;
                 showRuler();
             }
         } else if (delta > 0) {
             burstUpDist = 0;
             if (visible) {
+                activeCenterFloor = null;
+                showRuler();
+            } else if (speed >= 1.8 && absDelta >= 56) {
                 activeCenterFloor = null;
                 showRuler();
             }
@@ -4976,6 +4983,10 @@ function installFloorRuler() {
         if (visible) scheduleHide(1000);
     };
 
+    const onRulerActivity = () => {
+        if (visible && !jumping) scheduleHide(1000);
+    };
+
     chatEl.addEventListener('pointerdown', onUserScrollGestureStart, { passive: true });
     chatEl.addEventListener('touchstart', onUserScrollGestureStart, { passive: true });
     chatEl.addEventListener('touchmove', onUserScrollGestureMove, { passive: true });
@@ -4987,6 +4998,8 @@ function installFloorRuler() {
     chatEl.addEventListener('scroll', onScroll, { passive: true });
     rulerEl.addEventListener('click', onRulerClick);
     rulerEl.addEventListener('pointerdown', onRulerTouch);
+    rulerEl.addEventListener('touchmove', onRulerActivity, { passive: true });
+    rulerEl.addEventListener('scroll', onRulerActivity, { passive: true });
 
     globalThis.__stNsFloorRulerTest = {
         isUnlocked: isRulerUnlocked,
@@ -5009,6 +5022,8 @@ function installFloorRuler() {
         chatEl.removeEventListener('scroll', onScroll);
         rulerEl.removeEventListener('click', onRulerClick);
         rulerEl.removeEventListener('pointerdown', onRulerTouch);
+        rulerEl.removeEventListener('touchmove', onRulerActivity);
+        rulerEl.removeEventListener('scroll', onRulerActivity);
         rulerEl.remove();
         toastEl.remove();
         delete globalThis.__stNsFloorRulerTest;
