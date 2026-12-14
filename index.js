@@ -547,6 +547,7 @@ function applyBodyFlags() {
         delete root.dataset.stNsBgDefer;
         delete root.dataset.stNsInstantMenus;
         delete root.dataset.stNsPanelIsolation;
+        delete root.dataset.stNsAutoLoad;
         delete root.dataset.stNsScrolling;
         delete root.dataset.stNsTyping;
         delete root.dataset.stNsDrawerBusy;
@@ -569,6 +570,7 @@ function applyBodyFlags() {
     root.dataset.stNsBgDefer = settings.bgAnimatedDefer ? '1' : '0';
     root.dataset.stNsInstantMenus = settings.instantMenus ? '1' : '0';
     root.dataset.stNsPanelIsolation = settings.panelIsolation ? '1' : '0';
+    root.dataset.stNsAutoLoad = settings.autoLoadOnScroll ? '1' : '0';
 }
 
 /**
@@ -7314,6 +7316,15 @@ function installAnimatedBgOptimizer() {
         nextEl.addEventListener('loadeddata', () => {
             nextEl.dataset.stNsPrewarmReady = '1';
             if (nextEl.videoWidth > 0) applyVideoFitAndRotation(nextEl);
+            // 静音预解码第一帧画面后立刻暂停，切换时 0ms 直接接管出画
+            try {
+                const p = nextEl.play();
+                if (p && typeof p.then === 'function') {
+                    p.then(() => {
+                        if (nextEl.id === 'st_ns_bg_video_next') nextEl.pause();
+                    }).catch(() => {});
+                }
+            } catch { /* ignore */ }
         }, { once: true });
 
         nextEl.src = nextVideoUrl;
@@ -7511,12 +7522,12 @@ function installAnimatedBgOptimizer() {
                 swappedDone = true;
                 finalizeSwap();
             };
-            if (video.readyState >= 3) {
+            // 等待新视频真正进入 playing（首帧已上屏）再撤掉旧视频垫底，避免切换瞬间黑屏/卡顿断层
+            video.addEventListener('playing', () => requestAnimationFrame(safeFinalizeSwap), { once: true });
+            if (!video.paused && video.readyState >= 3) {
                 requestAnimationFrame(safeFinalizeSwap);
             } else {
-                video.addEventListener('playing', safeFinalizeSwap, { once: true });
-                video.addEventListener('loadeddata', () => requestAnimationFrame(safeFinalizeSwap), { once: true });
-                // 若有静止帧兜底或网络较慢，最多垫底 2.5s
+                // 若网络较慢，最多垫底 2.5s
                 window.setTimeout(safeFinalizeSwap, 2500);
             }
         } else {
@@ -8287,17 +8298,25 @@ function installAnimatedBgOptimizer() {
         };
 
         let posterCaptureTimer = 0;
-        const scheduleBackgroundPosterCapture = (skipDark = false, delayMs = 350) => {
+        const scheduleBackgroundPosterCapture = (skipDark = false, delayMs = 1100) => {
             clearTimeout(posterCaptureTimer);
             posterCaptureTimer = window.setTimeout(() => {
                 if (runId !== smbRunId || getActivePlaylistMode() === 'none') return;
-                const frame = grabFrameFromVideoElement(vEl, 480, skipDark)
-                    || (skipDark ? grabFrameFromVideoElement(vEl, 480, false) : null);
-                if (frame) {
-                    saveCurrentPosterFrame(frame);
-                } else if (settings.videoResumePath !== item.path) {
-                    settings.videoResumePath = item.path;
-                    saveSettingsDebounced();
+                const runCapture = () => {
+                    if (runId !== smbRunId || getActivePlaylistMode() === 'none') return;
+                    const frame = grabFrameFromVideoElement(vEl, 480, skipDark)
+                        || (skipDark ? grabFrameFromVideoElement(vEl, 480, false) : null);
+                    if (frame) {
+                        saveCurrentPosterFrame(frame);
+                    } else if (settings.videoResumePath !== item.path) {
+                        settings.videoResumePath = item.path;
+                        saveSettingsDebounced();
+                    }
+                };
+                if (typeof requestIdleCallback === 'function') {
+                    requestIdleCallback(runCapture, { timeout: 1500 });
+                } else {
+                    runCapture();
                 }
             }, delayMs);
         };

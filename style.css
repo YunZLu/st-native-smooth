@@ -10,6 +10,11 @@ html[data-st-ns-playlist-boot="1"] #bg1 {
     background-color: #000 !important;
 }
 
+/* 开启上滑自动加载历史消息后隐藏原生 Show more messages 按钮（保留 DOM 供自动加载检测） */
+html[data-st-ns-auto-load="1"] #show_more_messages {
+    display: none !important;
+}
+
 /* 1. 输入法 (IME) 与输入框稳定性优化 */
 html[data-st-ns-ime="1"] #send_textarea {
     /* 使用稳定像素上限替代 50dvh，避免键盘动画期间 dvh 变化导致高度反复重算 */
