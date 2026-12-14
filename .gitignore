@@ -1,9 +1,9 @@
 node_modules/
-smb-cache/
 bg-posters/
 font-cache/
+smb-cache/
+*.st-ns-new
 css-snapshot.json
 smb-cache-config.json
 pending-gen-jobs.json
-*.tmp
 *.log
