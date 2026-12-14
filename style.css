@@ -70,46 +70,12 @@ html[data-st-ns-ime="1"] #bg1 {
         overflow: hidden !important;
     }
 
-    /* 仅当软键盘实际展开且处于静态落位/回退态时用像素高度驱动 #sheld（键盘关闭或 GPU 滑行动画期间完全保留主题原生高度与自定义 CSS，绝不产生底部缝隙） */
-    html[data-st-ns-ime="1"][data-st-ns-kb-open="1"]:not([data-st-ns-ime-gpu="1"]) #sheld {
-        height: calc(var(--st-ns-vv-h, 100dvh) - var(--topBarBlockSize) - var(--top-distance, 0px)) !important;
-        max-height: calc(var(--st-ns-vv-h, 100dvh) - var(--topBarBlockSize) - var(--top-distance, 0px)) !important;
-        transition: height 160ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
-    }
-
-    html[data-st-ns-ime="1"]:not([data-st-ns-ime-gpu-ease]) #sheld,
-    html[data-st-ns-ime="1"]:not([data-st-ns-ime-gpu-ease]) #chat,
-    html[data-st-ns-ime="1"]:not([data-st-ns-ime-gpu-ease]) #form_sheld,
+    /* 严禁给 #sheld / #chat / #form_sheld / #send_form 叠加高度或位置 transition，防止键盘弹完后输入框慢吞吞爬上来 */
+    html[data-st-ns-ime="1"] #sheld,
+    html[data-st-ns-ime="1"] #chat,
+    html[data-st-ns-ime="1"] #form_sheld,
     html[data-st-ns-ime="1"] #send_form {
         transition: none !important;
-    }
-
-    /* GPU 合成层键盘滑行引擎：动画期间 0 Layout 重排，仅以 translate3d 驱动 #form_sheld 与 #chat */
-    html[data-st-ns-ime="1"][data-st-ns-ime-gpu="1"] #sheld {
-        overflow: hidden !important;
-        transition: height 160ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
-    }
-
-    html[data-st-ns-ime="1"][data-st-ns-ime-gpu="1"] #form_sheld {
-        position: relative;
-        z-index: 35;
-        will-change: transform;
-        transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
-    }
-
-    html[data-st-ns-ime="1"][data-st-ns-ime-gpu="1"] #chat {
-        will-change: transform;
-        transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
-    }
-
-    html[data-st-ns-ime="1"][data-st-ns-ime-gpu-ease="open"] #form_sheld,
-    html[data-st-ns-ime="1"][data-st-ns-ime-gpu-ease="open"] #chat {
-        transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
-    }
-
-    html[data-st-ns-ime="1"][data-st-ns-ime-gpu-ease="close"] #form_sheld,
-    html[data-st-ns-ime="1"][data-st-ns-ime-gpu-ease="close"] #chat {
-        transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
     }
 
     /* 键盘动画期间冻结非末条消息的滚动锚点，避免高度变化时浏览器重算全列表滚动锚点 */
@@ -117,10 +83,21 @@ html[data-st-ns-ime="1"] #bg1 {
         overflow-anchor: none !important;
     }
 
-    /* 编辑楼层（正文或思考区）或焦点在任意非主输入框/HTML 渲染页 iframe 内时，在键盘动画前零延迟收起底部主发送框 #form_sheld */
+    /* 编辑楼层（正文或思考区）或焦点在任意非主输入框/HTML 渲染页 iframe 内且键盘展开/即将展开时，零延迟收起底部主发送框 #form_sheld */
     html[data-st-ns-ime="1"] #sheld:has(#chat .edit_textarea, #chat .reasoning_edit_textarea) #form_sheld,
     html[data-st-ns-ime="1"][data-st-ns-other-focus="1"] #form_sheld {
         display: none !important;
+    }
+}
+
+/* 手机单栏模式（<900px，避开双栏主题 900px+ 布局）：保持原生 position: absolute（兼容 html { transform: translateZ(0) }），
+   直接以 100dvh 零过渡直贴视口底边（去掉原版 - 1px 消除底部缝隙；interactive-widget=resizes-content 下由浏览器 C++ 引擎 0ms 紧跟键盘，
+   仅在 resizes-visual 浏览器 vv.height < innerHeight 时由 JS 零过渡补偿像素高度） */
+@media screen and (max-width: 899px) {
+    html[data-st-ns-ime="1"] #sheld {
+        top: calc(var(--topBarBlockSize) + var(--top-distance, 0px)) !important;
+        height: calc(100dvh - var(--topBarBlockSize) - var(--top-distance, 0px) - var(--bottom-distance, 0px)) !important;
+        max-height: calc(100dvh - var(--topBarBlockSize) - var(--top-distance, 0px) - var(--bottom-distance, 0px)) !important;
     }
 }
 
@@ -338,35 +315,18 @@ html[data-st-ns-typing="1"][data-st-ns-blur="smart"] .drawer-content,
 html[data-st-ns-drawer-busy="1"][data-st-ns-blur="smart"] #top-bar,
 html[data-st-ns-drawer-busy="1"][data-st-ns-blur="smart"] #send_form,
 html[data-st-ns-drawer-busy="1"][data-st-ns-blur="smart"] .drawer-content,
-html[data-st-ns-drawer-busy="1"][data-st-ns-blur="smart"] #chat .mes,
-html[data-st-ns-ime-anim="1"][data-st-ns-blur="smart"] #top-bar,
-html[data-st-ns-ime-anim="1"][data-st-ns-blur="smart"] #top-settings-holder,
-html[data-st-ns-ime-anim="1"][data-st-ns-blur="smart"] #send_form,
-html[data-st-ns-ime-anim="1"][data-st-ns-blur="smart"] .drawer-content,
-html[data-st-ns-ime-anim="1"][data-st-ns-blur="smart"] #chat .mes {
+html[data-st-ns-drawer-busy="1"][data-st-ns-blur="smart"] #chat .mes {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
 }
 
-/* 4.1 键盘展开/收起过渡期间禁用主容器非 GPU 过渡，让 GPU 合成动画保持满帧 */
-html[data-st-ns-ime-anim="1"]:not([data-st-ns-ime-gpu-ease]) #sheld,
-html[data-st-ns-ime-anim="1"]:not([data-st-ns-ime-gpu-ease]) #chat,
-html[data-st-ns-ime-anim="1"]:not([data-st-ns-ime-gpu-ease]) #form_sheld,
+/* 4.1 键盘展开/收起过渡期间仅保持零过渡，不再全局切换 #chat .mes 阴影/毛玻璃，避免触发两次全页样式重算与掉帧 */
+html[data-st-ns-ime-anim="1"] #sheld,
+html[data-st-ns-ime-anim="1"] #chat,
+html[data-st-ns-ime-anim="1"] #form_sheld,
 html[data-st-ns-ime-anim="1"] #send_form,
 html[data-st-ns-ime-anim="1"] #top-bar {
     transition: none !important;
-}
-
-/* 键盘升降动画期间暂停聊天消息的高耗时毛玻璃、阴影与文本阴影，把每帧合成耗时压到最低 */
-html[data-st-ns-ime-anim="1"] #chat {
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-    text-shadow: none !important;
-}
-
-html[data-st-ns-ime-anim="1"] #chat .mes {
-    pointer-events: none !important;
-    box-shadow: none !important;
 }
 
 /* 5. 紧凑流畅动画模式：缩短抽屉与弹窗过渡时间，接近原生 App 响应 */

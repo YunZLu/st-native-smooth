@@ -578,13 +578,24 @@ function installImeGuard() {
         'button', 'submit', 'reset', 'image', 'color',
     ]);
 
+    const KB_OPEN_THRESHOLD = 100;
+    const OTHER_PENDING_MS = 550;
+
     let isComposing = false;
     let lockedMinHeight = '';
     let docHeightRaf = 0;
     let lastVvHeight = 0;
     let lastDocHeight = 0;
     let lastWidth = window.innerWidth || 0;
-    let baselineHeight = Math.round(window.visualViewport ? window.visualViewport.height : window.innerHeight) || 0;
+    let baselineHeight = Math.max(
+        Math.round(window.visualViewport ? window.visualViewport.height : 0),
+        Math.round(window.innerHeight || 0),
+    ) || 0;
+    let wasKbOpen = false;
+    let otherKbDismissed = false;
+    let wasMainChatNearBottom = false;
+    let lastVisualHeightOverride = 0;
+    let lastVisualTopOffset = 0;
     let imeAnimTimer = 0;
     let docHeightSettleTimer = 0;
     let focusReconcileRaf = 0;
@@ -611,9 +622,29 @@ function installImeGuard() {
         const rawTopDist = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--top-distance'));
         cachedTopDistance = Number.isFinite(rawTopDist) ? rawTopDist : 0;
     };
-    let prevPosDesc = null;
-    let prevPosOwner = null;
-    let posGuardInstalled = false;
+    const captureChatNearBottom = () => {
+        const chatEl = getChatEl();
+        if (!chatEl) {
+            wasMainChatNearBottom = false;
+            return;
+        }
+        wasMainChatNearBottom = (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 72;
+    };
+    const beginOtherInputPending = (fromIframe = false) => {
+        otherKbDismissed = false;
+        otherInputPending = true;
+        if (fromIframe) iframeKeyboardOpen = true;
+        setRootFlag('stNsOtherFocus', true);
+        clearTimeout(otherInputPendingTimer);
+        otherInputPendingTimer = window.setTimeout(() => {
+            otherInputPending = false;
+            reconcileOtherFocus();
+        }, OTHER_PENDING_MS);
+    };
+    const clearOtherInputPending = () => {
+        clearTimeout(otherInputPendingTimer);
+        otherInputPending = false;
+    };
     const boundIframeDocs = new WeakSet();
     const iframeCleanups = [];
 
@@ -634,30 +665,21 @@ function installImeGuard() {
             if (!t || t.nodeType !== 1) return;
             const editable = t.closest('input, textarea, [contenteditable]');
             if (editable && isNonMainTextInput(editable)) {
-                iframeKeyboardOpen = true;
-                otherInputPending = true;
-                setRootFlag('stNsOtherFocus', true);
-                clearTimeout(otherInputPendingTimer);
-                otherInputPendingTimer = window.setTimeout(() => {
-                    otherInputPending = false;
-                    reconcileOtherFocus();
-                }, 320);
+                beginOtherInputPending(true);
             } else if (!t.closest('label')) {
-                clearTimeout(otherInputPendingTimer);
-                otherInputPending = false;
+                clearOtherInputPending();
                 iframeKeyboardOpen = false;
+                otherKbDismissed = false;
                 setRootFlag('stNsOtherFocus', false);
             }
         };
 
         const onFrameFocusIn = (ev) => {
             if (!settings.enabled || !settings.imeGuard) return;
-            clearTimeout(otherInputPendingTimer);
-            otherInputPending = false;
             if (isNonMainTextInput(ev.target)) {
-                iframeKeyboardOpen = true;
-                setRootFlag('stNsOtherFocus', true);
+                beginOtherInputPending(true);
             } else {
+                clearOtherInputPending();
                 iframeKeyboardOpen = false;
                 scheduleFocusReconcile();
             }
@@ -677,8 +699,9 @@ function installImeGuard() {
             if (fae && isNonMainTextInput(fae)) {
                 try { fae.blur?.(); } catch { /* ignore */ }
             }
+            clearOtherInputPending();
             iframeKeyboardOpen = false;
-            otherInputPending = false;
+            otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
         };
 
@@ -708,8 +731,6 @@ function installImeGuard() {
         }
     };
 
-    const removeHtmlFixedPosGuard = () => {};
-
     const scanAndBindIframes = () => {
         document.querySelectorAll('#chat iframe, .drawer-content iframe, dialog.popup iframe').forEach(bindIframeDocEvents);
     };
@@ -722,7 +743,7 @@ function installImeGuard() {
     eventSource.on('message_iframe_render_ended', onIframeRendered);
     eventSource.on(event_types.APP_READY, onIframeRendered);
 
-    const markImeAnimating = (durationMs = 260) => {
+    const markImeAnimating = (durationMs = 200) => {
         setRootFlag('stNsImeAnim', true);
         clearTimeout(imeAnimTimer);
         imeAnimTimer = window.setTimeout(() => {
@@ -754,29 +775,42 @@ function installImeGuard() {
 
     const isKeyboardCurrentlyOpen = () => {
         const vv = window.visualViewport;
-        const vvH = Math.round(vv ? vv.height : (window.innerHeight || 0));
+        const winH = Math.round(window.innerHeight || 0);
+        const vvH = Math.round(vv ? vv.height : winH);
+        const vvTop = Math.round(vv ? (vv.offsetTop || 0) : 0);
         if (!vvH) return false;
-        const refH = Math.max(baselineHeight, window.innerHeight || 0);
-        return refH > 0 && vvH < refH - 60;
+        if (winH > 0 && (vvH + vvTop) < winH - 90) return true;
+        const refH = Math.max(baselineHeight, winH);
+        return refH > 0 && vvH < refH - KB_OPEN_THRESHOLD;
     };
 
     const reconcileOtherFocus = () => {
         if (!settings.enabled || !settings.imeGuard) {
+            clearOtherInputPending();
             iframeKeyboardOpen = false;
-            otherInputPending = false;
+            otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
             return false;
         }
         const ae = document.activeElement;
         if (ae === textarea || (ae && ae.nodeType === 1 && ae.closest('#form_sheld, #send_form'))) {
+            clearOtherInputPending();
             iframeKeyboardOpen = false;
-            otherInputPending = false;
+            otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
             return false;
         }
+        // 手指按下非主输入框后的保护窗口：确保软键盘弹起前第 0ms 就隐藏主输入框，绝不先跳上去再消失
         if (otherInputPending) {
             setRootFlag('stNsOtherFocus', true);
             return true;
+        }
+        const kbOpen = isKeyboardCurrentlyOpen();
+        // 只要软键盘已收起（即便手机浏览器仍把光标留在原非主输入框/iframe 上），立刻恢复显示主输入框
+        if (!kbOpen || otherKbDismissed) {
+            iframeKeyboardOpen = false;
+            setRootFlag('stNsOtherFocus', false);
+            return false;
         }
         if (isNonMainTextInput(ae) && isElementVisible(ae)) {
             setRootFlag('stNsOtherFocus', true);
@@ -784,19 +818,13 @@ function installImeGuard() {
         }
         if (isVisibleNonMainIframe(ae)) {
             const info = getIframeFocusedEditable(ae);
-            const kbOpen = isKeyboardCurrentlyOpen();
             if (info.sameOrigin) {
-                const next = Boolean(info.isEditable && (kbOpen || iframeKeyboardOpen || otherInputPending));
-                if (!info.isEditable && !kbOpen) iframeKeyboardOpen = false;
-                setRootFlag('stNsOtherFocus', info.isEditable ? true : next);
-                return info.isEditable || next;
+                const next = Boolean(info.isEditable || iframeKeyboardOpen);
+                setRootFlag('stNsOtherFocus', next);
+                return next;
             }
-            if (!kbOpen) {
-                iframeKeyboardOpen = false;
-            }
-            const next = Boolean(iframeKeyboardOpen || kbOpen);
-            setRootFlag('stNsOtherFocus', next);
-            return next;
+            setRootFlag('stNsOtherFocus', true);
+            return true;
         }
         iframeKeyboardOpen = false;
         setRootFlag('stNsOtherFocus', false);
@@ -829,7 +857,22 @@ function installImeGuard() {
         }
     };
 
-    // 同步直写 --st-ns-vv-h 与 #sheld 像素高度，在 visualViewport 回调同一帧内完成布局提交，消除 rAF 滞后一帧的卡顿
+    const clearVisualSheldOverrides = (sheldEl) => {
+        if (!sheldEl) return;
+        if (lastVisualHeightOverride !== 0 || sheldEl.style.height || sheldEl.style.maxHeight) {
+            lastVisualHeightOverride = 0;
+            sheldEl.style.removeProperty('height');
+            sheldEl.style.removeProperty('max-height');
+        }
+        if (lastVisualTopOffset !== 0 || sheldEl.style.top) {
+            lastVisualTopOffset = 0;
+            sheldEl.style.removeProperty('top');
+        }
+        if (sheldEl.style.bottom) sheldEl.style.removeProperty('bottom');
+    };
+
+    // 移动端在 interactive-widget=resizes-content 下由 CSS position:fixed; bottom:0 零 JS 延迟直贴键盘；
+    // 本函数仅处理键盘状态判定、非主输入框收起键盘瞬时恢复、以及 resizes-visual 浏览器的 bottom 补偿（零强制同步回流）
     const syncViewportMetrics = () => {
         if (docHeightRaf) {
             cancelAnimationFrame(docHeightRaf);
@@ -839,16 +882,33 @@ function installImeGuard() {
 
         const doc = document.documentElement;
         const curW = window.innerWidth || 0;
+        const winH = Math.round(window.innerHeight || 0);
         const vv = window.visualViewport;
-        const currentH = Math.round(vv ? vv.height : window.innerHeight);
+        const currentH = Math.round(vv ? vv.height : winH);
+        const vvTop = Math.round(vv ? (vv.offsetTop || 0) : 0);
+        const isMobileWidth = curW > 0 && curW <= 1000;
+
         if (curW !== lastWidth) {
             lastWidth = curW;
-            baselineHeight = currentH;
+            baselineHeight = Math.max(currentH, winH);
+            wasKbOpen = false;
+            otherKbDismissed = false;
             refreshStaticInsets();
-        } else if (currentH > baselineHeight) {
-            baselineHeight = currentH;
-        } else if (currentH >= (window.innerHeight || currentH) - 16 && document.activeElement !== textarea && !isNonMainTextInput(document.activeElement) && !iframeKeyboardOpen) {
-            baselineHeight = currentH;
+        } else {
+            const maxCur = Math.max(currentH, winH);
+            if (maxCur > baselineHeight) {
+                baselineHeight = maxCur;
+            } else if (
+                !wasKbOpen
+                && currentH >= baselineHeight - 96
+                && currentH >= winH - 16
+                && document.activeElement !== textarea
+                && !isNonMainTextInput(document.activeElement)
+                && !iframeKeyboardOpen
+            ) {
+                // 仅允许小幅地址栏伸缩微调 baselineHeight，绝不被 200px+ 软键盘高度污染
+                baselineHeight = currentH;
+            }
         }
 
         const isMainFocused = document.activeElement === textarea;
@@ -856,60 +916,80 @@ function installImeGuard() {
             releaseMainTextareaLock();
         }
 
-        const ae = document.activeElement;
-        if (isVisibleNonMainIframe(ae)) {
-            const info = getIframeFocusedEditable(ae);
-            if (info.sameOrigin) {
-                iframeKeyboardOpen = info.isEditable;
-            } else if (currentH < Math.max(baselineHeight, window.innerHeight || 0) - 24) {
-                iframeKeyboardOpen = true;
-            } else if (currentH >= Math.max(baselineHeight, window.innerHeight || 0) - 36) {
-                iframeKeyboardOpen = false;
-            }
-        } else if (currentH >= Math.max(baselineHeight, window.innerHeight || 0) - 36) {
-            iframeKeyboardOpen = false;
-        }
-        reconcileOtherFocus();
+        const visualBottomGap = Math.max(0, Math.round(winH - (currentH + vvTop)));
+        const refH = Math.max(baselineHeight, winH);
+        const isKbOpenNow = currentH > 0 && (
+            visualBottomGap > 90
+            || (refH > 0 && currentH < refH - KB_OPEN_THRESHOLD)
+        );
+        const kbJustOpened = isKbOpenNow && !wasKbOpen;
+        const kbJustClosed = !isKbOpenNow && wasKbOpen;
+        wasKbOpen = isKbOpenNow;
 
-        const isKbOpenNow = currentH > 0 && Math.max(baselineHeight, window.innerHeight || 0) > 0 && currentH < Math.max(baselineHeight, window.innerHeight || 0) - 24;
+        if (kbJustOpened) {
+            otherKbDismissed = false;
+            const ae = document.activeElement;
+            if (isNonMainTextInput(ae) || isVisibleNonMainIframe(ae)) {
+                clearOtherInputPending();
+                if (isVisibleNonMainIframe(ae)) iframeKeyboardOpen = true;
+            }
+        } else if (kbJustClosed) {
+            // 软键盘收起瞬间：立即释放隐藏锁，让主输入框 0ms 自动回来，无需用户再点击页面其他位置取消焦点
+            clearOtherInputPending();
+            iframeKeyboardOpen = false;
+            otherKbDismissed = true;
+            setRootFlag('stNsOtherFocus', false);
+        }
+
+        reconcileOtherFocus();
         setRootFlag('stNsKbOpen', isKbOpenNow);
 
         const sheldEl = getSheldEl();
-        if (isKbOpenNow && currentH > 0) {
-            if (currentH !== lastVvHeight) {
+        if (isMobileWidth && isKbOpenNow && (visualBottomGap > 12 || vvTop > 4)) {
+            // 仅在 resizes-visual 浏览器（layout viewport 未随键盘缩小时）由 JS 零过渡补偿 #sheld 像素高度
+            if (sheldEl) {
                 if (!cachedTopBarHeight) refreshStaticInsets();
-                const chatEl = isMainFocused ? getChatEl() : null;
-                const wasNearBottom = Boolean(
-                    chatEl && (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 72,
-                );
-                lastVvHeight = currentH;
-                const nextVvH = `${currentH}px`;
-                if (doc.style.getPropertyValue('--st-ns-vv-h') !== nextVvH) {
-                    doc.style.setProperty('--st-ns-vv-h', nextVvH);
-                }
-                if (sheldEl) {
-                    const targetH = Math.max(120, Math.round(currentH - cachedTopBarHeight - cachedTopDistance));
+                const targetH = Math.max(120, Math.round(currentH - cachedTopBarHeight - cachedTopDistance));
+                if (targetH !== lastVisualHeightOverride) {
+                    lastVisualHeightOverride = targetH;
                     const nextSheldH = `${targetH}px`;
-                    if (sheldEl.style.height !== nextSheldH) {
-                        sheldEl.style.setProperty('height', nextSheldH, 'important');
-                        sheldEl.style.setProperty('max-height', nextSheldH, 'important');
-                    }
+                    sheldEl.style.setProperty('height', nextSheldH, 'important');
+                    sheldEl.style.setProperty('max-height', nextSheldH, 'important');
                 }
-                if (wasNearBottom && chatEl) {
-                    chatEl.scrollTop = chatEl.scrollHeight;
+                if (vvTop > 0) {
+                    const nextTop = Math.round(vvTop + cachedTopBarHeight + cachedTopDistance);
+                    if (nextTop !== lastVisualTopOffset) {
+                        lastVisualTopOffset = nextTop;
+                        sheldEl.style.setProperty('top', `${nextTop}px`, 'important');
+                    }
+                } else if (lastVisualTopOffset !== 0 || sheldEl.style.top) {
+                    lastVisualTopOffset = 0;
+                    sheldEl.style.removeProperty('top');
                 }
             }
-            if ((window.scrollY || window.scrollX || doc.scrollTop) && (window.innerWidth || 0) <= 1000) {
+        } else {
+            clearVisualSheldOverrides(sheldEl);
+        }
+
+        if (doc.style.getPropertyValue('--st-ns-vv-h')) {
+            doc.style.removeProperty('--st-ns-vv-h');
+        }
+
+        if (isKbOpenNow && currentH > 0) {
+            lastVvHeight = currentH;
+            if (kbJustOpened && isMainFocused && wasMainChatNearBottom) {
+                // 使用大常量直推到底部，避免同步读取 chatEl.scrollHeight 触发二次 Forced Layout
+                const chatEl = getChatEl();
+                if (chatEl) {
+                    chatEl.scrollTop = 1e9;
+                }
+            }
+            if (isMobileWidth && (window.scrollY || window.scrollX || doc.scrollTop)) {
                 try { window.scrollTo(0, 0); } catch { /* ignore */ }
             }
-        } else if (lastVvHeight !== 0 || doc.style.getPropertyValue('--st-ns-vv-h') || (sheldEl && sheldEl.style.height)) {
+        } else if (lastVvHeight !== 0) {
             lastVvHeight = 0;
-            doc.style.removeProperty('--st-ns-vv-h');
-            if (sheldEl) {
-                sheldEl.style.removeProperty('height');
-                sheldEl.style.removeProperty('max-height');
-            }
-            if ((window.scrollY || window.scrollX || doc.scrollTop) && (window.innerWidth || 0) <= 1000) {
+            if (isMobileWidth && (window.scrollY || window.scrollX || doc.scrollTop)) {
                 try { window.scrollTo(0, 0); } catch { /* ignore */ }
             }
         }
@@ -926,8 +1006,8 @@ function installImeGuard() {
         // --doc-height 供消息内图片等次级布局使用，键盘稳定后再更新，避免动画帧重算全页消息
         clearTimeout(docHeightSettleTimer);
         docHeightSettleTimer = window.setTimeout(() => {
-            commitDocHeight(currentH || lastVvHeight);
-        }, 140);
+            commitDocHeight(currentH || winH);
+        }, 220);
     };
 
     const scheduleViewportSync = () => {
@@ -940,33 +1020,27 @@ function installImeGuard() {
         const target = ev.target;
         if (!(target instanceof Element)) return;
 
-        // 1. 点击主输入区/发送栏：立即恢复主输入框并取消其他输入锁定
+        // 1. 点击主输入区/发送栏：立即恢复主输入框、取消其他输入锁定，并提前记录是否在聊天底部
         if (isMainInputNode(target)) {
-            clearTimeout(otherInputPendingTimer);
-            otherInputPending = false;
+            clearOtherInputPending();
             iframeKeyboardOpen = false;
+            otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
+            captureChatNearBottom();
             return;
         }
 
-        // 2. 点击任何非主输入文本控件：在键盘弹起之前同步隐藏主输入框，彻底防止“先跳上去再消失”
+        // 2. 点击任何非主输入文本控件（即便上次收起键盘后它仍保持焦点）：在键盘弹起前第 0ms 同步隐藏主输入框
         const editableTarget = target.closest('input, textarea, [contenteditable]');
         if (editableTarget && isNonMainTextInput(editableTarget)) {
             iframeKeyboardOpen = false;
-            otherInputPending = true;
-            setRootFlag('stNsOtherFocus', true);
-            clearTimeout(otherInputPendingTimer);
-            otherInputPendingTimer = window.setTimeout(() => {
-                otherInputPending = false;
-                reconcileOtherFocus();
-            }, 320);
+            beginOtherInputPending(false);
             return;
         }
 
         // 3. 点击非输入区时仅清 pending 标志；真正点击（非滑动）后再释放卡住的 iframe/输入框焦点
         if (!target.closest('label, iframe')) {
-            clearTimeout(otherInputPendingTimer);
-            otherInputPending = false;
+            clearOtherInputPending();
         }
     };
 
@@ -975,15 +1049,16 @@ function installImeGuard() {
         const target = ev.target;
         if (!(target instanceof Element)) return;
         if (isMainInputNode(target)) {
+            clearOtherInputPending();
             iframeKeyboardOpen = false;
-            otherInputPending = false;
+            otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
             return;
         }
         if (target.closest('input, textarea, [contenteditable], label, iframe')) return;
-        clearTimeout(otherInputPendingTimer);
-        otherInputPending = false;
+        clearOtherInputPending();
         iframeKeyboardOpen = false;
+        otherKbDismissed = false;
         const ae = document.activeElement;
         if (ae && ae !== textarea && ae !== document.body && ae !== document.documentElement) {
             if (ae.tagName === 'IFRAME') {
@@ -1004,17 +1079,18 @@ function installImeGuard() {
 
     const onMainFocusIn = () => {
         if (!settings.enabled || !settings.imeGuard) return;
-        clearTimeout(otherInputPendingTimer);
-        otherInputPending = false;
+        clearOtherInputPending();
         iframeKeyboardOpen = false;
+        otherKbDismissed = false;
         setRootFlag('stNsOtherFocus', false);
-        markImeAnimating(300);
+        captureChatNearBottom();
+        markImeAnimating(220);
         scheduleViewportSync();
     };
 
     const onMainFocusOut = () => {
         if (!settings.enabled || !settings.imeGuard) return;
-        markImeAnimating(280);
+        markImeAnimating(200);
         isComposing = false;
         textarea.style.minHeight = lockedMinHeight || '';
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
@@ -1025,27 +1101,29 @@ function installImeGuard() {
         if (!settings.enabled || !settings.imeGuard) return;
         const target = ev.target;
         if (isMainInputNode(target)) {
-            clearTimeout(otherInputPendingTimer);
-            otherInputPending = false;
+            clearOtherInputPending();
             iframeKeyboardOpen = false;
+            otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
             return;
         }
         if (isNonMainTextInput(target)) {
-            clearTimeout(otherInputPendingTimer);
-            otherInputPending = false;
             iframeKeyboardOpen = false;
-            setRootFlag('stNsOtherFocus', true);
+            beginOtherInputPending(false);
             return;
         }
         if (isVisibleNonMainIframe(target)) {
-            clearTimeout(otherInputPendingTimer);
-            otherInputPending = false;
             const info = getIframeFocusedEditable(target);
             if (info.sameOrigin) {
-                iframeKeyboardOpen = info.isEditable;
-                setRootFlag('stNsOtherFocus', info.isEditable);
+                if (info.isEditable) {
+                    beginOtherInputPending(true);
+                } else {
+                    clearOtherInputPending();
+                    iframeKeyboardOpen = false;
+                    scheduleFocusReconcile();
+                }
             } else if (isKeyboardCurrentlyOpen()) {
+                otherKbDismissed = false;
                 iframeKeyboardOpen = true;
                 setRootFlag('stNsOtherFocus', true);
             } else {
@@ -1096,19 +1174,7 @@ function installImeGuard() {
 
     const onVisualViewportChange = () => {
         if (!settings.enabled || !settings.imeGuard) return;
-        markImeAnimating(220);
-        // 若焦在 iframe 内且可视高度开始缩小，第 0 帧立刻同步隐藏主输入框，绝不拖延到滑上来再消失
-        const vv = window.visualViewport;
-        const curH = Math.round(vv ? vv.height : (window.innerHeight || 0));
-        const refH = Math.max(baselineHeight, window.innerHeight || 0);
-        if (curH > 0 && refH > 0 && curH < refH - 20 && isVisibleNonMainIframe(document.activeElement)) {
-            iframeKeyboardOpen = true;
-            setRootFlag('stNsOtherFocus', true);
-        } else if (curH >= refH - 36) {
-            iframeKeyboardOpen = false;
-            reconcileOtherFocus();
-        }
-        // 零延迟同步更新：直接在当前帧同步设置 #sheld 高度，并开启硬件加速丝滑过渡曲线
+        markImeAnimating(180);
         syncViewportMetrics();
     };
 
@@ -1118,8 +1184,7 @@ function installImeGuard() {
         if (isVisibleNonMainIframe(ae)) {
             const info = getIframeFocusedEditable(ae);
             if (info.sameOrigin && info.isEditable) {
-                iframeKeyboardOpen = true;
-                setRootFlag('stNsOtherFocus', true);
+                beginOtherInputPending(true);
             }
         }
     };
@@ -1146,7 +1211,6 @@ function installImeGuard() {
     scheduleViewportSync();
 
     return () => {
-        removeHtmlFixedPosGuard();
         eventSource.removeListener('message_iframe_render_ended', onIframeRendered);
         eventSource.removeListener(event_types.APP_READY, onIframeRendered);
         while (iframeCleanups.length) {
@@ -1180,11 +1244,7 @@ function installImeGuard() {
         setRootFlag('stNsOtherFocus', false);
         document.documentElement.style.removeProperty('--st-ns-vv-h');
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
-        const sheldEl = getSheldEl();
-        if (sheldEl) {
-            sheldEl.style.removeProperty('height');
-            sheldEl.style.removeProperty('max-height');
-        }
+        clearVisualSheldOverrides(getSheldEl());
         textarea.style.minHeight = '';
     };
 }
