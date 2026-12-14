@@ -125,10 +125,11 @@ try{
       ev.preventDefault();ev.stopImmediatePropagation();
     }
   },true);
-  setTimeout(function(){if(document.documentElement.dataset.stNsEarlyBootLock==='1')delete document.documentElement.dataset.stNsEarlyBootLock;},18000);
+  setTimeout(function(){if(document.documentElement.dataset.stNsEarlyBootLock==='1')delete document.documentElement.dataset.stNsEarlyBootLock;},22000);
 }catch(e){}
 try{if(uid&&localStorage.getItem(sk('st_ns_playlist_active_v1'))==='1'){var bp=localStorage.getItem(sk('st_ns_playlist_poster_v1'))||'';if(bp){document.documentElement.dataset.stNsPlaylistBoot='1';document.documentElement.style.setProperty('--st-ns-playlist-poster','url("'+bp+'")');}}}catch(e){}
 if(window.__stNsEarlyBootInstalled)return;window.__stNsEarlyBootInstalled=true;
+try{if(localStorage.getItem('st_ns_core_opt_v')!=='1'){localStorage.setItem('st_ns_core_opt_v','1');['/script.js','/scripts/extensions.js','/scripts/i18n.js','/scripts/system-messages.js'].forEach(function(cu){fetch(cu,{cache:'reload',credentials:'same-origin'}).catch(function(){});});}}catch(e){}
 try{
 var pfBaseFetch=typeof window.fetch==='function'?window.fetch.bind(window):null;
 if(pfBaseFetch&&location.pathname==='/'){
@@ -384,19 +385,16 @@ busyTimer=setTimeout(function(){delete de.dataset.stNsDrawerBusy;},260);
 try{
 var installSsrLock=function(){
 var ssrEl=document.getElementById('st_ns_ssr_css');
-if(!ssrEl||!ssrEl.textContent||document.getElementById('st_ns_ssr_lock'))return;
+if(!ssrEl||!ssrEl.textContent)return;
 window.__stNsSsrLockReleased=false;
-var lockEl=document.createElement('style');
-lockEl.id='st_ns_ssr_lock';
-lockEl.textContent=ssrEl.textContent;
-document.head.appendChild(lockEl);
 var lockObs=null;
 var bodyObs=null;
 var rootWatchObs=null;
 var hadModernCls=false;
+var movingTail=false;
 var keepTail=function(){
-if(!lockEl.isConnected)return;
-if(document.head.lastElementChild!==lockEl){document.head.appendChild(lockEl);}
+if(movingTail||window.__stNsSsrLockReleased||!ssrEl.isConnected)return;
+if(document.head.lastElementChild!==ssrEl){movingTail=true;try{document.head.appendChild(ssrEl);}finally{movingTail=false;}}
 };
 var watchBodyCls=function(){
 if(!document.body||bodyObs||window.__stNsSsrLockReleased)return;
@@ -426,7 +424,6 @@ window.__stNsSsrLockReleased=true;
 try{if(lockObs)lockObs.disconnect();}catch(e){}
 try{if(bodyObs)bodyObs.disconnect();}catch(e){}
 try{if(rootWatchObs)rootWatchObs.disconnect();}catch(e){}
-try{lockEl.remove();}catch(e){}
 };
 setTimeout(window.__stNsReleaseSsrLock,35000);
 };
@@ -521,13 +518,6 @@ setST(sh);
 }
 };
 syncPinNow();
-var bootPinRafLoop=function(){
-if(pinReleased||window.__stNsUserBootScrolled||Date.now()>pinUntil){releasePin();return;}
-syncPinNow();
-bootRafId=requestAnimationFrame(bootPinRafLoop);
-};
-bootRafId=requestAnimationFrame(bootPinRafLoop);
-pinCheckTimer=setInterval(syncPinNow,50);
 chatEl.addEventListener('scroll',syncPinNow,{passive:true});
 if(typeof BaseRO==='function'){
 var bRo=new BaseRO(syncPinNow);
@@ -755,15 +745,18 @@ function getExtensionPreloadMeta(userHandle = 'default-user') {
 
     for (const [extName, { manifest, extDir }] of entries) {
         if (disabledSet.has(extName)) continue;
-        const jsUrl = normalizeExtAssetUrl(extName, manifest.js);
-        if (jsUrl && !seenUrls.has(`js:${jsUrl}`)) {
-            seenUrls.add(`js:${jsUrl}`);
-            linkTags.push(`<link rel="modulepreload" href="${jsUrl}">`);
-        }
-        const cssUrl = normalizeExtAssetUrl(extName, manifest.css);
-        if (cssUrl && !seenUrls.has(`css:${cssUrl}`)) {
-            seenUrls.add(`css:${cssUrl}`);
-            linkTags.push(`<link rel="preload" as="style" href="${cssUrl}">`);
+        // 仅预加载首屏必须同步挂钩的核心扩展（酒馆伴侣），避免 20+ 大体积第三方包挤占 <head> 解析与 settings 预取
+        if (extName === 'third-party/st-native-smooth') {
+            const jsUrl = normalizeExtAssetUrl(extName, manifest.js);
+            if (jsUrl && !seenUrls.has(`js:${jsUrl}`)) {
+                seenUrls.add(`js:${jsUrl}`);
+                linkTags.push(`<link rel="modulepreload" href="${jsUrl}">`);
+            }
+            const cssUrl = normalizeExtAssetUrl(extName, manifest.css);
+            if (cssUrl && !seenUrls.has(`css:${cssUrl}`)) {
+                seenUrls.add(`css:${cssUrl}`);
+                linkTags.push(`<link rel="preload" as="style" href="${cssUrl}">`);
+            }
         }
         if (manifest.i18n && typeof manifest.i18n === 'object') {
             for (const [loc, relFile] of Object.entries(manifest.i18n)) {
@@ -856,6 +849,228 @@ function getRenderedHomePage(userHandle = 'default-user') {
     return built;
 }
 
+const CORE_MODULE_FILES = {
+    '/script.js': ['public', 'script.js'],
+    '/scripts/extensions.js': ['public', 'scripts', 'extensions.js'],
+    '/scripts/i18n.js': ['public', 'scripts', 'i18n.js'],
+    '/scripts/system-messages.js': ['public', 'scripts', 'system-messages.js'],
+};
+const patchedCoreModuleCache = new Map();
+
+function patchCoreI18nJs(source) {
+    const target = `export async function initLocales() {\n    langs = await fetch('/locales/lang.json').then(response => response.json());\n    localeData = await getLocaleData(localeFile);`;
+    if (!source.includes(target)) return source;
+    return source.replace(target, [
+        'export async function initLocales() {',
+        `    const stNsLangsPromise = fetch('/locales/lang.json').then(response => response.json());`,
+        `    const stNsLocalePromise = localeFile ? fetch(\`./locales/\${localeFile}.json\`).then(response => {`,
+        `        console.log(\`Loading locale data from ./locales/\${localeFile}.json\`);`,
+        `        if (!response.ok) return {};`,
+        `        return response.json();`,
+        `    }).catch(() => ({})) : Promise.resolve({});`,
+        `    langs = await stNsLangsPromise;`,
+        `    localeData = findLang(localeFile) ? await stNsLocalePromise : {};`,
+    ].join('\n'));
+}
+
+function patchCoreSystemMessagesJs(source) {
+    if (source.includes('stNsPreloadedTemplates')) return source;
+    const markerRegex = /(\s*\/\*\* @type \{Record<string, ChatMessage>\} \*\/\r?\n\s*const result = \{)/;
+    if (!markerRegex.test(source)) return source;
+    const preload = [
+        '',
+        '    const stNsPreloadedTemplates = await Promise.all([',
+        "        renderTemplateAsync('help'),",
+        "        renderTemplateAsync('hotkeys'),",
+        "        renderTemplateAsync('formatting'),",
+        "        renderTemplateAsync('welcome', { displayVersion }),",
+        "        renderTemplateAsync('welcomePrompt'),",
+        "        renderTemplateAsync('assistantNote'),",
+        '    ]);',
+        '    const [stNsTplHelp, stNsTplHotkeys, stNsTplFormatting, stNsTplWelcome, stNsTplWelcomePrompt, stNsTplAssistantNote] = stNsPreloadedTemplates;',
+    ].join('\n');
+    let out = source.replace(markerRegex, (match) => `${preload}${match}`);
+    out = out
+        .replace(`mes: await renderTemplateAsync('help'),`, 'mes: stNsTplHelp,')
+        .replace(`mes: await renderTemplateAsync('hotkeys'),`, 'mes: stNsTplHotkeys,')
+        .replace(`mes: await renderTemplateAsync('formatting'),`, 'mes: stNsTplFormatting,')
+        .replace(`mes: await renderTemplateAsync('welcome', { displayVersion }),`, 'mes: stNsTplWelcome,')
+        .replace(`mes: await renderTemplateAsync('welcomePrompt'),`, 'mes: stNsTplWelcomePrompt,')
+        .replace(`mes: await renderTemplateAsync('assistantNote'),`, 'mes: stNsTplAssistantNote,');
+    return out;
+}
+
+function patchCoreExtensionsJs(source) {
+    let out = source;
+    out = out.replace(
+        `async function activateExtensions() {\n    extensionLoadErrors.clear();`,
+        `async function activateExtensions(onlyNames = null) {\n    if (!Array.isArray(onlyNames)) {\n        extensionLoadErrors.clear();\n    }`,
+    );
+    out = out.replace(
+        `        if (activeExtensions.has(name)) {\n            continue;\n        }`,
+        `        if (activeExtensions.has(name)) {\n            continue;\n        }\n        if (Array.isArray(onlyNames) && !onlyNames.includes(name)) {\n            continue;\n        }`,
+    );
+    out = out.replace(
+        `                const promise = addExtensionLocale(name, manifest).finally(() =>\n                    Promise.all([addExtensionScript(name, manifest), addExtensionStyle(name, manifest)]),\n                );\n                await promise\n                    .then(() => {\n                        activeExtensions.add(name);\n                        return callExtensionHook(name, 'activate');\n                    })\n                    .catch(err => {\n                        console.log('Could not activate extension', name, err);\n                        extensionLoadErrors.add(t\`Extension "\${displayName}" failed to load: \${err}\`);\n                    });\n                promises.push(promise);`,
+        `                const promise = addExtensionLocale(name, manifest).finally(() =>\n                    Promise.all([addExtensionScript(name, manifest), addExtensionStyle(name, manifest)]),\n                );\n                const stNsActivationPromise = promise\n                    .then(() => {\n                        activeExtensions.add(name);\n                        return callExtensionHook(name, 'activate');\n                    })\n                    .catch(err => {\n                        console.log('Could not activate extension', name, err);\n                        extensionLoadErrors.add(t\`Extension "\${displayName}" failed to load: \${err}\`);\n                    });\n                promises.push(stNsActivationPromise);`,
+    );
+    out = out.replace(
+        `    await activateExtensions();\n    if (extension_settings.autoConnect && extension_settings.apiUrl) {\n        connectToApi(extension_settings.apiUrl);\n    }`,
+        [
+            `    if (Object.hasOwn(manifests, 'third-party/st-native-smooth') && !extension_settings.disabledExtensions.includes('third-party/st-native-smooth')) {`,
+            `        await activateExtensions(['third-party/st-native-smooth']);`,
+            `    }`,
+            `    const stNsRunDeferredExtensions = async () => {`,
+            `        try {`,
+            `            await activateExtensions();`,
+            `            if (extension_settings.autoConnect && extension_settings.apiUrl) {`,
+            `                connectToApi(extension_settings.apiUrl);`,
+            `            }`,
+            `        } catch (err) {`,
+            `            console.error('[st-native-smooth] deferred extension activation failed:', err);`,
+            `        } finally {`,
+            `            window.__stNsDeferredExtDone = true;`,
+            `        }`,
+            `    };`,
+            `    const stNsScheduleDeferredExtensions = () => {`,
+            `        if (window.__stNsDeferredExtPromise) return;`,
+            `        window.__stNsDeferredExtPromise = new Promise((resolve) => {`,
+            `            setTimeout(() => {`,
+            `                void stNsRunDeferredExtensions().finally(resolve);`,
+            `            }, 0);`,
+            `        });`,
+            `    };`,
+            `    try {`,
+            `        eventSource.once(event_types.APP_READY, stNsScheduleDeferredExtensions);`,
+            `    } catch {`,
+            `        stNsScheduleDeferredExtensions();`,
+            `    }`,
+        ].join('\n'),
+    );
+    return out;
+}
+
+function patchCoreScriptJs(source) {
+    let out = source;
+    out = out.replace(
+        `    applyBrowserFixes();\n    await getClientVersion();\n    await initSecrets();\n    await readSecretState();\n    await initLocales();`,
+        [
+            `    applyBrowserFixes();`,
+            `    try {`,
+            `        [event_types.EXTENSION_SETTINGS_LOADED, event_types.SETTINGS_LOADED, event_types.SETTINGS_UPDATED]`,
+            `            .filter(Boolean).forEach((evName) => eventSource?.autoFireAfterEmit?.add?.(evName));`,
+            `    } catch {}`,
+            `    const stNsVersionPromise = getClientVersion();`,
+            `    await initSecrets();`,
+            `    await Promise.all([stNsVersionPromise, readSecretState(), initLocales()]);`,
+        ].join('\n'),
+    );
+    out = out.replace(
+        `    await initPresetManager();\n    await initSystemMessages();\n    await getSettings(initLoaderHandle);`,
+        [
+            `    await initPresetManager();`,
+            `    await Promise.all([initSystemMessages(), getSettings(initLoaderHandle)]);`,
+        ].join('\n'),
+    );
+    out = out.replace(
+        `    await getUserAvatars(true, user_avatar);\n    await getCharacters();\n    await getBackgrounds();\n    await initTokenizers();`,
+        [
+            `    await Promise.all([`,
+            `        getUserAvatars(true, user_avatar),`,
+            `        getCharacters(),`,
+            `        getBackgrounds(),`,
+            `        initTokenizers(),`,
+            `    ]);`,
+        ].join('\n'),
+    );
+    out = out.replace(
+        [
+            `    initServerHistory();`,
+            `    initSettingsSearch();`,
+            `    initBulkEdit();`,
+            `    initReasoning();`,
+            `    initWelcomeScreen();`,
+            `    await initScrapers();`,
+            `    initCustomSelectedSamplers();`,
+            `    initDataMaid();`,
+            `    initItemizedPrompts();`,
+            `    initAccessibility();`,
+            `    initSwipePicker();`,
+            `    addDebugFunctions();`,
+            `    doDailyExtensionUpdatesCheck();`,
+            `    await eventSource.emit(event_types.APP_INITIALIZED);`,
+            `    await initLoaderHandle.hide();`,
+            `    await fixViewport();`,
+            `    await eventSource.emit(event_types.APP_READY);`,
+        ].join('\n'),
+        [
+            `    initServerHistory();`,
+            `    initWelcomeScreen();`,
+            `    const stNsPostPaintInit = async () => {`,
+            `        try {`,
+            `            initSettingsSearch();`,
+            `            initBulkEdit();`,
+            `            initReasoning();`,
+            `            await initScrapers();`,
+            `            initCustomSelectedSamplers();`,
+            `            initDataMaid();`,
+            `            initItemizedPrompts();`,
+            `            initAccessibility();`,
+            `            if (typeof initSwipePicker === 'function') initSwipePicker();`,
+            `            addDebugFunctions();`,
+            `            doDailyExtensionUpdatesCheck();`,
+            `        } catch (err) {`,
+            `            console.error('[st-native-smooth] post-paint init failed:', err);`,
+            `        }`,
+            `    };`,
+            `    (globalThis.requestIdleCallback || function (cb) { return setTimeout(cb, 1); })(() => { void stNsPostPaintInit(); });`,
+            `    await eventSource.emit(event_types.APP_INITIALIZED);`,
+            `    const stNsLoaderHidePromise = initLoaderHandle.hide();`,
+            `    await fixViewport();`,
+            `    const stNsAppReadyPromise = eventSource.emit(event_types.APP_READY);`,
+            `    await Promise.all([stNsLoaderHidePromise, stNsAppReadyPromise]);`,
+        ].join('\n'),
+    );
+    return out;
+}
+
+function getPatchedCoreModule(reqPath) {
+    const relParts = CORE_MODULE_FILES[reqPath];
+    if (!relParts) return null;
+    const fullPath = path.join(process.cwd(), ...relParts);
+    let stat;
+    try {
+        stat = fs.statSync(fullPath);
+    } catch {
+        return null;
+    }
+    const cached = patchedCoreModuleCache.get(reqPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs) {
+        return cached;
+    }
+    try {
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        let code = raw;
+        if (reqPath === '/script.js') code = patchCoreScriptJs(raw);
+        else if (reqPath === '/scripts/extensions.js') code = patchCoreExtensionsJs(raw);
+        else if (reqPath === '/scripts/i18n.js') code = patchCoreI18nJs(raw);
+        else if (reqPath === '/scripts/system-messages.js') code = patchCoreSystemMessagesJs(raw);
+        const buf = Buffer.from(code, 'utf8');
+        let gzip = null;
+        try {
+            gzip = zlib.gzipSync(buf, { level: 4 });
+        } catch {
+            gzip = null;
+        }
+        const etag = `"stns-${stat.mtimeMs}-${buf.length}"`;
+        const entry = { mtimeMs: stat.mtimeMs, buf, gzip, etag, patched: code !== raw };
+        patchedCoreModuleCache.set(reqPath, entry);
+        return entry;
+    } catch {
+        return null;
+    }
+}
+
 /**
  * 静态资源与首页前置优化中间件：
  * 1) 修复插件加载器将 ?ver= 错误编码为 %3Fver%3D 导致的 404
@@ -879,6 +1094,29 @@ function staticOptimizerMiddleware(req, res, next) {
     }
 
     const reqPath = req.path || req.url.split('?')[0];
+
+    // 启动关键核心 ES 模块并行化与延迟扩展激活直出（零修改原版磁盘文件）
+    if (req.method === 'GET' && Object.hasOwn(CORE_MODULE_FILES, reqPath)) {
+        const mod = getPatchedCoreModule(reqPath);
+        if (mod && mod.patched && mod.buf) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('ETag', mod.etag);
+            res.setHeader('X-ST-NS-Core-Opt', '1');
+            if (req.headers['if-none-match'] === mod.etag) {
+                return res.status(304).end();
+            }
+            const acceptEnc = String(req.headers['accept-encoding'] || '');
+            if (mod.gzip && /\bgzip\b/i.test(acceptEnc)) {
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Content-Length', String(mod.gzip.length));
+                return res.end(mod.gzip);
+            }
+            res.setHeader('Content-Length', String(mod.buf.length));
+            return res.end(mod.buf);
+        }
+    }
 
     // 首屏预渲染 + 预压缩直出（若未登录则放行给原路由跳转 /login）
     if (req.method === 'GET' && reqPath === '/' && req.user) {
@@ -913,15 +1151,17 @@ function staticOptimizerMiddleware(req, res, next) {
     ) {
         cacheControlValue = 'public, max-age=86400, immutable';
     } else if (
-        ((reqPath === '/style.css' || reqPath.startsWith('/scripts/') || reqPath.startsWith('/css/'))
-            && /\.(?:js|css)$/i.test(reqPath)
-            && !reqPath.includes('perf-reports')
-            && !reqPath.includes('st-native-smooth/'))
-        || (reqPath.startsWith('/scripts/extensions/')
-            && !reqPath.endsWith('/manifest.json')
-            && !reqPath.includes('st-native-smooth/')
-            && /\.(?:js|css|json)$/i.test(reqPath))
-        || (reqPath.startsWith('/scripts/templates/') && reqPath.endsWith('.html'))
+        !Object.hasOwn(CORE_MODULE_FILES, reqPath) && (
+            ((reqPath === '/style.css' || reqPath.startsWith('/scripts/') || reqPath.startsWith('/css/'))
+                && /\.(?:js|css)$/i.test(reqPath)
+                && !reqPath.includes('perf-reports')
+                && !reqPath.includes('st-native-smooth/'))
+            || (reqPath.startsWith('/scripts/extensions/')
+                && !reqPath.endsWith('/manifest.json')
+                && !reqPath.includes('st-native-smooth/')
+                && /\.(?:js|css|json)$/i.test(reqPath))
+            || (reqPath.startsWith('/scripts/templates/') && reqPath.endsWith('.html'))
+        )
     ) {
         cacheControlValue = 'public, max-age=1800, stale-while-revalidate=86400';
     }
@@ -1625,10 +1865,13 @@ async function init(router, app) {
     if (app) {
         ensureAppHooks(app);
     }
-    // 启动即后台预构建首屏 SSR HTML + Gzip 缓存，确保首次访问零冷构建延迟
+    // 启动即后台预构建首屏 SSR HTML + 核心启动模块 Gzip 缓存，确保首次访问零冷构建延迟
     setImmediate(() => {
         try {
             const warmed = getRenderedHomePage();
+            for (const corePath of Object.keys(CORE_MODULE_FILES)) {
+                getPatchedCoreModule(corePath);
+            }
             if (warmed?.html) {
                 console.log(`[st-native-smooth-server] 已预热首屏 HTML (${Math.round(warmed.html.length / 1024)}KB, ssr=${warmed.injectedCss ? 'on' : 'off'})`);
             }
