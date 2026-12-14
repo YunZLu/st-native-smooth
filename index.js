@@ -4128,27 +4128,127 @@ function installOffscreenIframeObserver() {
     const chatEl = document.getElementById('chat');
     if (!chatEl || typeof IntersectionObserver !== 'function') return () => {};
 
+    const FREEZE_STYLE_ID = 'st_ns_iframe_freeze';
     const observed = new WeakSet();
+    const pendingRafByFrame = new WeakMap();
+    const cleanups = [];
+
+    const isRecentHotMes = (el) => {
+        const mes = el.closest('#chat > .mes');
+        return Boolean(mes && (!mes.nextElementSibling || !mes.nextElementSibling.nextElementSibling));
+    };
+
+    const patchIframeRaf = (el) => {
+        try {
+            const win = el.contentWindow;
+            if (!win || win.__stNsRafPatched || typeof win.requestAnimationFrame !== 'function') return;
+            win.__stNsRafPatched = true;
+            const origRaf = win.requestAnimationFrame.bind(win);
+            const origCancel = typeof win.cancelAnimationFrame === 'function' ? win.cancelAnimationFrame.bind(win) : null;
+            let seq = 1;
+            const pausedQueue = new Map();
+
+            const flushPaused = () => {
+                if (el.dataset.stNsOffscreen === '1' || pausedQueue.size === 0) return;
+                const items = Array.from(pausedQueue.entries());
+                pausedQueue.clear();
+                for (const [, cb] of items) {
+                    try { origRaf(cb); } catch { /* ignore */ }
+                }
+            };
+            pendingRafByFrame.set(el, flushPaused);
+
+            win.requestAnimationFrame = (cb) => {
+                if (typeof cb !== 'function') return 0;
+                if (el.dataset.stNsOffscreen === '1') {
+                    const id = -(seq++);
+                    pausedQueue.set(id, cb);
+                    return id;
+                }
+                return origRaf(cb);
+            };
+            if (origCancel) {
+                win.cancelAnimationFrame = (id) => {
+                    if (typeof id === 'number' && id < 0) {
+                        pausedQueue.delete(id);
+                        return;
+                    }
+                    return origCancel(id);
+                };
+            }
+        } catch {
+            // 跨域 iframe 静默跳过
+        }
+    };
+
+    const syncIframeFreezeState = (el, offscreen) => {
+        try {
+            const doc = el.contentDocument || el.contentWindow?.document;
+            if (!doc || !doc.head) return;
+            patchIframeRaf(el);
+            const existing = doc.getElementById(FREEZE_STYLE_ID);
+            if (offscreen) {
+                // 冻结前锁定当前真实高度到 contain-intrinsic-size，避免离屏/回屏高度跳动
+                const parsedH = parseInt(el.style.height || '0', 10) || el.offsetHeight || 0;
+                if (parsedH > 40) {
+                    el.style.setProperty('contain-intrinsic-size', `auto ${parsedH}px`);
+                }
+                if (!existing) {
+                    const st = doc.createElement('style');
+                    st.id = FREEZE_STYLE_ID;
+                    st.textContent = '*, *::before, *::after { animation-play-state: paused !important; transition: none !important; }';
+                    doc.head.appendChild(st);
+                }
+            } else {
+                if (existing) existing.remove();
+                const flush = pendingRafByFrame.get(el);
+                if (flush) flush();
+            }
+        } catch {
+            // 跨域或尚未就绪的 iframe 静默跳过
+        }
+    };
+
+    const applyOffscreenState = (el, offscreen) => {
+        if (offscreen) {
+            if (el.dataset.stNsOffscreen !== '1') {
+                el.dataset.stNsOffscreen = '1';
+                syncIframeFreezeState(el, true);
+            }
+        } else {
+            if (el.dataset.stNsOffscreen !== undefined) {
+                delete el.dataset.stNsOffscreen;
+            }
+            syncIframeFreezeState(el, false);
+        }
+    };
+
+    // 提前 700px 预热解冻，确保上滑到达视野前已完成恢复，不闪白
     const io = new IntersectionObserver((entries) => {
         for (const entry of entries) {
             const el = entry.target;
-            const mes = el.closest('#chat > .mes');
-            // 保留最后 2 条热消息不被冻结
-            const isRecent = mes && (!mes.nextElementSibling || !mes.nextElementSibling.nextElementSibling);
-            if (!entry.isIntersecting && !isRecent) {
-                if (el.dataset.stNsOffscreen !== '1') el.dataset.stNsOffscreen = '1';
-            } else if (el.dataset.stNsOffscreen !== undefined) {
-                delete el.dataset.stNsOffscreen;
-            }
+            const isRecent = isRecentHotMes(el);
+            const shouldFreeze = !entry.isIntersecting && !isRecent;
+            applyOffscreenState(el, shouldFreeze);
         }
-    }, { root: chatEl, rootMargin: '400px 0px' });
+    }, { root: chatEl, rootMargin: '700px 0px' });
+
+    const onIframeLoad = (ev) => {
+        const el = ev.currentTarget;
+        if (!el || !el.isConnected) return;
+        const offscreen = el.dataset.stNsOffscreen === '1' && !isRecentHotMes(el);
+        syncIframeFreezeState(el, offscreen);
+    };
 
     const scan = () => {
         const iframes = chatEl.querySelectorAll('.mes_text iframe');
         for (const f of iframes) {
             if (!observed.has(f)) {
                 observed.add(f);
+                f.addEventListener('load', onIframeLoad, { passive: true });
+                cleanups.push(() => f.removeEventListener('load', onIframeLoad));
                 io.observe(f);
+                syncIframeFreezeState(f, f.dataset.stNsOffscreen === '1' && !isRecentHotMes(f));
             }
         }
     };
@@ -4156,7 +4256,7 @@ function installOffscreenIframeObserver() {
     let scanTimer = 0;
     const mo = new MutationObserver(() => {
         clearTimeout(scanTimer);
-        scanTimer = window.setTimeout(scan, 200);
+        scanTimer = window.setTimeout(scan, 160);
     });
     mo.observe(chatEl, { childList: true, subtree: true });
     scan();
@@ -4165,8 +4265,13 @@ function installOffscreenIframeObserver() {
         clearTimeout(scanTimer);
         mo.disconnect();
         io.disconnect();
+        while (cleanups.length) {
+            const fn = cleanups.pop();
+            try { fn?.(); } catch { /* ignore */ }
+        }
         chatEl.querySelectorAll('[data-st-ns-offscreen]').forEach((el) => {
             delete el.dataset.stNsOffscreen;
+            syncIframeFreezeState(el, false);
         });
     };
 }
