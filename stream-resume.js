@@ -738,8 +738,8 @@ function installStreamResume(router, helpers = {}) {
             if (obj?.error) {
                 errorMsg = obj.error.message || JSON.stringify(obj.error);
             }
-            if (job.protocol === 'gemini' || Array.isArray(obj?.candidates)) {
-                const cand = obj?.candidates?.[0];
+            if (Array.isArray(obj?.candidates)) {
+                const cand = obj.candidates[0];
                 if (cand?.finishReason) hasFinishReason = true;
                 const parts = cand?.content?.parts;
                 if (Array.isArray(parts)) {
@@ -750,17 +750,30 @@ function installStreamResume(router, helpers = {}) {
                         }
                     }
                 }
-            } else {
-                const choice = obj?.choices?.[0];
+            } else if (Array.isArray(obj?.choices)) {
+                const choice = obj.choices[0];
                 if (choice?.finish_reason) hasFinishReason = true;
                 const delta = choice?.delta;
                 if (delta) {
-                    if (typeof delta.content === 'string') deltaContent += delta.content;
+                    if (typeof delta.content === 'string') {
+                        deltaContent += delta.content;
+                    } else if (Array.isArray(delta.content)) {
+                        for (const p of delta.content) {
+                            if (typeof p?.text === 'string') deltaContent += p.text;
+                        }
+                    }
                     if (typeof delta.reasoning_content === 'string') deltaReasoning += delta.reasoning_content;
                     else if (typeof delta.reasoning === 'string') deltaReasoning += delta.reasoning;
+                    else if (typeof delta.thinking === 'string') deltaReasoning += delta.thinking;
+                } else if (typeof choice?.message?.content === 'string') {
+                    deltaContent += choice.message.content;
                 }
             }
         } catch { /* ignore non-JSON frame */ }
+
+        if (!deltaContent && !deltaReasoning && dataStr) {
+            job.lastEmptyFramePreview = dataStr.replace(/\s+/g, ' ').slice(0, 180);
+        }
 
         if (deltaContent) job.content += deltaContent;
         if (deltaReasoning) job.reasoning += deltaReasoning;
@@ -802,6 +815,7 @@ function installStreamResume(router, helpers = {}) {
             }
         } else if (!job.passthroughOnly && (job.detached || job.epoch > 0 || job.abortedByUser || finalStatus === 'aborted') && !job.content && !job.reasoning && job.mode === 'v2') {
             // P0-2: 首帧前断连/主动停止且最终无内容，通知中转站 abort + ack 清理，防永久泄漏
+            appendServerLog('warn', job, `无有效正文/推理内容 (seq=${job.lastSeq}, sample=${job.lastEmptyFramePreview || 'none'})，通知中转站清理会话`);
             await sendRelayAbort(job);
             await sendRelayAck(job);
         } else if (finalStatus === 'aborted' && job.mode === 'v2' && !job.passthroughOnly) {
