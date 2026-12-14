@@ -4537,6 +4537,239 @@ function installEditScrollGuard() {
 }
 
 /**
+ * 右侧快速上滑楼层刻度尺：
+ * 仅在向上快速滑动时浮现，以 10 楼为刻度（整百长刻度），最多展示 200 楼窗口；
+ * 点击任意刻度自动补齐历史楼层并跳转居中显示。
+ */
+function installFloorRuler() {
+    const chatEl = document.getElementById('chat');
+    const sheldEl = document.getElementById('sheld');
+    if (!chatEl || !sheldEl) return () => {};
+
+    let rulerEl = document.getElementById('st_ns_floor_ruler');
+    if (!rulerEl) {
+        rulerEl = document.createElement('div');
+        rulerEl.id = 'st_ns_floor_ruler';
+        rulerEl.className = 'st-ns-floor-ruler';
+        rulerEl.setAttribute('aria-label', '楼层快速跳转刻度尺');
+        sheldEl.appendChild(rulerEl);
+    }
+
+    let visible = false;
+    let jumping = false;
+    let hideTimer = 0;
+    let prevScrollTop = chatEl.scrollTop || 0;
+    let prevScrollTime = performance.now();
+    let burstUpDist = 0;
+    let burstStartTime = prevScrollTime;
+    let lastRenderSig = '';
+    let activeCenterFloor = null;
+
+    const getMaxFloor = () => {
+        const lastMes = chatEl.querySelector(':scope > .mes:last-of-type');
+        const lastDomId = lastMes ? parseInt(lastMes.getAttribute('mesid') || '0', 10) : 0;
+        const chatLen = Array.isArray(chat) && chat.length > 0 ? chat.length - 1 : 0;
+        return Math.max(Number.isFinite(lastDomId) ? lastDomId : 0, chatLen);
+    };
+
+    const getViewportCenterFloor = () => {
+        const mesList = chatEl.querySelectorAll(':scope > .mes[mesid]');
+        if (!mesList.length) return getMaxFloor();
+        const chatRect = chatEl.getBoundingClientRect();
+        const midY = chatRect.top + chatRect.height * 0.5;
+        let closestId = parseInt(mesList[mesList.length - 1].getAttribute('mesid') || '0', 10) || 0;
+        let bestDist = Infinity;
+        for (let i = mesList.length - 1; i >= 0; i--) {
+            const m = mesList[i];
+            const r = m.getBoundingClientRect();
+            if (r.bottom < chatRect.top - 120) break;
+            if (r.top > chatRect.bottom + 120) continue;
+            const dist = (midY >= r.top && midY <= r.bottom) ? 0 : Math.min(Math.abs(midY - r.top), Math.abs(midY - r.bottom));
+            if (dist < bestDist) {
+                bestDist = dist;
+                closestId = parseInt(m.getAttribute('mesid') || '0', 10) || 0;
+                if (dist === 0) break;
+            }
+        }
+        return closestId;
+    };
+
+    const scheduleHide = (delayMs = 2400) => {
+        clearTimeout(hideTimer);
+        hideTimer = window.setTimeout(() => {
+            if (jumping) {
+                scheduleHide(1200);
+                return;
+            }
+            visible = false;
+            activeCenterFloor = null;
+            rulerEl.classList.remove('is-visible');
+        }, delayMs);
+    };
+
+    const renderRuler = (centerFloorOverride = null) => {
+        const maxFloor = getMaxFloor();
+        if (maxFloor < 20) {
+            rulerEl.classList.remove('is-visible');
+            visible = false;
+            return;
+        }
+        const curFloor = centerFloorOverride !== null ? centerFloorOverride : getViewportCenterFloor();
+        const curTen = Math.max(0, Math.floor(curFloor / 10) * 10);
+        const maxTen = Math.max(0, Math.floor(maxFloor / 10) * 10);
+
+        let endTen = Math.min(maxTen, curTen + 100);
+        let startTen = Math.max(0, endTen - 200);
+        if (startTen === 0) {
+            endTen = Math.min(maxTen, 200);
+        }
+
+        const sig = `${startTen}:${endTen}:${curTen}:${jumping ? 1 : 0}`;
+        if (sig === lastRenderSig) return;
+        lastRenderSig = sig;
+
+        let html = '';
+        for (let t = startTen; t <= endTen; t += 10) {
+            const isMajor = t % 100 === 0;
+            const isHalf = !isMajor && t % 50 === 0;
+            const isActive = t === curTen;
+            const cls = [
+                'st-ns-ruler-tick',
+                isMajor ? 'is-major' : (isHalf ? 'is-half' : 'is-minor'),
+                isActive ? 'is-active' : '',
+            ].filter(Boolean).join(' ');
+            const showLabel = isMajor || isHalf || isActive || t === startTen || t === endTen;
+            html += `<button type="button" class="${cls}" data-st-ns-floor="${t}" title="跳转到 ${t} 楼">${showLabel ? `<span class="st-ns-ruler-label">${t}</span>` : ''}<span class="st-ns-ruler-line"></span></button>`;
+        }
+        rulerEl.innerHTML = html;
+    };
+
+    const showRuler = (centerFloorOverride = null) => {
+        if (getMaxFloor() < 20) return;
+        renderRuler(centerFloorOverride);
+        if (!visible) {
+            visible = true;
+            rulerEl.classList.add('is-visible');
+        }
+        scheduleHide(2500);
+    };
+
+    const jumpToFloor = async (targetFloor) => {
+        if (jumping) return;
+        jumping = true;
+        activeCenterFloor = targetFloor;
+        showRuler(targetFloor);
+
+        try {
+            let targetEl = chatEl.querySelector(`:scope > .mes[mesid="${targetFloor}"]`);
+            let guard = 0;
+            while (!targetEl && guard < 25) {
+                guard++;
+                const firstMes = chatEl.querySelector(':scope > .mes[mesid]');
+                const firstId = firstMes ? parseInt(firstMes.getAttribute('mesid') || '0', 10) : 0;
+                const hasMoreBtn = Boolean(document.getElementById('show_more_messages'));
+                if (!hasMoreBtn || firstId <= targetFloor) break;
+                const need = Math.max(10, Math.min(40, firstId - targetFloor + 5));
+                await showMoreMessages(need);
+                targetEl = chatEl.querySelector(`:scope > .mes[mesid="${targetFloor}"]`);
+            }
+            if (!targetEl) {
+                // 若目标楼层编号有空洞，找最接近的已渲染楼层
+                const allMes = chatEl.querySelectorAll(':scope > .mes[mesid]');
+                let best = null;
+                let bestDiff = Infinity;
+                for (const m of allMes) {
+                    const mid = parseInt(m.getAttribute('mesid') || '0', 10);
+                    const d = Math.abs(mid - targetFloor);
+                    if (d < bestDiff) {
+                        bestDiff = d;
+                        best = m;
+                    }
+                }
+                targetEl = best;
+            }
+            if (targetEl) {
+                targetEl.scrollIntoView({ block: 'center', behavior: 'auto' });
+                prevScrollTop = chatEl.scrollTop || 0;
+            }
+            lastRenderSig = '';
+            renderRuler(targetFloor);
+        } catch (err) {
+            console.debug('[st-native-smooth] floor ruler jump error', err);
+        } finally {
+            jumping = false;
+            scheduleHide(2500);
+        }
+    };
+
+    const onScroll = () => {
+        if (!settings.enabled || jumping) return;
+        const curTop = chatEl.scrollTop || 0;
+        const now = performance.now();
+        const delta = curTop - prevScrollTop;
+        const dt = Math.max(8, now - prevScrollTime);
+        prevScrollTop = curTop;
+        prevScrollTime = now;
+
+        if (delta < 0) {
+            const upDelta = -delta;
+            const speed = upDelta / dt; // px/ms
+            if (now - burstStartTime > 320) {
+                burstStartTime = now;
+                burstUpDist = 0;
+            }
+            burstUpDist += upDelta;
+            if (visible) {
+                activeCenterFloor = null;
+                showRuler();
+            } else if ((speed >= 1.2 && upDelta >= 36) || burstUpDist >= 260) {
+                activeCenterFloor = null;
+                showRuler();
+            }
+        } else if (delta > 0) {
+            burstUpDist = 0;
+            if (visible) {
+                activeCenterFloor = null;
+                showRuler();
+            }
+        }
+    };
+
+    const onRulerClick = (ev) => {
+        const tick = ev.target?.closest?.('.st-ns-ruler-tick');
+        if (!tick) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const floor = parseInt(tick.getAttribute('data-st-ns-floor') || '', 10);
+        if (Number.isFinite(floor) && floor >= 0) {
+            jumpToFloor(floor);
+        }
+    };
+
+    const onRulerTouch = () => {
+        if (visible) scheduleHide(2800);
+    };
+
+    chatEl.addEventListener('scroll', onScroll, { passive: true });
+    rulerEl.addEventListener('click', onRulerClick);
+    rulerEl.addEventListener('pointerdown', onRulerTouch, { passive: true });
+
+    globalThis.__stNsFloorRulerTest = {
+        show: (floor) => showRuler(floor),
+        jumpTo: (floor) => jumpToFloor(floor),
+    };
+
+    return () => {
+        clearTimeout(hideTimer);
+        chatEl.removeEventListener('scroll', onScroll);
+        rulerEl.removeEventListener('click', onRulerClick);
+        rulerEl.removeEventListener('pointerdown', onRulerTouch);
+        rulerEl.remove();
+        delete globalThis.__stNsFloorRulerTest;
+    };
+}
+
+/**
  * 安装全部运行时优化器
  */
 function activateOptimizers() {
@@ -4560,6 +4793,7 @@ function activateOptimizers() {
     cleanupFns.push(installInstantMenus());
     cleanupFns.push(installPanelIsolationSync());
     cleanupFns.push(installOffscreenIframeObserver());
+    cleanupFns.push(installFloorRuler());
 }
 
 function deactivateOptimizers() {

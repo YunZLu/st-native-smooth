@@ -1768,6 +1768,106 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     color: #58a6ff !important;
 }
 
+/* 右侧快速上滑楼层刻度尺：默认隐藏，快速上滑出现，半透明竖排 */
+.st-ns-floor-ruler {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%) translateX(8px);
+    z-index: 45;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+    padding: 8px 6px;
+    border-radius: 14px;
+    background: rgba(18, 20, 26, 0.56);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms ease, transform 160ms ease;
+    max-height: 68%;
+    overflow-y: auto;
+    scrollbar-width: none;
+    touch-action: manipulation;
+}
+
+.st-ns-floor-ruler::-webkit-scrollbar {
+    display: none;
+}
+
+.st-ns-floor-ruler.is-visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(-50%) translateX(0);
+}
+
+.st-ns-ruler-tick {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    padding: 2px 2px;
+    margin: 0;
+    border: none;
+    background: transparent;
+    color: rgba(240, 244, 248, 0.72);
+    cursor: pointer;
+    line-height: 1;
+    width: 100%;
+    min-height: 12px;
+}
+
+.st-ns-ruler-label {
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.st-ns-ruler-line {
+    display: inline-block;
+    height: 1.5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.42);
+    flex-shrink: 0;
+}
+
+.st-ns-ruler-tick.is-minor .st-ns-ruler-line {
+    width: 8px;
+}
+
+.st-ns-ruler-tick.is-half .st-ns-ruler-line {
+    width: 13px;
+    background: rgba(255, 255, 255, 0.68);
+}
+
+.st-ns-ruler-tick.is-major .st-ns-ruler-line {
+    width: 19px;
+    height: 2px;
+    background: rgba(255, 255, 255, 0.9);
+}
+
+.st-ns-ruler-tick.is-major .st-ns-ruler-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: #fff;
+}
+
+.st-ns-ruler-tick.is-active .st-ns-ruler-line {
+    width: 21px;
+    height: 2.5px;
+    background: var(--SmartThemeQuoteColor, #9ad6cf);
+}
+
+.st-ns-ruler-tick.is-active .st-ns-ruler-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--SmartThemeQuoteColor, #9ad6cf);
+}
+
 html[data-st-ns-fsm-state="OBSERVER_STREAMING"] #mes_stop.st-ns-fsm-stop-active {
     color: #ff6b6b !important;
 }
