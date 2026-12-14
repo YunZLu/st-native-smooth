@@ -450,6 +450,43 @@ html[data-st-ns-panel-isolation="1"] .drawer-content.closedDrawer:not(.openDrawe
     contain: layout style paint !important;
 }
 
+/* 5.3 桌面宠物与第三方悬浮窗无损性能优化：隔离绘制/布局边界、收起面板休眠、打字与滑动时暂停动画与命中测试 */
+html[data-st-ns-panel-isolation="1"] #izumi-floating-window-v1,
+html[data-st-ns-panel-isolation="1"] #daoyuan-feature-orb,
+html[data-st-ns-panel-isolation="1"] #daoyuan-feature-hud,
+html[data-st-ns-panel-isolation="1"] #bp-switch-bubble,
+html[data-st-ns-panel-isolation="1"] .acu-desk-pet-layer {
+    contain: layout style paint;
+}
+
+html[data-st-ns-panel-isolation="1"] body:has(#daoyuan-feature-orb[aria-expanded="false"]) #daoyuan-feature-hud {
+    content-visibility: hidden !important;
+    pointer-events: none !important;
+}
+
+html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] #izumi-floating-window-v1,
+html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] #izumi-floating-window-v1 *,
+html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] #daoyuan-feature-orb,
+html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] #daoyuan-feature-orb *,
+html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] #bp-switch-bubble,
+html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] #bp-switch-bubble *,
+html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] .acu-desk-pet-layer,
+html[data-st-ns-scrolling="1"][data-st-ns-scroll-opt="1"] .acu-desk-pet-layer * {
+    pointer-events: none !important;
+    animation-play-state: paused !important;
+}
+
+html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] #izumi-floating-window-v1,
+html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] #izumi-floating-window-v1 *,
+html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] #daoyuan-feature-orb,
+html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] #daoyuan-feature-orb *,
+html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] #bp-switch-bubble,
+html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] #bp-switch-bubble *,
+html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] .acu-desk-pet-layer,
+html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] .acu-desk-pet-layer * {
+    animation-play-state: paused !important;
+}
+
 /* 6. 设置面板样式（未展开时继承 .inline-drawer-content 的 display: none，避免占高多出一截） */
 .st-ns-panel {
     flex-direction: column;
