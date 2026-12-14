@@ -1762,7 +1762,10 @@ function installInstantLastFloor() {
         if (document.body.classList.contains('st-ns-sending') || performance.now() < sendGuardUntil) return;
         const now = performance.now();
         if (now - lastAutoLoadAt < 250) return;
-        if (chatEl.scrollTop > 480) return;
+        const preloadThreshold = Math.max(2400, (chatEl.clientHeight || 750) * 3.5);
+        const distFromBottom = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight;
+        if (distFromBottom < 80 && chatEl.scrollHeight > (chatEl.clientHeight || 750) * 1.8) return;
+        if (chatEl.scrollTop > preloadThreshold) return;
         const showMoreBtn = ensureShowMoreBeforeFirstMes();
         if (!showMoreBtn) return;
         if (chatEl.scrollHeight <= chatEl.clientHeight + 40 && chatEl.scrollTop > 8) return;
@@ -1773,7 +1776,7 @@ function installInstantLastFloor() {
         try {
             const prevScrollHeight = chatEl.scrollHeight;
             const prevScrollTop = chatEl.scrollTop;
-            await showMoreMessages(15);
+            await showMoreMessages(20);
             chatEl.scrollTop = prevScrollTop + (chatEl.scrollHeight - prevScrollHeight);
         } catch (err) {
             console.debug('[st-native-smooth] auto load on scroll error', err);
@@ -4354,7 +4357,7 @@ function installOffscreenIframeObserver() {
         }
     };
 
-    // 提前 700px 预热解冻，确保上滑到达视野前已完成恢复，不闪白
+    // 提前 2400px（约 3 倍手机视口高度）预热解冻上下方的 HTML/iframe，超出范围再冻结省资源
     const io = new IntersectionObserver((entries) => {
         for (const entry of entries) {
             const el = entry.target;
@@ -4362,7 +4365,7 @@ function installOffscreenIframeObserver() {
             const shouldFreeze = !entry.isIntersecting && !isRecent;
             applyOffscreenState(el, shouldFreeze);
         }
-    }, { root: chatEl, rootMargin: '700px 0px' });
+    }, { root: chatEl, rootMargin: '2400px 0px' });
 
     const onIframeLoad = (ev) => {
         const el = ev.currentTarget;
