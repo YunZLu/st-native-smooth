@@ -552,17 +552,34 @@ function installStreamResume(router, helpers = {}) {
     }
 
     async function sendRelayAbort(job) {
-        if (!job || job.mode !== 'v2' || !job.relayOrigin) return;
+        if (!job) return;
+        if (job.mode !== 'v2' || !job.relayOrigin) {
+            appendServerLog('warn', job, `停止：该任务非中转站托管(mode=${job.mode})，仅断开上游连接，无法通知中转站停止`);
+            return;
+        }
+        if (job._relayAbortSent) return;
+        job._relayAbortSent = true;
         const auth = await resolveAuthHeadersForJob(job);
         const url = `${job.relayOrigin}${job.relayAbortPath || '/v2/stream/abort'}`;
-        try {
-            await httpRequestRaw(url, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json', ...auth },
-                body: JSON.stringify({ session_id: job.sessionId }),
-                timeoutMs: 8000,
-            });
-        } catch { /* ignore */ }
+        for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+                const resp = await httpRequestRaw(url, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json', ...auth },
+                    body: JSON.stringify({ session_id: job.sessionId }),
+                    timeoutMs: 8000,
+                });
+                if (resp.status >= 200 && resp.status < 300) {
+                    appendServerLog('info', job, `停止：已通知中转站 abort 成功 (HTTP ${resp.status}, session=${job.sessionId})`);
+                    return;
+                }
+                appendServerLog('warn', job, `停止：中转站 abort 返回 HTTP ${resp.status} ${String(resp.body || '').slice(0, 120)}（第 ${attempt + 1} 次）`);
+                if (resp.status === 404 || resp.status === 401 || resp.status === 403) return;
+            } catch (err) {
+                appendServerLog('warn', job, `停止：通知中转站 abort 失败 ${err?.message || err}（第 ${attempt + 1} 次）`);
+            }
+            await sleep(400 * (attempt + 1));
+        }
     }
 
     async function writeJobResultToJsonl(job) {
