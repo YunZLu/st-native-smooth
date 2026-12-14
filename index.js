@@ -609,6 +609,8 @@ function installImeGuard() {
     let minKbVvHeight = 0;
     let preLiftFallbackTimer = 0;
     let preLiftActiveUntil = 0;
+    let kbClosingUntil = 0;
+    let vvSettleSyncTimer = 0;
     let lastMainTextareaPointerAt = 0;
     let lastMainTextareaPointerTouch = false;
 
@@ -636,6 +638,7 @@ function installImeGuard() {
         const now = Date.now();
         // 仅允许真实用户点击主输入框（650ms 内）触发预抬升，拦截启动/切聊天/发消息等 JS 自动 .focus()
         if (!lastMainTextareaPointerTouch || (now - lastMainTextareaPointerAt) > 650) return;
+        kbClosingUntil = 0;
         preLiftActiveUntil = now + 400;
         setImeLift(cachedKbHeight);
         clearTimeout(preLiftFallbackTimer);
@@ -1036,8 +1039,12 @@ function installImeGuard() {
         }
 
         const visualBottomGap = Math.max(0, Math.round(winH - (currentH + vvTop)));
+        // 若 visualViewport 已贴合视口底边（gap <= 24px），说明软键盘必定已收起，顺便校准被地址栏伸缩污染的 baselineHeight
+        if (visualBottomGap <= 24 && currentH > 0 && winH > 0 && Math.abs(currentH - winH) <= 24) {
+            baselineHeight = Math.max(currentH, winH);
+        }
         const refH = Math.max(baselineHeight, winH);
-        const isKbOpenNow = currentH > 0 && (
+        const isKbOpenNow = currentH > 0 && visualBottomGap > 24 && (
             visualBottomGap > 90
             || (refH > 0 && currentH < refH - KB_OPEN_THRESHOLD)
         );
@@ -1078,7 +1085,11 @@ function installImeGuard() {
             if (!minKbVvHeight || currentH < minKbVvHeight) {
                 minKbVvHeight = currentH;
             }
-            const kbStartingToClose = minKbVvHeight > 0 && currentH > minKbVvHeight + 24;
+            const nowTs = Date.now();
+            const kbStartingToClose = (minKbVvHeight > 0 && currentH > minKbVvHeight + 16) || nowTs < kbClosingUntil;
+            if (minKbVvHeight > 0 && currentH > minKbVvHeight + 16) {
+                kbClosingUntil = nowTs + 320;
+            }
             // 计算底部相对当前 visualViewport 底边的实际上升距离（自动抵消浏览器可能带来的 vvTop 偏移）
             const liftPx = kbStartingToClose ? 0 : Math.max(0, Math.round(winH - (currentH + vvTop)));
             if (!kbStartingToClose && liftPx >= 150 && liftPx <= (winH || refH) * 0.72) {
@@ -1096,6 +1107,7 @@ function installImeGuard() {
             }
         } else {
             minKbVvHeight = 0;
+            kbClosingUntil = 0;
             if (kbJustClosed || !isMainFocused || Date.now() >= preLiftActiveUntil) {
                 clearPreLiftState();
                 setImeLift(0);
@@ -1320,6 +1332,14 @@ function installImeGuard() {
         if (!settings.enabled || !settings.imeGuard) return;
         markImeAnimating(180);
         syncViewportMetrics();
+        // 兜底复核：防止部分安卓浏览器在键盘收起动画末帧延迟更新 visualViewport.height 导致输入框未归位
+        clearTimeout(vvSettleSyncTimer);
+        vvSettleSyncTimer = window.setTimeout(() => {
+            vvSettleSyncTimer = 0;
+            if (settings.enabled && settings.imeGuard) {
+                syncViewportMetrics();
+            }
+        }, 180);
     };
 
     const onWindowBlur = () => {
@@ -1357,6 +1377,8 @@ function installImeGuard() {
 
     return () => {
         clearPreLiftState();
+        clearTimeout(vvSettleSyncTimer);
+        vvSettleSyncTimer = 0;
         syncViewportMetaMode(false);
         setImeLift(0);
         setKbChatPad(0);
@@ -10916,18 +10938,41 @@ function init() {
                 }
             }, 500);
         }
-        // 清理旧版误隐藏 .acu-desk-pet-layer 的缓存标记：该层同时承载数据库插件 (shujuku) 的 NoticeBubble 通知气泡，不可整层隐藏
-        try {
-            delete document.documentElement.dataset.stNsHideAcuPet;
-            localStorage.removeItem(HIDE_ACU_PET_LS_KEY);
-        } catch { /* ignore */ }
-        const syncQraBootState = () => {
+        // 同步检测数据库插件 (shujuku) 是否隐藏了桌面宠物（仅隐藏 .acu-desk-pet 本身，绝不隐藏承载 NoticeBubble 提示的 .acu-desk-pet-layer）
+        const syncAcuDeskPetState = () => {
+            try {
+                let petDisabled = null;
+                if (typeof globalThis.AutoCardUpdaterAPI?.features?.get === 'function') {
+                    const f = globalThis.AutoCardUpdaterAPI.features.get();
+                    if (typeof f?.desktopPetEnabled === 'boolean') petDisabled = !f.desktopPetEnabled;
+                }
+                if (petDisabled === null) {
+                    const layerEl = document.querySelector('.acu-desk-pet-layer');
+                    if (layerEl) {
+                        const petEl = layerEl.querySelector('.acu-desk-pet');
+                        if (!petEl) {
+                            petDisabled = true;
+                        } else {
+                            const cs = getComputedStyle(petEl);
+                            petDisabled = cs.display === 'none' || cs.visibility === 'hidden';
+                        }
+                    }
+                }
+                if (petDisabled !== null) {
+                    localStorage.setItem(HIDE_ACU_PET_LS_KEY, petDisabled ? '1' : '0');
+                    if (!petDisabled) {
+                        delete document.documentElement.dataset.stNsHideAcuPet;
+                    } else {
+                        document.documentElement.dataset.stNsHideAcuPet = '1';
+                    }
+                }
+            } catch { /* ignore */ }
             try {
                 localStorage.setItem(QRA_ENABLED_LS_KEY, document.body.classList.contains('qra-enabled') ? '1' : '0');
             } catch { /* ignore */ }
         };
-        eventSource.once(event_types.APP_READY, () => setTimeout(syncQraBootState, 6000));
-        setTimeout(syncQraBootState, 18000);
+        eventSource.once(event_types.APP_READY, () => setTimeout(syncAcuDeskPetState, 6000));
+        setTimeout(syncAcuDeskPetState, 18000);
     };
 
     if (typeof requestIdleCallback === 'function') {
