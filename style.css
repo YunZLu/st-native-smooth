@@ -364,6 +364,8 @@ html[data-st-ns-snappy="1"] #load-spinner {
 html[data-st-ns-instant-menus="1"] .drawer-content,
 html[data-st-ns-instant-menus="1"] .drawer-content .scrollableInner,
 html[data-st-ns-instant-menus="1"] .inline-drawer-content,
+html[data-st-ns-instant-menus="1"] #rm_extensions_block .extension_container,
+html[data-st-ns-instant-menus="1"] #rm_extensions_block .inline-drawer,
 html[data-st-ns-instant-menus="1"] #extensions_settings > div,
 html[data-st-ns-instant-menus="1"] #extensions_settings2 > div {
     contain: style;
@@ -385,17 +387,13 @@ html[data-st-ns-instant-menus="1"] #left-nav-panel .inline-drawer {
     contain: layout style;
 }
 
-/* 扩展面板 (#rm_extensions_block, 5200+ 节点)：虚拟化扩展卡片、正则分组与字体列表（排除空容器与隐藏容器，避免虚增占位高度） */
+/* 大体量列表（正则分组、字体列表、图库）保持虚拟化；扩展管理列表数量有限，不做激进 content-visibility 避免上下滑动时丢失名字/闪烁 */
 html[data-st-ns-instant-menus="1"] body .drawer-content,
 html[data-st-ns-instant-menus="1"] #top-settings-holder .drawer .drawer-content {
     transition: none !important;
     clip-path: none !important;
 }
 
-html[data-st-ns-instant-menus="1"] body #rm_extensions_block .extension_container:not(:empty):not(.mc3-hidden),
-html[data-st-ns-instant-menus="1"] body #rm_extensions_block .inline-drawer:not(.mc3-hidden),
-html[data-st-ns-instant-menus="1"] body #extensions_settings > div:not(:empty):not(.mc3-hidden),
-html[data-st-ns-instant-menus="1"] body #extensions_settings2 > div:not(:empty):not(.mc3-hidden),
 html[data-st-ns-instant-menus="1"] body .bai-bai-regex-group-list > *,
 html[data-st-ns-instant-menus="1"] body #nytw_imported_fonts > *,
 html[data-st-ns-instant-menus="1"] body #image_list > * {
