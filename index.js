@@ -28,6 +28,8 @@ const BG_POSTER_LS_KEY = withUserScope('st_ns_bg_poster_v1');
 const PLAYLIST_ACTIVE_LS_KEY = withUserScope('st_ns_playlist_active_v1');
 const PLAYLIST_POSTER_LS_KEY = withUserScope('st_ns_playlist_poster_v1');
 const PLAYLIST_POSTER_PATH_LS_KEY = withUserScope('st_ns_playlist_poster_path_v1');
+const PL_POSTER_CACHE_LS_KEY = withUserScope('st_ns_pl_poster_cache_v1');
+const COMP_POSTER_CACHE_LS_KEY = withUserScope('st_ns_comp_poster_cache_v1');
 const VIDEO_RESUME_TIME_LS_KEY = withUserScope('st_ns_video_resume_time_v1');
 const VIDEO_RESUME_PATH_LS_KEY = withUserScope('st_ns_video_resume_path_v1');
 const VIDEO_RESUME_POSTER_META_LS_KEY = withUserScope('st_ns_video_poster_meta_v1');
@@ -5450,7 +5452,12 @@ function renderSettingsUi() {
     bindCheckbox('st_ns_tail_cache', 'tailCacheInstantLoad');
     bindCheckbox('st_ns_auto_restore_chat', 'autoRestoreLastChat');
     bindCheckbox('st_ns_bg_animated_defer', 'bgAnimatedDefer');
-    bindCheckbox('st_ns_mp4_bg_enabled', 'mp4BgEnabled');
+    document.getElementById('st_ns_mp4_bg_enabled')?.addEventListener('change', (e) => {
+        settings.mp4BgEnabled = !!e.target?.checked;
+        saveSettingsDebounced();
+        activateOptimizers();
+        globalThis.__stNsApplyCompanionOrNativeBg?.();
+    });
     bindCheckbox('st_ns_mp4_bg_sound', 'mp4BgSound');
     bindCheckbox('st_ns_bg_prewarm', 'backgroundPrewarmCache');
     bindCheckbox('st_ns_v2_stream_resume', 'v2StreamResume');
@@ -7389,16 +7396,35 @@ function installAnimatedBgOptimizer() {
             const compName = (() => {
                 try { return decodeURIComponent(String(videoUrl).split('?')[0].split('/').pop() || ''); } catch { return ''; }
             })();
-            let compSavedTime = getSavedProgressForPath(compKey);
-            try {
-                const rawMeta = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
-                if (rawMeta) {
-                    const meta = JSON.parse(rawMeta);
-                    if (meta?.path === compKey && Number.isFinite(meta.time) && meta.time >= 0) {
-                        compSavedTime = meta.time;
-                    }
+            const readPosterCache = (lsKey) => {
+                try {
+                    const raw = localStorage.getItem(lsKey);
+                    return raw ? JSON.parse(raw) : null;
+                } catch {
+                    return null;
                 }
-            } catch { /* ignore */ }
+            };
+            const writePosterCache = (lsKey, data) => {
+                try {
+                    localStorage.setItem(lsKey, JSON.stringify(data));
+                } catch { /* ignore */ }
+            };
+
+            let compSavedTime = getSavedProgressForPath(compKey);
+            const compCache = readPosterCache(COMP_POSTER_CACHE_LS_KEY);
+            if (compCache?.path === compKey && Number.isFinite(compCache.time) && compCache.time >= 0) {
+                compSavedTime = compCache.time;
+            } else {
+                try {
+                    const rawMeta = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
+                    if (rawMeta) {
+                        const meta = JSON.parse(rawMeta);
+                        if (meta?.path === compKey && Number.isFinite(meta.time) && meta.time >= 0) {
+                            compSavedTime = meta.time;
+                        }
+                    }
+                } catch { /* ignore */ }
+            }
 
             let compRestored = !(compSavedTime > 1);
             let compLastPersistAt = 0;
@@ -7407,6 +7433,15 @@ function installAnimatedBgOptimizer() {
                 const t = Math.max(0, Math.floor(video.currentTime || 0));
                 const frame = grabFrameFromVideoElement(video, 480, false);
                 if (!frame) return;
+                const safePoster = frame.length <= 240 * 1024 ? frame : '';
+                writePosterCache(COMP_POSTER_CACHE_LS_KEY, {
+                    mode: 'companion',
+                    path: compKey,
+                    name: compName,
+                    time: t,
+                    poster: safePoster,
+                    updatedAt: Date.now(),
+                });
                 try {
                     localStorage.setItem(VIDEO_RESUME_POSTER_META_LS_KEY, JSON.stringify({
                         mode: 'companion',
@@ -7418,9 +7453,8 @@ function installAnimatedBgOptimizer() {
                     localStorage.setItem(VIDEO_RESUME_PATH_LS_KEY, compKey);
                     if (compName) localStorage.setItem(VIDEO_RESUME_NAME_LS_KEY, compName);
                     localStorage.setItem(VIDEO_RESUME_TIME_LS_KEY, String(t));
-                    if (frame.length <= 240 * 1024) {
-                        localStorage.setItem(PLAYLIST_POSTER_LS_KEY, frame);
-                        localStorage.setItem(PLAYLIST_POSTER_PATH_LS_KEY, compKey);
+                    if (safePoster) {
+                        syncBootLock(true, safePoster, compKey);
                     }
                 } catch { /* ignore */ }
                 setSavedProgressForPath(compKey, t, true);
@@ -7687,9 +7721,26 @@ function installAnimatedBgOptimizer() {
             restoreToNativeBg();
             return;
         }
-        if (getActivePlaylistMode() !== 'none' && !playlistFallbackActive) return;
+        if (getActivePlaylistMode() !== 'none' && !playlistFallbackActive) {
+            try {
+                const plCache = JSON.parse(localStorage.getItem(PL_POSTER_CACHE_LS_KEY) || 'null');
+                if (plCache?.poster) syncBootLock(true, plCache.poster, plCache.path || '');
+            } catch { /* ignore */ }
+            return;
+        }
         const compUrl = resolveCompanionVideoUrl();
         if (compUrl) {
+            const compKey = normalizeBgKey(compUrl);
+            try {
+                const compCache = JSON.parse(localStorage.getItem(COMP_POSTER_CACHE_LS_KEY) || 'null');
+                if (compCache?.path === compKey && compCache.poster) {
+                    syncBootLock(true, compCache.poster, compKey);
+                    isSelfMutating = true;
+                    bg1.style.backgroundImage = `url("${compCache.poster}")`;
+                    bg1.style.backgroundColor = '#000';
+                    window.setTimeout(() => { isSelfMutating = false; }, 0);
+                }
+            } catch { /* ignore */ }
             mountVideoPlayer(compUrl, { companionMode: true });
             return;
         }
@@ -7805,12 +7856,13 @@ function installAnimatedBgOptimizer() {
             if (!isSelfMutating && settings.enabled && this?.[0]?.id === 'bg1') {
                 const isBgProp = prop === 'background-image' || prop === 'backgroundImage';
                 if (isBgProp && typeof val === 'string') {
-                    if (getActivePlaylistMode() !== 'none' && !playlistFallbackActive) {
+                    if ((getActivePlaylistMode() !== 'none' && !playlistFallbackActive) || resolveCompanionVideoUrl()) {
                         const p = getPlaylistPosterSync();
                         if (p) {
                             globalThis.__stNsBgState = { mode: 'playlist-poster-sync', url: settings.videoResumePath || '', appliedAt: Math.round(performance.now()) };
                             return origJqCss.call(this, prop, `url("${p}")`);
                         }
+                        if (document.getElementById('st_ns_bg_video')) return this;
                     }
                     if (settings.bgAnimatedDefer) {
                         const url = extractBgUrl(val);
@@ -8457,6 +8509,16 @@ function installAnimatedBgOptimizer() {
             // 先即时把新帧贴到 #bg1 底层，避免等网络请求期间仍显示旧视频静止帧
             if (lsPoster && lsPoster.length <= 240 * 1024) {
                 syncBootLock(true, lsPoster, item.path);
+                try {
+                    localStorage.setItem(PL_POSTER_CACHE_LS_KEY, JSON.stringify({
+                        mode: 'playlist',
+                        path: item.path,
+                        name: item.name || '',
+                        time: frameTime,
+                        poster: lsPoster,
+                        updatedAt: Date.now(),
+                    }));
+                } catch { /* ignore */ }
             }
             isSelfMutating = true;
             bg1.style.backgroundImage = `url("${frameUrl}")`;
@@ -9557,6 +9619,13 @@ function installAnimatedBgOptimizer() {
 
     const activeModeOnBoot = getActivePlaylistMode();
     if (activeModeOnBoot !== 'none') {
+        // 启动时优先从播放列表独立静止帧缓存恢复，确保第 0ms 不闪原生壁纸
+        try {
+            const plCache = JSON.parse(localStorage.getItem(PL_POSTER_CACHE_LS_KEY) || 'null');
+            if (plCache?.poster) {
+                syncBootLock(true, plCache.poster, plCache.path || '');
+            }
+        } catch { /* ignore */ }
         // 冷启动先接管主题背景并贴上次记住的局域网/本地视频首帧静图，完全不阻塞主线程；视频流与海报探测严禁在「正在初始化」遮罩未解开前抢占连接
         applyPlaylistPosterToBg1();
         const startVideoAfterReady = () => {
@@ -9584,6 +9653,34 @@ function installAnimatedBgOptimizer() {
         } else {
             eventSource.once(event_types.APP_READY, () => window.setTimeout(startVideoAfterReady, 200));
         }
+    } else if (settings.enabled && settings.mp4BgEnabled && resolveCompanionVideoUrl()) {
+        // 播放列表关闭但开启了背景视频功能且伴侣标签选了视频：立即用伴侣视频独立静止帧铺底并延后起播，不闪原生壁纸
+        const compUrl = resolveCompanionVideoUrl();
+        const compKey = normalizeBgKey(compUrl);
+        try {
+            const compCache = JSON.parse(localStorage.getItem(COMP_POSTER_CACHE_LS_KEY) || 'null');
+            if (compCache?.path === compKey && compCache.poster) {
+                syncBootLock(true, compCache.poster, compKey);
+                isSelfMutating = true;
+                bg1.style.backgroundImage = `url("${compCache.poster}")`;
+                bg1.style.backgroundColor = '#000';
+                window.setTimeout(() => { isSelfMutating = false; }, 0);
+            }
+        } catch { /* ignore */ }
+        const startCompanionAfterReady = () => {
+            window.setTimeout(() => {
+                if (getActivePlaylistMode() === 'none') {
+                    globalThis.__stNsApplyCompanionOrNativeBg?.();
+                }
+            }, 300);
+        };
+        if (globalThis.__stNsAppReadyFired) {
+            window.setTimeout(startCompanionAfterReady, 150);
+        } else {
+            eventSource.once(event_types.APP_READY, () => window.setTimeout(startCompanionAfterReady, 150));
+        }
+    } else {
+        syncBootLock(false);
     }
 }
 
@@ -10348,12 +10445,14 @@ function installNativeBgCompanionTabs() {
             const bgfile = card.getAttribute('bgfile') || '';
             const isComp = /\.(mp4|webm)$/i.test(bgfile);
             const selected = isComp
-                ? (settings.companionBgFile && bgfile === settings.companionBgFile)
-                : (settings.nativeBgFile && bgfile === settings.nativeBgFile);
+                ? Boolean(settings.companionBgFile && bgfile === settings.companionBgFile)
+                : Boolean(settings.nativeBgFile && bgfile === settings.nativeBgFile);
             if (selected) {
                 card.dataset.stNsBgSelected = '1';
+                card.classList.add('st-ns-bg-selected');
             } else {
                 delete card.dataset.stNsBgSelected;
+                card.classList.remove('st-ns-bg-selected');
             }
         }
     };
@@ -10425,25 +10524,28 @@ function installNativeBgCompanionTabs() {
             const cssUrl = isCustom ? `url("${bgfile}")` : `url("backgrounds/${encodeURIComponent(bgfile)}")`;
             const isComp = /\.(mp4|webm)$/i.test(bgfile);
             if (isComp) {
-                settings.companionBgFile = bgfile;
-                settings.companionBgUrl = cssUrl;
-                saveSettingsDebounced();
-                // 保持酒馆原生 background_settings 不被伴侣视频覆盖
-                if (settings.nativeBgUrl && background_settings) {
-                    window.setTimeout(() => {
-                        background_settings.url = settings.nativeBgUrl;
-                        globalThis.__stNsApplyCompanionOrNativeBg?.();
-                    }, 30);
-                } else {
-                    window.setTimeout(() => globalThis.__stNsApplyCompanionOrNativeBg?.(), 30);
+                // 伴侣标签独立单选：阻止酒馆原生接管本次点击，绝不覆盖原生背景设置也不取消原生卡片选中
+                if (!e.target?.closest?.('.BGSampleDelete, .fa-trash, .bg_delete')) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.stopImmediatePropagation();
+                    settings.companionBgFile = bgfile;
+                    settings.companionBgUrl = cssUrl;
+                    saveSettingsDebounced();
+                    syncDualBgSelection();
+                    globalThis.__stNsApplyCompanionOrNativeBg?.();
+                    return;
                 }
             } else {
                 settings.nativeBgFile = bgfile;
                 settings.nativeBgUrl = cssUrl;
                 saveSettingsDebounced();
-                // 选择原生背景时不取消伴侣页签的勾选；若伴侣/播放列表当前正在接管，保持优先级
+                // 选择原生背景时不取消伴侣页签选中；若播放列表或伴侣背景正在接管，保持视频优先不闪原生壁纸
                 if (settings.enabled && (settings.videoSourceMode !== 'none' || (settings.mp4BgEnabled && settings.companionBgUrl))) {
-                    window.setTimeout(() => globalThis.__stNsApplyCompanionOrNativeBg?.(), 30);
+                    window.setTimeout(() => {
+                        syncDualBgSelection();
+                        globalThis.__stNsApplyCompanionOrNativeBg?.();
+                    }, 30);
                 }
             }
             window.setTimeout(syncDualBgSelection, 0);
@@ -10451,7 +10553,7 @@ function installNativeBgCompanionTabs() {
         if (document.getElementById('Backgrounds')?.dataset?.stNsBgTab === 'companion') {
             hydrateVideoThumbnails();
         }
-    }, { capture: true, passive: true });
+    }, { capture: true });
 }
 
 function init() {
