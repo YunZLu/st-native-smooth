@@ -1768,27 +1768,27 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     color: #58a6ff !important;
 }
 
-/* 右侧快速上滑楼层刻度尺：默认隐藏，快速上滑出现，半透明竖排 */
+/* 右侧快速上滑楼层刻度尺：紧贴屏幕右边缘，透明无背景框，半透明刻度线向左伸出 */
 .st-ns-floor-ruler {
     position: absolute;
-    right: 6px;
+    right: 0;
     top: 50%;
-    transform: translateY(-50%) translateX(8px);
+    transform: translateY(-50%) translateX(6px);
     z-index: 45;
     display: flex;
     flex-direction: column;
     align-items: flex-end;
     gap: 2px;
-    padding: 8px 6px;
-    border-radius: 14px;
-    background: rgba(18, 20, 26, 0.56);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    padding: 4px 0;
+    border-radius: 0;
+    background: transparent !important;
+    border: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
     opacity: 0;
     pointer-events: none;
     transition: opacity 160ms ease, transform 160ms ease;
-    max-height: 68%;
+    max-height: 70%;
     overflow-y: auto;
     scrollbar-width: none;
     touch-action: manipulation;
@@ -1808,12 +1808,13 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     display: inline-flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 5px;
-    padding: 2px 2px;
+    gap: 4px;
+    padding: 2px 0 2px 6px;
     margin: 0;
     border: none;
     background: transparent;
-    color: rgba(240, 244, 248, 0.72);
+    color: rgba(255, 255, 255, 0.56);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72);
     cursor: pointer;
     line-height: 1;
     width: 100%;
@@ -1830,34 +1831,34 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
 .st-ns-ruler-line {
     display: inline-block;
     height: 1.5px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.42);
+    border-radius: 999px 0 0 999px;
+    background: rgba(255, 255, 255, 0.36);
     flex-shrink: 0;
 }
 
 .st-ns-ruler-tick.is-minor .st-ns-ruler-line {
-    width: 8px;
+    width: 9px;
 }
 
 .st-ns-ruler-tick.is-half .st-ns-ruler-line {
-    width: 13px;
-    background: rgba(255, 255, 255, 0.68);
+    width: 15px;
+    background: rgba(255, 255, 255, 0.58);
 }
 
 .st-ns-ruler-tick.is-major .st-ns-ruler-line {
-    width: 19px;
+    width: 22px;
     height: 2px;
-    background: rgba(255, 255, 255, 0.9);
+    background: rgba(255, 255, 255, 0.85);
 }
 
 .st-ns-ruler-tick.is-major .st-ns-ruler-label {
     font-size: 11px;
     font-weight: 700;
-    color: #fff;
+    color: rgba(255, 255, 255, 0.9);
 }
 
 .st-ns-ruler-tick.is-active .st-ns-ruler-line {
-    width: 21px;
+    width: 24px;
     height: 2.5px;
     background: var(--SmartThemeQuoteColor, #9ad6cf);
 }
