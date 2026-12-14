@@ -1772,13 +1772,13 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
 .st-ns-floor-ruler {
     position: absolute;
     right: 0;
-    top: 50%;
+    top: 44%;
     transform: translateY(-50%) translateX(6px);
     z-index: 45;
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 4px;
+    gap: 5px;
     padding: 6px 0;
     border-radius: 0;
     background: transparent !important;
@@ -1788,7 +1788,7 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
     opacity: 0;
     pointer-events: none;
     transition: opacity 160ms ease, transform 160ms ease;
-    max-height: 78%;
+    max-height: 82%;
     overflow-y: auto;
     scrollbar-width: none;
     touch-action: manipulation;
@@ -1866,16 +1866,16 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
 }
 
 .st-ns-ruler-tick.is-minor .st-ns-ruler-line {
-    width: 9px;
+    width: 6px;
 }
 
 .st-ns-ruler-tick.is-half .st-ns-ruler-line {
-    width: 15px;
+    width: 10px;
     background: rgba(255, 255, 255, 0.58);
 }
 
 .st-ns-ruler-tick.is-major .st-ns-ruler-line {
-    width: 22px;
+    width: 15px;
     height: 2px;
     background: rgba(255, 255, 255, 0.85);
 }
@@ -1887,7 +1887,7 @@ html[data-st-ns-fsm-state="RECOVERING"][data-st-ns-recover-phase="attached"] #me
 }
 
 .st-ns-ruler-tick.is-active .st-ns-ruler-line {
-    width: 24px;
+    width: 17px;
     height: 2.5px;
     background: var(--SmartThemeQuoteColor, #9ad6cf);
 }

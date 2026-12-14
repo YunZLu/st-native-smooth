@@ -1354,14 +1354,21 @@ function installScrollOptimizer() {
     let scrollTimer = 0;
     let isUserTouchingChat = false;
     let anchorMesEl = null;
+    let lockedMesId = '';
     let anchorRelTop = 0;
-    let anchorGuardUntil = 0;
     let selfAdjustingScroll = false;
+    let ignoreSelfScrollUntil = 0;
 
     const captureViewportAnchor = () => {
         if (!chatEl) return;
         const curTop = chatEl.scrollTop || 0;
         const viewBottom = curTop + chatEl.clientHeight;
+        // 处于最底部贴底且无历史加载需求时，优先随新消息贴底，不锁死旧锚点
+        if ((chatEl.scrollHeight - curTop - chatEl.clientHeight) < 28) {
+            anchorMesEl = null;
+            lockedMesId = '';
+            return;
+        }
         const mesList = chatEl.querySelectorAll(':scope > .mes');
         let best = null;
         for (let i = mesList.length - 1; i >= 0; i--) {
@@ -1375,22 +1382,31 @@ function installScrollOptimizer() {
         }
         if (best) {
             anchorMesEl = best;
+            lockedMesId = best.getAttribute('mesid') || '';
             anchorRelTop = best.offsetTop - curTop;
-            anchorGuardUntil = performance.now() + 1200;
         }
     };
 
     const compensateAnchorShift = () => {
-        if (selfAdjustingScroll || isUserTouchingChat || globalThis.__stNsFloorJumping || !anchorMesEl || !anchorMesEl.isConnected) return;
-        if (performance.now() > anchorGuardUntil) return;
+        if (selfAdjustingScroll || isUserTouchingChat || globalThis.__stNsFloorJumping) return;
+        if (document.body.classList.contains('st-ns-sending')) return;
         if (chatEl.querySelector('.edit_textarea, .reasoning_edit_textarea')) return;
+
+        let targetMes = anchorMesEl && anchorMesEl.isConnected ? anchorMesEl : null;
+        if (!targetMes && lockedMesId) {
+            targetMes = chatEl.querySelector(`:scope > .mes[mesid="${lockedMesId}"]`);
+            if (targetMes) anchorMesEl = targetMes;
+        }
+        if (!targetMes) return;
+
         const curTop = chatEl.scrollTop || 0;
-        const newRelTop = anchorMesEl.offsetTop - curTop;
+        const newRelTop = targetMes.offsetTop - curTop;
         const diff = newRelTop - anchorRelTop;
-        if (Math.abs(diff) > 2 && Math.abs(diff) < 8000) {
+        if (Math.abs(diff) > 1 && Math.abs(diff) < 12000) {
             selfAdjustingScroll = true;
+            ignoreSelfScrollUntil = performance.now() + 90;
             chatEl.scrollTop = Math.max(0, curTop + diff);
-            anchorRelTop = anchorMesEl.offsetTop - chatEl.scrollTop;
+            anchorRelTop = targetMes.offsetTop - chatEl.scrollTop;
             requestAnimationFrame(() => { selfAdjustingScroll = false; });
         }
     };
@@ -1400,6 +1416,13 @@ function installScrollOptimizer() {
     }) : null;
     if (anchorMo) {
         anchorMo.observe(chatEl, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+    }
+
+    const anchorRo = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+        compensateAnchorShift();
+    }) : null;
+    if (anchorRo) {
+        anchorRo.observe(chatEl);
     }
 
     // 记忆已渲染 .mes 的真实高度到 contain-intrinsic-size，避免快速划过时从默认 180px 展开引发挤压跳变
@@ -1431,7 +1454,7 @@ function installScrollOptimizer() {
     };
 
     const onScroll = () => {
-        if (!settings.enabled || selfAdjustingScroll) return;
+        if (!settings.enabled || selfAdjustingScroll || performance.now() < ignoreSelfScrollUntil) return;
         setRootFlag('stNsScrolling', true);
         captureViewportAnchor();
         clearTimeout(scrollTimer);
@@ -1566,6 +1589,7 @@ function installScrollOptimizer() {
         window.removeEventListener('touchend', onChatTouchEnd);
         window.removeEventListener('touchcancel', onChatTouchEnd);
         if (anchorMo) anchorMo.disconnect();
+        if (anchorRo) anchorRo.disconnect();
         if (mesHeightIo) mesHeightIo.disconnect();
         document.removeEventListener('pointerdown', onPetPointerDown, { capture: true });
         document.removeEventListener('touchstart', onPetPointerDown, { capture: true });
