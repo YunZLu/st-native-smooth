@@ -36,7 +36,6 @@ const VIDEO_RESUME_POSTER_META_LS_KEY = withUserScope('st_ns_video_poster_meta_v
 const VIDEO_RESUME_NAME_LS_KEY = withUserScope('st_ns_video_resume_name_v1');
 const VIDEO_PROGRESS_MAP_LS_KEY = withUserScope('st_ns_video_progress_map_v1');
 const DISABLE_EARLY_PREVIEW_LS_KEY = withUserScope('st_ns_disable_early_preview_v1');
-try { document.documentElement.dataset.stNsAcuGate = '1'; } catch { /* ignore */ }
 const HIDE_ACU_PET_LS_KEY = withUserScope('st_ns_hide_acu_desk_pet_v1');
 const QRA_ENABLED_LS_KEY = withUserScope('st_ns_qra_enabled_v1');
 const FAVORITE_PLAYLIST_ID = 'pl_favorites';
@@ -610,11 +609,8 @@ function installImeGuard() {
     let minKbVvHeight = 0;
     let preLiftFallbackTimer = 0;
     let preLiftActiveUntil = 0;
-    let kbClosingUntil = 0;
-    let vvSettleSyncTimer = 0;
     let lastMainTextareaPointerAt = 0;
     let lastMainTextareaPointerTouch = false;
-    let lastMainActionPointerAt = 0;
 
     const isTouchLikePointer = (ev) => {
         const pt = String(ev?.pointerType || '').toLowerCase();
@@ -640,7 +636,6 @@ function installImeGuard() {
         const now = Date.now();
         // 仅允许真实用户点击主输入框（650ms 内）触发预抬升，拦截启动/切聊天/发消息等 JS 自动 .focus()
         if (!lastMainTextareaPointerTouch || (now - lastMainTextareaPointerAt) > 650) return;
-        kbClosingUntil = 0;
         preLiftActiveUntil = now + 400;
         setImeLift(cachedKbHeight);
         clearTimeout(preLiftFallbackTimer);
@@ -1041,12 +1036,8 @@ function installImeGuard() {
         }
 
         const visualBottomGap = Math.max(0, Math.round(winH - (currentH + vvTop)));
-        // 若 visualViewport 已贴合视口底边（gap <= 24px），说明软键盘必定已收起，顺便校准被地址栏伸缩污染的 baselineHeight
-        if (visualBottomGap <= 24 && currentH > 0 && winH > 0 && Math.abs(currentH - winH) <= 24) {
-            baselineHeight = Math.max(currentH, winH);
-        }
         const refH = Math.max(baselineHeight, winH);
-        const isKbOpenNow = currentH > 0 && visualBottomGap > 24 && (
+        const isKbOpenNow = currentH > 0 && (
             visualBottomGap > 90
             || (refH > 0 && currentH < refH - KB_OPEN_THRESHOLD)
         );
@@ -1087,11 +1078,7 @@ function installImeGuard() {
             if (!minKbVvHeight || currentH < minKbVvHeight) {
                 minKbVvHeight = currentH;
             }
-            const nowTs = Date.now();
-            const kbStartingToClose = (minKbVvHeight > 0 && currentH > minKbVvHeight + 16) || nowTs < kbClosingUntil;
-            if (minKbVvHeight > 0 && currentH > minKbVvHeight + 16) {
-                kbClosingUntil = nowTs + 320;
-            }
+            const kbStartingToClose = minKbVvHeight > 0 && currentH > minKbVvHeight + 24;
             // 计算底部相对当前 visualViewport 底边的实际上升距离（自动抵消浏览器可能带来的 vvTop 偏移）
             const liftPx = kbStartingToClose ? 0 : Math.max(0, Math.round(winH - (currentH + vvTop)));
             if (!kbStartingToClose && liftPx >= 150 && liftPx <= (winH || refH) * 0.72) {
@@ -1109,7 +1096,6 @@ function installImeGuard() {
             }
         } else {
             minKbVvHeight = 0;
-            kbClosingUntil = 0;
             if (kbJustClosed || !isMainFocused || Date.now() >= preLiftActiveUntil) {
                 clearPreLiftState();
                 setImeLift(0);
@@ -1160,12 +1146,9 @@ function installImeGuard() {
             if (target === textarea || target.closest('#send_textarea')) {
                 lastMainTextareaPointerAt = Date.now();
                 lastMainTextareaPointerTouch = isTouchLikePointer(ev);
-                lastMainActionPointerAt = 0;
             } else {
-                // 点击了发送按钮 (#send_but) 或输入栏其他功能按钮：记录时间戳，防止随后 focusout(relatedTarget=null) 瞬间把输入框撤下来导致 click 落空无法发送
                 lastMainTextareaPointerAt = 0;
                 lastMainTextareaPointerTouch = false;
-                lastMainActionPointerAt = Date.now();
             }
             clearOtherInputPending();
             iframeKeyboardOpen = false;
@@ -1176,7 +1159,6 @@ function installImeGuard() {
         }
         lastMainTextareaPointerAt = 0;
         lastMainTextareaPointerTouch = false;
-        lastMainActionPointerAt = 0;
 
         // 2. 点击任何非主输入文本控件（即便上次收起键盘后它仍保持焦点）：在键盘弹起前第 0ms 同步隐藏主输入框
         const editableTarget = target.closest('input, textarea, [contenteditable]');
@@ -1243,10 +1225,6 @@ function installImeGuard() {
 
     const onMainFocusOut = (ev) => {
         if (!settings.enabled || !settings.imeGuard) return;
-        // 若用户刚按下发送栏按钮（如 <div id="send_but">，不可聚焦导致 relatedTarget 为 null），绝不在 focusout 瞬间撤下输入框，保证 click 稳定命中发送
-        if ((Date.now() - lastMainActionPointerAt) < 450) {
-            return;
-        }
         // 最高优先级：失焦瞬间立刻回到收起键盘的缓存基线位置（0px）
         const nextTarget = ev?.relatedTarget;
         if (!isMainInputNode(nextTarget)) {
@@ -1342,14 +1320,6 @@ function installImeGuard() {
         if (!settings.enabled || !settings.imeGuard) return;
         markImeAnimating(180);
         syncViewportMetrics();
-        // 兜底复核：防止部分安卓浏览器在键盘收起动画末帧延迟更新 visualViewport.height 导致输入框未归位
-        clearTimeout(vvSettleSyncTimer);
-        vvSettleSyncTimer = window.setTimeout(() => {
-            vvSettleSyncTimer = 0;
-            if (settings.enabled && settings.imeGuard) {
-                syncViewportMetrics();
-            }
-        }, 180);
     };
 
     const onWindowBlur = () => {
@@ -1387,8 +1357,6 @@ function installImeGuard() {
 
     return () => {
         clearPreLiftState();
-        clearTimeout(vvSettleSyncTimer);
-        vvSettleSyncTimer = 0;
         syncViewportMetaMode(false);
         setImeLift(0);
         setKbChatPad(0);
@@ -4172,8 +4140,7 @@ function installTailCacheInstantLoad() {
     const unlockExtensionsBoot = () => {
         if (extensionsBootReady) return;
         extensionsBootReady = true;
-        try { delete document.documentElement.dataset.stNsEarlyBootLock; } catch { /* ignore */ }
-        try { delete document.documentElement.dataset.stNsAcuGate; } catch { /* ignore */ }
+        try { delete document.documentElement.dataset.stNsEarlyBootLock; } catch { /* ignore */ } try { delete document.documentElement.dataset.stNsAcuGate; } catch { /* ignore */ }
         syncSendBootLockUi();
     };
     if (document.readyState === 'loading') {
@@ -10949,12 +10916,7 @@ function init() {
                 }
             }, 500);
         }
-        // 数据库桌宠/提示开屏闸门已绑定至 unlockExtensionsBoot()：在发送按钮解禁时同步移除 data-st-ns-acu-gate 放开 .acu-desk-pet-layer 渲染
-        if (!settings.enabled) {
-            try { delete document.documentElement.dataset.stNsAcuGate; } catch { /* ignore */ }
-        }
-        // 数据库桌宠/提示（旧版逻辑恢复）：记录桌宠是否关闭，下次开屏第 0ms 整层屏蔽 .acu-desk-pet-layer；
-        // 时机：发送按钮解禁(扩展全部加载完)后才开始判断并放开/保持屏蔽
+        // 同步检测数据库插件 (shujuku) 是否隐藏了桌面宠物，供下次开屏 0ms 预隐藏并释放临时遮罩
         const syncAcuDeskPetState = () => {
             try {
                 let petDisabled = null;
@@ -10971,32 +10933,19 @@ function init() {
                 }
                 if (petDisabled !== null) {
                     localStorage.setItem(HIDE_ACU_PET_LS_KEY, petDisabled ? '1' : '0');
-                    if (!petDisabled) delete document.documentElement.dataset.stNsHideAcuPet;
-                    else document.documentElement.dataset.stNsHideAcuPet = '1';
+                    if (!petDisabled) {
+                        delete document.documentElement.dataset.stNsHideAcuPet;
+                    } else {
+                        document.documentElement.dataset.stNsHideAcuPet = '1';
+                    }
                 }
             } catch { /* ignore */ }
-        };
-        const waitSendUnlockThenSyncAcu = () => {
-            let n = 0;
-            const t = setInterval(() => {
-                n++;
-                if (document.documentElement.dataset.stNsEarlyBootLock !== '1' || n > 100) {
-                    clearInterval(t);
-                    setTimeout(syncAcuDeskPetState, 1500);
-                    setTimeout(syncAcuDeskPetState, 8000);
-                }
-            }, 300);
-        };
-        waitSendUnlockThenSyncAcu();
-        eventSource.once(event_types.APP_READY, () => setTimeout(syncAcuDeskPetState, 6000));
-        setTimeout(syncAcuDeskPetState, 18000);
-        const syncQraBootState = () => {
             try {
                 localStorage.setItem(QRA_ENABLED_LS_KEY, document.body.classList.contains('qra-enabled') ? '1' : '0');
             } catch { /* ignore */ }
         };
-        eventSource.once(event_types.APP_READY, () => setTimeout(syncQraBootState, 6000));
-        setTimeout(syncQraBootState, 18000);
+        eventSource.once(event_types.APP_READY, () => setTimeout(syncAcuDeskPetState, 6000));
+        setTimeout(syncAcuDeskPetState, 18000);
     };
 
     if (typeof requestIdleCallback === 'function') {

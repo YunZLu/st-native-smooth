@@ -446,13 +446,10 @@ html[data-st-ns-panel-isolation="1"] .drawer-content.closedDrawer:not(.openDrawe
 html[data-st-ns-panel-isolation="1"] #izumi-floating-window-v1,
 html[data-st-ns-panel-isolation="1"] #daoyuan-feature-orb,
 html[data-st-ns-panel-isolation="1"] #daoyuan-feature-hud,
-html[data-st-ns-panel-isolation="1"] #bp-switch-bubble {
+html[data-st-ns-panel-isolation="1"] #bp-switch-bubble,
+html[data-st-ns-panel-isolation="1"] .acu-desk-pet-layer {
     contain: style;
     will-change: transform, left, top;
-}
-
-html[data-st-ns-panel-isolation="1"] .acu-desk-pet {
-    contain: style;
 }
 
 /* 拖动悬浮窗独占模式：屏蔽背景与 1.6 万个设置面板节点的渲染/命中/布局重算，只关注当前悬浮窗 */
@@ -1766,8 +1763,3 @@ html[data-st-ns-fsm-state="OBSERVER_STREAMING"][data-st-ns-observer-phase="waiti
     color: #ffa657 !important;
 }
 
-
-/* 数据库桌宠/提示开屏闸门：扩展全部加载且桌宠状态稳定前整层屏蔽，之后由脚本放开 */
-html[data-st-ns-acu-gate="1"] .acu-desk-pet-layer {
-    display: none !important;
-}
