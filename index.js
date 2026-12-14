@@ -580,6 +580,44 @@ function installImeGuard() {
 
     const KB_OPEN_THRESHOLD = 100;
     const OTHER_PENDING_MS = 550;
+    const LAST_KB_HEIGHT_KEY = 'st_ns_last_kb_h_v1';
+    const readSavedKbHeight = () => {
+        try {
+            const val = parseInt(localStorage.getItem(LAST_KB_HEIGHT_KEY) || '0', 10);
+            return Number.isFinite(val) && val >= 180 && val <= 520 ? val : 0;
+        } catch {
+            return 0;
+        }
+    };
+    const saveKbHeight = (px) => {
+        if (!Number.isFinite(px) || px < 180 || px > 520) return;
+        if (Math.abs(px - cachedKbHeight) < 8 && cachedKbHeight > 0) return;
+        cachedKbHeight = px;
+        try { localStorage.setItem(LAST_KB_HEIGHT_KEY, String(px)); } catch { /* ignore */ }
+    };
+    let cachedKbHeight = readSavedKbHeight();
+    let lastImeLiftPx = -1;
+    let lastKbPadPx = -1;
+    let preLiftFallbackTimer = 0;
+
+    // 切换移动端 viewport 为 resizes-visual：键盘弹起时不缩小 Layout Viewport，彻底免除全页重排卡顿
+    const viewportMetaEl = document.querySelector('meta[name="viewport"]');
+    const origViewportContent = viewportMetaEl ? (viewportMetaEl.getAttribute('content') || '') : '';
+    let isVisualViewportMode = false;
+    const syncViewportMetaMode = (enableMobile) => {
+        if (!viewportMetaEl || !origViewportContent) return;
+        const targetVisual = Boolean(enableMobile && settings.enabled && settings.imeGuard);
+        if (targetVisual === isVisualViewportMode) return;
+        isVisualViewportMode = targetVisual;
+        if (targetVisual) {
+            const nextContent = /interactive-widget=/i.test(origViewportContent)
+                ? origViewportContent.replace(/interactive-widget=[^,\s]+/gi, 'interactive-widget=resizes-visual')
+                : `${origViewportContent}, interactive-widget=resizes-visual`;
+            viewportMetaEl.setAttribute('content', nextContent);
+        } else {
+            viewportMetaEl.setAttribute('content', origViewportContent);
+        }
+    };
 
     let isComposing = false;
     let lockedMinHeight = '';
@@ -857,6 +895,30 @@ function installImeGuard() {
         }
     };
 
+    const setImeLift = (px) => {
+        const next = Math.max(0, Math.round(px || 0));
+        if (next === lastImeLiftPx) return;
+        lastImeLiftPx = next;
+        const doc = document.documentElement;
+        if (next > 0) {
+            doc.style.setProperty('--st-ns-ime-lift', `${next}px`);
+        } else {
+            doc.style.removeProperty('--st-ns-ime-lift');
+        }
+    };
+
+    const setKbChatPad = (px) => {
+        const next = Math.max(0, Math.round(px || 0));
+        if (next === lastKbPadPx) return;
+        lastKbPadPx = next;
+        const doc = document.documentElement;
+        if (next > 0) {
+            doc.style.setProperty('--st-ns-kb-pad', `${next}px`);
+        } else {
+            doc.style.removeProperty('--st-ns-kb-pad');
+        }
+    };
+
     const clearVisualSheldOverrides = (sheldEl) => {
         if (!sheldEl) return;
         if (lastVisualHeightOverride !== 0 || sheldEl.style.height || sheldEl.style.maxHeight) {
@@ -871,8 +933,8 @@ function installImeGuard() {
         if (sheldEl.style.bottom) sheldEl.style.removeProperty('bottom');
     };
 
-    // 移动端在 interactive-widget=resizes-content 下由 CSS position:fixed; bottom:0 零 JS 延迟直贴键盘；
-    // 本函数仅处理键盘状态判定、非主输入框收起键盘瞬时恢复、以及 resizes-visual 浏览器的 bottom 补偿（零强制同步回流）
+    // 分离式 GPU 输入框架构：移动端通过 interactive-widget=resizes-visual 保持网页总高度纹丝不动（0 重排），
+    // 仅使用 GPU transform: translate3d 独立升降 #form_sheld，并在稳态后轻补 #chat 底部占位方便用户滑动查看尾楼
     const syncViewportMetrics = () => {
         if (docHeightRaf) {
             cancelAnimationFrame(docHeightRaf);
@@ -887,6 +949,7 @@ function installImeGuard() {
         const currentH = Math.round(vv ? vv.height : winH);
         const vvTop = Math.round(vv ? (vv.offsetTop || 0) : 0);
         const isMobileWidth = curW > 0 && curW <= 1000;
+        syncViewportMetaMode(isMobileWidth);
 
         if (curW !== lastWidth) {
             lastWidth = curW;
@@ -944,53 +1007,40 @@ function installImeGuard() {
         reconcileOtherFocus();
         setRootFlag('stNsKbOpen', isKbOpenNow);
 
-        const sheldEl = getSheldEl();
-        if (isMobileWidth && isKbOpenNow && (visualBottomGap > 12 || vvTop > 4)) {
-            // 仅在 resizes-visual 浏览器（layout viewport 未随键盘缩小时）由 JS 零过渡补偿 #sheld 像素高度
-            if (sheldEl) {
-                if (!cachedTopBarHeight) refreshStaticInsets();
-                const targetH = Math.max(120, Math.round(currentH - cachedTopBarHeight - cachedTopDistance));
-                if (targetH !== lastVisualHeightOverride) {
-                    lastVisualHeightOverride = targetH;
-                    const nextSheldH = `${targetH}px`;
-                    sheldEl.style.setProperty('height', nextSheldH, 'important');
-                    sheldEl.style.setProperty('max-height', nextSheldH, 'important');
-                }
-                if (vvTop > 0) {
-                    const nextTop = Math.round(vvTop + cachedTopBarHeight + cachedTopDistance);
-                    if (nextTop !== lastVisualTopOffset) {
-                        lastVisualTopOffset = nextTop;
-                        sheldEl.style.setProperty('top', `${nextTop}px`, 'important');
-                    }
-                } else if (lastVisualTopOffset !== 0 || sheldEl.style.top) {
-                    lastVisualTopOffset = 0;
-                    sheldEl.style.removeProperty('top');
-                }
-            }
-        } else {
-            clearVisualSheldOverrides(sheldEl);
-        }
+        // 彻底解除任何旧的行内 #sheld 高度覆盖，保证网页主体在键盘升降期间 0 重排
+        clearVisualSheldOverrides(getSheldEl());
 
         if (doc.style.getPropertyValue('--st-ns-vv-h')) {
             doc.style.removeProperty('--st-ns-vv-h');
         }
 
-        if (isKbOpenNow && currentH > 0) {
+        if (isMobileWidth && isKbOpenNow && currentH > 0) {
+            clearTimeout(preLiftFallbackTimer);
+            const rawKbH = Math.max(0, Math.round(refH - currentH));
+            if (rawKbH >= 180) {
+                saveKbHeight(rawKbH);
+            }
+            // 计算底部相对当前 visualViewport 底边的实际上升距离（自动抵消浏览器可能带来的 vvTop 偏移）
+            const liftPx = Math.max(0, Math.round(winH - (currentH + vvTop)));
+            if (isMainFocused || document.activeElement === textarea) {
+                setImeLift(liftPx);
+            } else {
+                setImeLift(0);
+            }
             lastVvHeight = currentH;
-            if (kbJustOpened && isMainFocused && wasMainChatNearBottom) {
-                // 使用大常量直推到底部，避免同步读取 chatEl.scrollHeight 触发二次 Forced Layout
-                const chatEl = getChatEl();
-                if (chatEl) {
-                    chatEl.scrollTop = 1e9;
+            if (isMobileWidth && (window.scrollY || window.scrollX || doc.scrollTop)) {
+                try { window.scrollTo(0, 0); } catch { /* ignore */ }
+            }
+        } else {
+            if (kbJustClosed || !isMainFocused) {
+                setImeLift(0);
+                setKbChatPad(0);
+            }
+            if (lastVvHeight !== 0) {
+                lastVvHeight = 0;
+                if (isMobileWidth && (window.scrollY || window.scrollX || doc.scrollTop)) {
+                    try { window.scrollTo(0, 0); } catch { /* ignore */ }
                 }
-            }
-            if (isMobileWidth && (window.scrollY || window.scrollX || doc.scrollTop)) {
-                try { window.scrollTo(0, 0); } catch { /* ignore */ }
-            }
-        } else if (lastVvHeight !== 0) {
-            lastVvHeight = 0;
-            if (isMobileWidth && (window.scrollY || window.scrollX || doc.scrollTop)) {
-                try { window.scrollTo(0, 0); } catch { /* ignore */ }
             }
         }
 
@@ -1003,11 +1053,17 @@ function installImeGuard() {
             }
         }
 
-        // --doc-height 供消息内图片等次级布局使用，键盘稳定后再更新，避免动画帧重算全页消息
+        // 键盘稳态后再异步给 #chat 底部垫片留白（供用户自主上滑查看被遮住的尾楼），不重排全页 --doc-height
         clearTimeout(docHeightSettleTimer);
         docHeightSettleTimer = window.setTimeout(() => {
-            commitDocHeight(currentH || winH);
-        }, 220);
+            if (!wasKbOpen) {
+                commitDocHeight(winH || currentH);
+                setKbChatPad(0);
+            } else if (isMobileWidth) {
+                const padLift = Math.max(0, lastImeLiftPx);
+                setKbChatPad(padLift > 0 ? padLift : 0);
+            }
+        }, 200);
     };
 
     const scheduleViewportSync = () => {
@@ -1085,6 +1141,18 @@ function installImeGuard() {
         setRootFlag('stNsOtherFocus', false);
         captureChatNearBottom();
         markImeAnimating(220);
+        // 聚焦瞬间若已有上次键盘高度缓存，第 0ms 立即用 GPU transform 预起跳，无需等系统键盘动画结束
+        const curW = window.innerWidth || 0;
+        if (curW > 0 && curW <= 1000 && cachedKbHeight > 0 && !wasKbOpen) {
+            setImeLift(cachedKbHeight);
+            clearTimeout(preLiftFallbackTimer);
+            preLiftFallbackTimer = window.setTimeout(() => {
+                if (!isKeyboardCurrentlyOpen() && !wasKbOpen) {
+                    setImeLift(0);
+                    setKbChatPad(0);
+                }
+            }, 450);
+        }
         scheduleViewportSync();
     };
 
@@ -1207,10 +1275,15 @@ function installImeGuard() {
     }
     window.addEventListener('resize', onVisualViewportChange, { passive: true });
 
-    // 初始化一次稳定高度变量
+    // 初始化一次稳定高度变量与 resizes-visual 分离模式
+    syncViewportMetaMode((window.innerWidth || 0) <= 1000);
     scheduleViewportSync();
 
     return () => {
+        clearTimeout(preLiftFallbackTimer);
+        syncViewportMetaMode(false);
+        setImeLift(0);
+        setKbChatPad(0);
         eventSource.removeListener('message_iframe_render_ended', onIframeRendered);
         eventSource.removeListener(event_types.APP_READY, onIframeRendered);
         while (iframeCleanups.length) {
