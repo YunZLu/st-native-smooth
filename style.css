@@ -759,6 +759,20 @@ html[data-st-ns-syncing="1"] #send_but {
     gap: 8px;
 }
 
+.st-ns-card-title > span:first-child {
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.st-ns-card-title > #st_ns_smb_status,
+.st-ns-card-title > #st_ns_pl_count_badge {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+}
+
 .st-ns-grid-2 {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
