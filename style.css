@@ -457,6 +457,22 @@ html[data-st-ns-panel-isolation="1"] #daoyuan-feature-hud,
 html[data-st-ns-panel-isolation="1"] #bp-switch-bubble,
 html[data-st-ns-panel-isolation="1"] .acu-desk-pet-layer {
     contain: style;
+    will-change: transform, left, top;
+}
+
+/* 拖动悬浮窗瞬间：彻底移除 left/top/transform 过渡避免黏滞拖拽，并暂避重容器模糊合成让出全部帧率 */
+html[data-st-ns-dragging-pet="1"] #izumi-floating-window-v1,
+html[data-st-ns-dragging-pet="1"] #daoyuan-feature-orb,
+html[data-st-ns-dragging-pet="1"] #bp-switch-bubble,
+html[data-st-ns-dragging-pet="1"] .acu-desk-pet-layer {
+    transition: none !important;
+}
+
+html[data-st-ns-dragging-pet="1"][data-st-ns-blur="smart"] #top-bar,
+html[data-st-ns-dragging-pet="1"][data-st-ns-blur="smart"] #send_form,
+html[data-st-ns-dragging-pet="1"][data-st-ns-blur="smart"] #chat .mes {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
 }
 
 html[data-st-ns-panel-isolation="1"] body:has(#daoyuan-feature-orb[aria-expanded="false"]) #daoyuan-feature-hud {

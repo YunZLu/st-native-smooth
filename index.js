@@ -1353,14 +1353,44 @@ function installScrollOptimizer() {
         }, 160);
     };
 
+    const PET_DRAG_SELECTOR = '#izumi-floating-window-v1, #daoyuan-feature-orb, #bp-switch-bubble, .acu-desk-pet-layer';
+    let petDragTimer = 0;
+    const endPetDrag = () => {
+        clearTimeout(petDragTimer);
+        setRootFlag('stNsDraggingPet', false);
+    };
+    const onPetPointerDown = (ev) => {
+        if (!settings.enabled) return;
+        const target = ev.target;
+        if (target && target.nodeType === 1 && target.closest(PET_DRAG_SELECTOR)) {
+            setRootFlag('stNsDraggingPet', true);
+            clearTimeout(petDragTimer);
+            petDragTimer = window.setTimeout(endPetDrag, 4000);
+        }
+    };
+
     chatEl.addEventListener('scroll', onScroll, { passive: true });
     chatEl.addEventListener('touchmove', onScroll, { passive: true });
+    document.addEventListener('pointerdown', onPetPointerDown, { capture: true, passive: true });
+    document.addEventListener('touchstart', onPetPointerDown, { capture: true, passive: true });
+    window.addEventListener('pointerup', endPetDrag, { capture: true, passive: true });
+    window.addEventListener('pointercancel', endPetDrag, { capture: true, passive: true });
+    window.addEventListener('touchend', endPetDrag, { capture: true, passive: true });
+    window.addEventListener('touchcancel', endPetDrag, { capture: true, passive: true });
 
     return () => {
         chatEl.removeEventListener('scroll', onScroll);
         chatEl.removeEventListener('touchmove', onScroll);
+        document.removeEventListener('pointerdown', onPetPointerDown, { capture: true });
+        document.removeEventListener('touchstart', onPetPointerDown, { capture: true });
+        window.removeEventListener('pointerup', endPetDrag, { capture: true });
+        window.removeEventListener('pointercancel', endPetDrag, { capture: true });
+        window.removeEventListener('touchend', endPetDrag, { capture: true });
+        window.removeEventListener('touchcancel', endPetDrag, { capture: true });
         clearTimeout(scrollTimer);
+        clearTimeout(petDragTimer);
         setRootFlag('stNsScrolling', false);
+        setRootFlag('stNsDraggingPet', false);
     };
 }
 
