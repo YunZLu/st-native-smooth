@@ -1274,6 +1274,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                     chatKey: ctx?.rawChatKey || '',
                     allowSavePartial: true,
                     forceObserver: true,
+                    triggerSource: 'OBSERVER_STREAMING',
+                    isTrusted: Boolean(ev.isTrusted),
                 }),
             }).then(() => {
                 triggerSafeReload('observer_force_abort');
@@ -1308,6 +1310,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                     chatKey: ctx?.rawChatKey || '',
                     allowSavePartial: true,
                     forceObserver: false,
+                    triggerSource: 'RECOVERING',
+                    isTrusted: Boolean(ev.isTrusted),
                 }),
             }).then(() => {
                 triggerSafeReload('recover_user_abort');
@@ -1320,7 +1324,10 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         // OWNER_STREAMING（谁发谁停谁存）：包含正在等待首字响应头 (pending) 期间，立即通知后端掐断且绝不抢写盘
         if (fsm.state === 'OWNER_STREAMING') {
             const targetJobId = (fsm.activeJobId && fsm.activeJobId !== 'pending') ? fsm.activeJobId : '';
-            if (pendingProxyLaunch) pendingProxyLaunch.aborted = true;
+            if (pendingProxyLaunch) {
+                pendingProxyLaunch.aborted = true;
+                pendingProxyLaunch.abortTrusted = Boolean(ev.isTrusted);
+            }
             if (targetJobId) {
                 markJobAbortedLocally(targetJobId);
                 markOwnJobEnded(targetJobId);
@@ -1335,6 +1342,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                     chatKey: ctx?.rawChatKey || '',
                     allowSavePartial: false,
                     forceObserver: false,
+                    triggerSource: 'OWNER_STREAMING',
+                    isTrusted: Boolean(ev.isTrusted),
                 }),
             }).catch(() => {});
         }
@@ -1465,6 +1474,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                                     chatKey: ctx.rawChatKey,
                                     allowSavePartial: false,
                                     forceObserver: false,
+                                    triggerSource: 'OWNER_PENDING_LAUNCH',
+                                    isTrusted: Boolean(launchCtx.abortTrusted),
                                 }),
                             }).catch(() => {});
                             if (fsm.state === 'OWNER_STREAMING' && fsm.chatEpoch === capturedLaunchEpoch) {
