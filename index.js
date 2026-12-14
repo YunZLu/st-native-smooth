@@ -573,14 +573,136 @@ function installImeGuard() {
     const textarea = document.getElementById('send_textarea');
     if (!textarea) return () => {};
 
+    const NON_TEXT_INPUT_TYPES = new Set([
+        'hidden', 'checkbox', 'radio', 'range', 'file',
+        'button', 'submit', 'reset', 'image', 'color',
+    ]);
+
     let isComposing = false;
     let lockedMinHeight = '';
     let docHeightRaf = 0;
+    let lastVvHeight = 0;
     let lastDocHeight = 0;
-    let imeTransitionUntil = 0;
+    let lastWidth = window.innerWidth || 0;
+    let baselineHeight = Math.round(window.visualViewport ? window.visualViewport.height : window.innerHeight) || 0;
     let imeAnimTimer = 0;
+    let docHeightSettleTimer = 0;
+    let focusReconcileRaf = 0;
+    let otherInputPending = false;
+    let otherInputPendingTimer = 0;
+    let iframeKeyboardOpen = false;
+    let prevPosDesc = null;
+    let prevPosOwner = null;
+    let posGuardInstalled = false;
+    const boundIframeDocs = new WeakSet();
+    const iframeCleanups = [];
 
-    const markImeAnimating = (durationMs = 320) => {
+    const bindIframeDocEvents = (iframeEl) => {
+        if (!isVisibleNonMainIframe(iframeEl)) return null;
+        let doc = null;
+        try {
+            doc = iframeEl.contentDocument || iframeEl.contentWindow?.document || null;
+        } catch {
+            return null;
+        }
+        if (!doc || boundIframeDocs.has(doc)) return doc;
+        boundIframeDocs.add(doc);
+
+        const onFramePointerDown = (ev) => {
+            if (!settings.enabled || !settings.imeGuard) return;
+            const t = ev.target;
+            if (!t || t.nodeType !== 1) return;
+            const editable = t.closest('input, textarea, [contenteditable]');
+            if (editable && isNonMainTextInput(editable)) {
+                iframeKeyboardOpen = true;
+                otherInputPending = true;
+                setRootFlag('stNsOtherFocus', true);
+                clearTimeout(otherInputPendingTimer);
+                otherInputPendingTimer = window.setTimeout(() => {
+                    otherInputPending = false;
+                    reconcileOtherFocus();
+                }, 320);
+            } else if (!t.closest('label')) {
+                clearTimeout(otherInputPendingTimer);
+                otherInputPending = false;
+                iframeKeyboardOpen = false;
+                setRootFlag('stNsOtherFocus', false);
+            }
+        };
+
+        const onFrameFocusIn = (ev) => {
+            if (!settings.enabled || !settings.imeGuard) return;
+            clearTimeout(otherInputPendingTimer);
+            otherInputPending = false;
+            if (isNonMainTextInput(ev.target)) {
+                iframeKeyboardOpen = true;
+                setRootFlag('stNsOtherFocus', true);
+            } else {
+                iframeKeyboardOpen = false;
+                scheduleFocusReconcile();
+            }
+        };
+
+        const onFrameFocusOut = () => {
+            if (!settings.enabled || !settings.imeGuard) return;
+            scheduleFocusReconcile();
+        };
+
+        const onFrameClick = (ev) => {
+            if (!settings.enabled || !settings.imeGuard) return;
+            const t = ev.target;
+            if (!t || t.nodeType !== 1) return;
+            if (t.closest('input, textarea, [contenteditable], label')) return;
+            const fae = doc.activeElement;
+            if (fae && isNonMainTextInput(fae)) {
+                try { fae.blur?.(); } catch { /* ignore */ }
+            }
+            iframeKeyboardOpen = false;
+            otherInputPending = false;
+            setRootFlag('stNsOtherFocus', false);
+        };
+
+        doc.addEventListener('pointerdown', onFramePointerDown, { capture: true, passive: true });
+        doc.addEventListener('focusin', onFrameFocusIn, { capture: true, passive: true });
+        doc.addEventListener('focusout', onFrameFocusOut, { capture: true, passive: true });
+        doc.addEventListener('click', onFrameClick, { capture: true, passive: true });
+        iframeCleanups.push(() => {
+            try {
+                doc.removeEventListener('pointerdown', onFramePointerDown, { capture: true });
+                doc.removeEventListener('focusin', onFrameFocusIn, { capture: true });
+                doc.removeEventListener('focusout', onFrameFocusOut, { capture: true });
+                doc.removeEventListener('click', onFrameClick, { capture: true });
+            } catch { /* ignore */ }
+        });
+        return doc;
+    };
+
+    const getIframeFocusedEditable = (iframeEl) => {
+        const doc = bindIframeDocEvents(iframeEl);
+        if (!doc) return { sameOrigin: false, isEditable: false };
+        try {
+            const fae = doc.activeElement;
+            return { sameOrigin: true, isEditable: Boolean(fae && isNonMainTextInput(fae)) };
+        } catch {
+            return { sameOrigin: false, isEditable: false };
+        }
+    };
+
+    const removeHtmlFixedPosGuard = () => {};
+
+    const scanAndBindIframes = () => {
+        document.querySelectorAll('#chat iframe, .drawer-content iframe, dialog.popup iframe').forEach(bindIframeDocEvents);
+    };
+    scanAndBindIframes();
+    const onIframeRendered = () => {
+        if (settings.enabled && settings.imeGuard) {
+            scanAndBindIframes();
+        }
+    };
+    eventSource.on('message_iframe_render_ended', onIframeRendered);
+    eventSource.on(event_types.APP_READY, onIframeRendered);
+
+    const markImeAnimating = (durationMs = 260) => {
         setRootFlag('stNsImeAnim', true);
         clearTimeout(imeAnimTimer);
         imeAnimTimer = window.setTimeout(() => {
@@ -588,68 +710,172 @@ function installImeGuard() {
         }, durationMs);
     };
 
-    // 判断焦点是否落在编辑框、酒馆助手 HTML 渲染页 iframe 等非主发送框的可输入区域
-    const isOtherInputOrIframeFocused = () => {
-        const ae = document.activeElement;
-        if (!ae || ae === textarea || ae === document.body || ae === document.documentElement) return false;
-        if (ae.tagName === 'IFRAME') {
-            return Boolean(ae.closest('#chat'));
+    const isElementVisible = (el) => Boolean(el && el.nodeType === 1 && el.isConnected && el.getClientRects().length > 0);
+
+    const isMainInputNode = (el) => Boolean(
+        el && (el === textarea || (el.nodeType === 1 && el.ownerDocument === document && el.closest('#form_sheld, #send_form'))),
+    );
+
+    const isNonMainTextInput = (el) => {
+        if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+        if (isMainInputNode(el)) return false;
+        if (el.tagName === 'TEXTAREA') return true;
+        if (el.tagName === 'INPUT') {
+            const type = String(el.getAttribute('type') || 'text').toLowerCase();
+            return !NON_TEXT_INPUT_TYPES.has(type);
         }
-        if (ae.closest('#chat') && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) {
-            return true;
-        }
+        if (el.isContentEditable) return true;
         return false;
     };
 
-    const updateOtherFocusFlag = () => {
-        if (!settings.enabled || !settings.imeGuard) {
-            setRootFlag('stNsOtherFocus', false);
-            return;
-        }
+    const isVisibleNonMainIframe = (el) => Boolean(
+        el && el.nodeType === 1 && el.tagName === 'IFRAME' && isElementVisible(el) && !el.closest('#form_sheld, #send_form'),
+    );
+
+    const isKeyboardCurrentlyOpen = () => {
         const vv = window.visualViewport;
-        const winH = window.innerHeight || 0;
-        const vvH = vv ? vv.height : winH;
-        const kbLikelyOpen = winH > 0 && vvH < winH * 0.88;
-        const activeInOther = isOtherInputOrIframeFocused();
-        setRootFlag('stNsOtherFocus', activeInOther && (kbLikelyOpen || document.activeElement?.tagName === 'IFRAME' || Boolean(document.activeElement?.closest('#chat'))));
+        const vvH = Math.round(vv ? vv.height : (window.innerHeight || 0));
+        if (!vvH) return false;
+        const refH = Math.max(baselineHeight, window.innerHeight || 0);
+        return refH > 0 && vvH < refH - 60;
     };
 
-    // 根据当前可视视口安全地更新 --doc-height 与输入框最大高度（仅在焦点位于主输入框时锁定）
+    const reconcileOtherFocus = () => {
+        if (!settings.enabled || !settings.imeGuard) {
+            iframeKeyboardOpen = false;
+            otherInputPending = false;
+            setRootFlag('stNsOtherFocus', false);
+            return false;
+        }
+        const ae = document.activeElement;
+        if (ae === textarea || (ae && ae.nodeType === 1 && ae.closest('#form_sheld, #send_form'))) {
+            iframeKeyboardOpen = false;
+            otherInputPending = false;
+            setRootFlag('stNsOtherFocus', false);
+            return false;
+        }
+        if (otherInputPending) {
+            setRootFlag('stNsOtherFocus', true);
+            return true;
+        }
+        if (isNonMainTextInput(ae) && isElementVisible(ae)) {
+            setRootFlag('stNsOtherFocus', true);
+            return true;
+        }
+        if (isVisibleNonMainIframe(ae)) {
+            const info = getIframeFocusedEditable(ae);
+            const kbOpen = isKeyboardCurrentlyOpen();
+            if (info.sameOrigin) {
+                const next = Boolean(info.isEditable && (kbOpen || iframeKeyboardOpen || otherInputPending));
+                if (!info.isEditable && !kbOpen) iframeKeyboardOpen = false;
+                setRootFlag('stNsOtherFocus', info.isEditable ? true : next);
+                return info.isEditable || next;
+            }
+            if (!kbOpen) {
+                iframeKeyboardOpen = false;
+            }
+            const next = Boolean(iframeKeyboardOpen || kbOpen);
+            setRootFlag('stNsOtherFocus', next);
+            return next;
+        }
+        iframeKeyboardOpen = false;
+        setRootFlag('stNsOtherFocus', false);
+        return false;
+    };
+
+    const scheduleFocusReconcile = () => {
+        if (focusReconcileRaf) return;
+        focusReconcileRaf = requestAnimationFrame(() => {
+            focusReconcileRaf = 0;
+            reconcileOtherFocus();
+        });
+    };
+
+    const releaseMainTextareaLock = () => {
+        document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
+        if (isComposing || textarea.style.minHeight) {
+            isComposing = false;
+            textarea.style.minHeight = '';
+        }
+    };
+
+    const commitDocHeight = (pxH) => {
+        if (!pxH || pxH === lastDocHeight) return;
+        lastDocHeight = pxH;
+        const doc = document.documentElement;
+        const nextDocH = `${pxH}px`;
+        if (doc.style.getPropertyValue('--doc-height') !== nextDocH) {
+            doc.style.setProperty('--doc-height', nextDocH);
+        }
+    };
+
+    // 每帧直接同步 --st-ns-vv-h 驱动 #sheld 高度，1:1 跟手跟随键盘升起与收起（零防抖延迟）
     const syncViewportMetrics = () => {
         docHeightRaf = 0;
         if (!settings.enabled || !settings.imeGuard) return;
 
-        updateOtherFocusFlag();
         const doc = document.documentElement;
+        const curW = window.innerWidth || 0;
+        const vv = window.visualViewport;
+        const currentH = Math.round(vv ? vv.height : window.innerHeight);
+        if (curW !== lastWidth) {
+            lastWidth = curW;
+            baselineHeight = currentH;
+        } else if (currentH > baselineHeight) {
+            baselineHeight = currentH;
+        } else if (currentH >= (window.innerHeight || currentH) - 16 && document.activeElement !== textarea && !isNonMainTextInput(document.activeElement) && !iframeKeyboardOpen) {
+            baselineHeight = currentH;
+        }
+
         const isMainFocused = document.activeElement === textarea;
         if (!isMainFocused) {
-            doc.style.removeProperty('--st-ns-textarea-max-h');
-            if (isComposing || textarea.style.minHeight) {
-                isComposing = false;
-                textarea.style.minHeight = '';
+            releaseMainTextareaLock();
+        }
+
+        const ae = document.activeElement;
+        if (isVisibleNonMainIframe(ae)) {
+            const info = getIframeFocusedEditable(ae);
+            if (info.sameOrigin) {
+                iframeKeyboardOpen = info.isEditable;
+            } else if (currentH < Math.max(baselineHeight, window.innerHeight || 0) - 24) {
+                iframeKeyboardOpen = true;
+            } else if (currentH >= Math.max(baselineHeight, window.innerHeight || 0) - 36) {
+                iframeKeyboardOpen = false;
+            }
+        } else if (currentH >= Math.max(baselineHeight, window.innerHeight || 0) - 36) {
+            iframeKeyboardOpen = false;
+        }
+        reconcileOtherFocus();
+
+        if (currentH > 0 && currentH !== lastVvHeight) {
+            const chatEl = isMainFocused ? document.getElementById('chat') : null;
+            const wasNearBottom = Boolean(
+                chatEl && (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 72,
+            );
+            lastVvHeight = currentH;
+            const nextVvH = `${currentH}px`;
+            if (doc.style.getPropertyValue('--st-ns-vv-h') !== nextVvH) {
+                doc.style.setProperty('--st-ns-vv-h', nextVvH);
+            }
+            if (wasNearBottom && chatEl) {
+                chatEl.scrollTop = chatEl.scrollHeight;
             }
         }
 
-        const vv = window.visualViewport;
-        const currentH = Math.round(vv ? vv.height : window.innerHeight);
-
-        // 键盘弹出过渡窗口内若高度变化剧烈，合并到下一帧统一更新，避免每帧触发全页重排
-        if (Math.abs(currentH - lastDocHeight) < 2 && !isMainFocused) return;
-        lastDocHeight = currentH;
-
-        const nextDocH = `${currentH}px`;
-        if (doc.style.getPropertyValue('--doc-height') !== nextDocH) {
-            doc.style.setProperty('--doc-height', nextDocH);
-        }
-
-        // 仅当焦点在酒馆主输入框时，才锁定最大高度避免 dvh 抖动；焦在外部时释放空间
-        if (isMainFocused) {
+        // 仅当焦点在酒馆主输入框时锁定最大高度避免 dvh 抖动
+        if (isMainFocused && currentH > 0) {
             const maxH = Math.max(84, Math.min(220, Math.round(currentH * 0.34)));
             const nextMaxH = `${maxH}px`;
             if (doc.style.getPropertyValue('--st-ns-textarea-max-h') !== nextMaxH) {
                 doc.style.setProperty('--st-ns-textarea-max-h', nextMaxH);
             }
         }
+
+        // --doc-height 供消息内图片等次级布局使用，键盘稳定后再更新，避免动画帧重算全页消息
+        clearTimeout(docHeightSettleTimer);
+        docHeightSettleTimer = window.setTimeout(() => {
+            commitDocHeight(lastVvHeight || currentH);
+        }, 140);
     };
 
     const scheduleViewportSync = () => {
@@ -657,33 +883,132 @@ function installImeGuard() {
         docHeightRaf = requestAnimationFrame(syncViewportMetrics);
     };
 
-    const onFocusIn = () => {
+    const onPointerDownCapture = (ev) => {
         if (!settings.enabled || !settings.imeGuard) return;
-        imeTransitionUntil = performance.now() + 450;
-        markImeAnimating(380);
+        const target = ev.target;
+        if (!(target instanceof Element)) return;
+
+        // 1. 点击主输入区/发送栏：立即恢复主输入框并取消其他输入锁定
+        if (isMainInputNode(target)) {
+            clearTimeout(otherInputPendingTimer);
+            otherInputPending = false;
+            iframeKeyboardOpen = false;
+            setRootFlag('stNsOtherFocus', false);
+            return;
+        }
+
+        // 2. 点击任何非主输入文本控件：在键盘弹起之前同步隐藏主输入框，彻底防止“先跳上去再消失”
+        const editableTarget = target.closest('input, textarea, [contenteditable]');
+        if (editableTarget && isNonMainTextInput(editableTarget)) {
+            iframeKeyboardOpen = false;
+            otherInputPending = true;
+            setRootFlag('stNsOtherFocus', true);
+            clearTimeout(otherInputPendingTimer);
+            otherInputPendingTimer = window.setTimeout(() => {
+                otherInputPending = false;
+                reconcileOtherFocus();
+            }, 320);
+            return;
+        }
+
+        // 3. 点击非输入区时仅清 pending 标志；真正点击（非滑动）后再释放卡住的 iframe/输入框焦点
+        if (!target.closest('label, iframe')) {
+            clearTimeout(otherInputPendingTimer);
+            otherInputPending = false;
+        }
+    };
+
+    const onClickCapture = (ev) => {
+        if (!settings.enabled || !settings.imeGuard) return;
+        const target = ev.target;
+        if (!(target instanceof Element)) return;
+        if (isMainInputNode(target)) {
+            iframeKeyboardOpen = false;
+            otherInputPending = false;
+            setRootFlag('stNsOtherFocus', false);
+            return;
+        }
+        if (target.closest('input, textarea, [contenteditable], label, iframe')) return;
+        clearTimeout(otherInputPendingTimer);
+        otherInputPending = false;
+        iframeKeyboardOpen = false;
+        const ae = document.activeElement;
+        if (ae && ae !== textarea && ae !== document.body && ae !== document.documentElement) {
+            if (ae.tagName === 'IFRAME') {
+                try {
+                    const doc = ae.contentDocument;
+                    if (doc?.activeElement && isNonMainTextInput(doc.activeElement)) {
+                        doc.activeElement.blur?.();
+                    }
+                } catch { /* ignore */ }
+                try { ae.blur?.(); } catch { /* ignore */ }
+            } else if (isNonMainTextInput(ae) && !ae.closest('#chat .mes')) {
+                try { ae.blur?.(); } catch { /* ignore */ }
+            }
+        }
+        setRootFlag('stNsOtherFocus', false);
+        scheduleFocusReconcile();
+    };
+
+    const onMainFocusIn = () => {
+        if (!settings.enabled || !settings.imeGuard) return;
+        clearTimeout(otherInputPendingTimer);
+        otherInputPending = false;
+        iframeKeyboardOpen = false;
+        setRootFlag('stNsOtherFocus', false);
+        markImeAnimating(300);
         scheduleViewportSync();
     };
 
-    const onFocusOut = () => {
+    const onMainFocusOut = () => {
         if (!settings.enabled || !settings.imeGuard) return;
-        imeTransitionUntil = performance.now() + 360;
-        markImeAnimating(360);
-        // 焦点离开主输入框时立即解锁高度与组词锁，防止切到编辑/HTML渲染页后仍占高
+        markImeAnimating(280);
         isComposing = false;
         textarea.style.minHeight = lockedMinHeight || '';
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
-        requestAnimationFrame(updateOtherFocusFlag);
+        scheduleFocusReconcile();
     };
 
-    const onDocFocusChange = () => {
+    const onDocFocusIn = (ev) => {
         if (!settings.enabled || !settings.imeGuard) return;
-        updateOtherFocusFlag();
-        if (document.activeElement !== textarea) {
-            document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
-            if (isComposing || textarea.style.minHeight) {
-                isComposing = false;
-                textarea.style.minHeight = '';
+        const target = ev.target;
+        if (isMainInputNode(target)) {
+            clearTimeout(otherInputPendingTimer);
+            otherInputPending = false;
+            iframeKeyboardOpen = false;
+            setRootFlag('stNsOtherFocus', false);
+            return;
+        }
+        if (isNonMainTextInput(target)) {
+            clearTimeout(otherInputPendingTimer);
+            otherInputPending = false;
+            iframeKeyboardOpen = false;
+            setRootFlag('stNsOtherFocus', true);
+            return;
+        }
+        if (isVisibleNonMainIframe(target)) {
+            clearTimeout(otherInputPendingTimer);
+            otherInputPending = false;
+            const info = getIframeFocusedEditable(target);
+            if (info.sameOrigin) {
+                iframeKeyboardOpen = info.isEditable;
+                setRootFlag('stNsOtherFocus', info.isEditable);
+            } else if (isKeyboardCurrentlyOpen()) {
+                iframeKeyboardOpen = true;
+                setRootFlag('stNsOtherFocus', true);
+            } else {
+                scheduleFocusReconcile();
             }
+            return;
+        }
+        scheduleFocusReconcile();
+    };
+
+    const onDocFocusOut = () => {
+        if (!settings.enabled || !settings.imeGuard) return;
+        scheduleFocusReconcile();
+        if (document.activeElement !== textarea) {
+            releaseMainTextareaLock();
         }
     };
 
@@ -708,7 +1033,6 @@ function installImeGuard() {
 
     // 打字状态标记：挂载在 <html> 上，零触发 document.body MutationObserver
     let typingTimer = 0;
-    let imeResizeTimer = 0;
     const onInput = () => {
         if (!settings.enabled || !settings.typingOpt) return;
         setRootFlag('stNsTyping', true);
@@ -718,52 +1042,90 @@ function installImeGuard() {
         }, 260);
     };
 
-    const onVisualViewportResize = () => {
+    const onVisualViewportChange = () => {
         if (!settings.enabled || !settings.imeGuard) return;
-        markImeAnimating(280);
-        // 键盘展开/收起过渡期间合并高频 resize，避免每帧修改 :root CSS 变量触发全页重排
-        clearTimeout(imeResizeTimer);
-        if (performance.now() < imeTransitionUntil) {
-            imeResizeTimer = window.setTimeout(scheduleViewportSync, 90);
-            return;
+        markImeAnimating(220);
+        // 若焦在 iframe 内且可视高度开始缩小，第 0 帧立刻同步隐藏主输入框，绝不拖延到滑上来再消失
+        const vv = window.visualViewport;
+        const curH = Math.round(vv ? vv.height : (window.innerHeight || 0));
+        const refH = Math.max(baselineHeight, window.innerHeight || 0);
+        if (curH > 0 && refH > 0 && curH < refH - 20 && isVisibleNonMainIframe(document.activeElement)) {
+            iframeKeyboardOpen = true;
+            setRootFlag('stNsOtherFocus', true);
+        } else if (curH >= refH - 36) {
+            iframeKeyboardOpen = false;
+            reconcileOtherFocus();
         }
-        imeResizeTimer = window.setTimeout(scheduleViewportSync, 48);
+        // 零 setTimeout 防抖：直接在下一动画帧同步视口高度，达到原生级 1:1 跟手响应
+        scheduleViewportSync();
     };
 
-    textarea.addEventListener('focusin', onFocusIn, { passive: true });
-    textarea.addEventListener('focusout', onFocusOut, { passive: true });
+    const onWindowBlur = () => {
+        if (!settings.enabled || !settings.imeGuard) return;
+        const ae = document.activeElement;
+        if (isVisibleNonMainIframe(ae)) {
+            const info = getIframeFocusedEditable(ae);
+            if (info.sameOrigin && info.isEditable) {
+                iframeKeyboardOpen = true;
+                setRootFlag('stNsOtherFocus', true);
+            }
+        }
+    };
+
+    document.addEventListener('pointerdown', onPointerDownCapture, { capture: true, passive: true });
+    document.addEventListener('click', onClickCapture, { capture: true, passive: true });
+    textarea.addEventListener('focusin', onMainFocusIn, { passive: true });
+    textarea.addEventListener('focusout', onMainFocusOut, { passive: true });
     textarea.addEventListener('compositionstart', onCompositionStart, { passive: true });
     textarea.addEventListener('compositionend', onCompositionEnd, { passive: true });
     textarea.addEventListener('input', onInput, { passive: true });
-    document.addEventListener('focusin', onDocFocusChange, { passive: true });
-    document.addEventListener('focusout', onDocFocusChange, { passive: true });
+    document.addEventListener('focusin', onDocFocusIn, { capture: true, passive: true });
+    document.addEventListener('focusout', onDocFocusOut, { capture: true, passive: true });
+    window.addEventListener('focus', scheduleFocusReconcile, { passive: true });
+    window.addEventListener('blur', onWindowBlur, { passive: true });
 
     if (window.visualViewport) {
-        window.visualViewport.addEventListener('resize', onVisualViewportResize, { passive: true });
+        window.visualViewport.addEventListener('resize', onVisualViewportChange, { passive: true });
+        window.visualViewport.addEventListener('scroll', onVisualViewportChange, { passive: true });
     }
-    window.addEventListener('resize', onVisualViewportResize, { passive: true });
+    window.addEventListener('resize', onVisualViewportChange, { passive: true });
 
     // 初始化一次稳定高度变量
     scheduleViewportSync();
 
     return () => {
-        textarea.removeEventListener('focusin', onFocusIn);
-        textarea.removeEventListener('focusout', onFocusOut);
+        removeHtmlFixedPosGuard();
+        eventSource.removeListener('message_iframe_render_ended', onIframeRendered);
+        eventSource.removeListener(event_types.APP_READY, onIframeRendered);
+        while (iframeCleanups.length) {
+            const fn = iframeCleanups.pop();
+            try { fn?.(); } catch { /* ignore */ }
+        }
+        document.removeEventListener('pointerdown', onPointerDownCapture, { capture: true });
+        document.removeEventListener('click', onClickCapture, { capture: true });
+        textarea.removeEventListener('focusin', onMainFocusIn);
+        textarea.removeEventListener('focusout', onMainFocusOut);
         textarea.removeEventListener('compositionstart', onCompositionStart);
         textarea.removeEventListener('compositionend', onCompositionEnd);
         textarea.removeEventListener('input', onInput);
-        document.removeEventListener('focusin', onDocFocusChange);
-        document.removeEventListener('focusout', onDocFocusChange);
+        document.removeEventListener('focusin', onDocFocusIn, { capture: true });
+        document.removeEventListener('focusout', onDocFocusOut, { capture: true });
+        window.removeEventListener('focus', scheduleFocusReconcile);
+        window.removeEventListener('blur', onWindowBlur);
         if (window.visualViewport) {
-            window.visualViewport.removeEventListener('resize', onVisualViewportResize);
+            window.visualViewport.removeEventListener('resize', onVisualViewportChange);
+            window.visualViewport.removeEventListener('scroll', onVisualViewportChange);
         }
-        window.removeEventListener('resize', onVisualViewportResize);
+        window.removeEventListener('resize', onVisualViewportChange);
         if (docHeightRaf) cancelAnimationFrame(docHeightRaf);
+        if (focusReconcileRaf) cancelAnimationFrame(focusReconcileRaf);
         clearTimeout(typingTimer);
-        clearTimeout(imeResizeTimer);
         clearTimeout(imeAnimTimer);
+        clearTimeout(docHeightSettleTimer);
+        clearTimeout(otherInputPendingTimer);
         setRootFlag('stNsImeAnim', false);
         setRootFlag('stNsOtherFocus', false);
+        document.documentElement.style.removeProperty('--st-ns-vv-h');
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
         textarea.style.minHeight = '';
     };

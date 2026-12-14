@@ -64,6 +64,24 @@ html[data-st-ns-ime="1"] #bg1 {
 /* 键盘弹起/收起过渡期间，把移动端聊天区暗色遮罩从会随键盘缩放的 #chat 移到纹丝不动的 body::before (100lvh)，
    彻底消除键盘收起瞬间 #chat 重绘滞后导致底下高亮 #bg1 露出的割裂感 */
 @media screen and (max-width: 1000px) {
+    /* 抵消 SillyTavern 原生 browser-fixes.js 在移动端 resize 时将 <html> 临时设为 position: fixed 导致的跳帧重排 */
+    html[data-st-ns-ime="1"] {
+        position: static !important;
+    }
+
+    /* 移动端使用实时 visualViewport 高度精确驱动 #sheld，彻底消除 100dvh 与主题 transition 导致的升降拖沓感 */
+    html[data-st-ns-ime="1"] #sheld {
+        height: calc(var(--st-ns-vv-h, 100dvh) - var(--topBarBlockSize) - 1px) !important;
+        max-height: calc(var(--st-ns-vv-h, 100dvh) - var(--topBarBlockSize) - 1px) !important;
+        transition: none !important;
+    }
+
+    html[data-st-ns-ime="1"] #chat,
+    html[data-st-ns-ime="1"] #form_sheld,
+    html[data-st-ns-ime="1"] #send_form {
+        transition: none !important;
+    }
+
     html[data-st-ns-ime="1"][data-st-ns-ime-anim="1"] body::before {
         content: "";
         position: fixed;
@@ -81,7 +99,7 @@ html[data-st-ns-ime="1"] #bg1 {
         background-color: transparent !important;
     }
 
-    /* 编辑楼层（正文或思考区）或焦点在消息区/酒馆助手 HTML 渲染页 iframe 内时，自动收起底部主发送框 #form_sheld，释放更多可视空间 */
+    /* 编辑楼层（正文或思考区）或焦点在任意非主输入框/HTML 渲染页 iframe 内时，在键盘动画前零延迟收起底部主发送框 #form_sheld */
     html[data-st-ns-ime="1"] #sheld:has(#chat .edit_textarea, #chat .reasoning_edit_textarea) #form_sheld,
     html[data-st-ns-ime="1"][data-st-ns-other-focus="1"] #form_sheld {
         display: none !important;
