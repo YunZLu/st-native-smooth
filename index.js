@@ -818,7 +818,13 @@ function getRenderedHomePage(userHandle = 'default-user') {
         return existingCache;
     }
 
-    let html = cachedRawIndexHtml;
+    // 第 0ms 在首屏 HTML 直接将 viewport 的 interactive-widget 设为 resizes-visual，确保移动端浏览器从首次解析起即启用分离模式
+    let html = cachedRawIndexHtml.replace(
+        /<meta\s+name=["']viewport["'][^>]*>/i,
+        (tag) => (/interactive-widget=/i.test(tag)
+            ? tag.replace(/interactive-widget=[^"'\s,>]+/gi, 'interactive-widget=resizes-visual')
+            : tag.replace(/content=(["'])([^"']*)\1/i, (_m, q, c) => `content=${q}${c}, interactive-widget=resizes-visual${q}`)),
+    );
     let injectedCss = false;
     let headInject = '';
 
