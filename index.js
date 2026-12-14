@@ -10916,36 +10916,18 @@ function init() {
                 }
             }, 500);
         }
-        // 同步检测数据库插件 (shujuku) 是否隐藏了桌面宠物，供下次开屏 0ms 预隐藏并释放临时遮罩
-        const syncAcuDeskPetState = () => {
-            try {
-                let petDisabled = null;
-                if (typeof globalThis.AutoCardUpdaterAPI?.features?.get === 'function') {
-                    const f = globalThis.AutoCardUpdaterAPI.features.get();
-                    if (typeof f?.desktopPetEnabled === 'boolean') petDisabled = !f.desktopPetEnabled;
-                }
-                if (petDisabled === null) {
-                    const petEl = document.querySelector('.acu-desk-pet-layer');
-                    if (petEl) {
-                        const cs = getComputedStyle(petEl);
-                        petDisabled = petEl.childElementCount === 0 || cs.display === 'none' || cs.visibility === 'hidden';
-                    }
-                }
-                if (petDisabled !== null) {
-                    localStorage.setItem(HIDE_ACU_PET_LS_KEY, petDisabled ? '1' : '0');
-                    if (!petDisabled) {
-                        delete document.documentElement.dataset.stNsHideAcuPet;
-                    } else {
-                        document.documentElement.dataset.stNsHideAcuPet = '1';
-                    }
-                }
-            } catch { /* ignore */ }
+        // 清理旧版误隐藏 .acu-desk-pet-layer 的缓存标记：该层同时承载数据库插件 (shujuku) 的 NoticeBubble 通知气泡，不可整层隐藏
+        try {
+            delete document.documentElement.dataset.stNsHideAcuPet;
+            localStorage.removeItem(HIDE_ACU_PET_LS_KEY);
+        } catch { /* ignore */ }
+        const syncQraBootState = () => {
             try {
                 localStorage.setItem(QRA_ENABLED_LS_KEY, document.body.classList.contains('qra-enabled') ? '1' : '0');
             } catch { /* ignore */ }
         };
-        eventSource.once(event_types.APP_READY, () => setTimeout(syncAcuDeskPetState, 6000));
-        setTimeout(syncAcuDeskPetState, 18000);
+        eventSource.once(event_types.APP_READY, () => setTimeout(syncQraBootState, 6000));
+        setTimeout(syncQraBootState, 18000);
     };
 
     if (typeof requestIdleCallback === 'function') {
