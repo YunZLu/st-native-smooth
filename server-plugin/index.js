@@ -1462,7 +1462,7 @@ async function readChatHeadAndTailRawJson(chatFilePath, tailCount = 6) {
 /**
  * 列表类接口内存缓存中间件（按用户隔离，只读子路径白名单不误删缓存 + 可选目录 mtime 校验）
  */
-function createListCacheMiddleware({ targetPath, readOnlyPaths, invalidatePrefix, cacheMap, hitKey, missKey, getDirMtime, transformPayload }) {
+function createListCacheMiddleware({ targetPath, readOnlyPaths, invalidatePrefix, cacheMap, hitKey, missKey, getDirMtime, transformPayload, shouldBypass }) {
     const readOnlySet = new Set(readOnlyPaths || [targetPath]);
     return function listCacheMiddleware(req, res, next) {
         if (req.method !== 'POST') return next();
@@ -1477,6 +1477,9 @@ function createListCacheMiddleware({ targetPath, readOnlyPaths, invalidatePrefix
             return next();
         }
         if (urlPath !== targetPath) {
+            return next();
+        }
+        if (typeof shouldBypass === 'function' && shouldBypass(req)) {
             return next();
         }
 
@@ -1612,6 +1615,34 @@ const backgroundsFoldersCacheMiddleware = createListCacheMiddleware({
     getDirMtime: (req) => getSafeDirMtime(req.user?.directories?.backgrounds),
 });
 
+function toShallowCharacterCard(c) {
+    if (!c || typeof c !== 'object') return c;
+    return {
+        shallow: true,
+        name: c.name,
+        avatar: c.avatar,
+        chat: c.chat,
+        fav: c.fav,
+        date_added: c.date_added,
+        create_date: c.create_date,
+        date_last_chat: c.date_last_chat,
+        chat_size: c.chat_size,
+        data_size: c.data_size,
+        tags: c.tags,
+        data: {
+            name: c.data?.name ?? '',
+            character_version: c.data?.character_version ?? '',
+            creator: c.data?.creator ?? '',
+            creator_notes: c.data?.creator_notes ?? '',
+            tags: Array.isArray(c.data?.tags) ? c.data.tags : [],
+            extensions: {
+                fav: c.data?.extensions?.fav ?? false,
+                world: c.data?.extensions?.world ?? '',
+            },
+        },
+    };
+}
+
 const charactersCacheMiddleware = createListCacheMiddleware({
     targetPath: '/api/characters/all',
     readOnlyPaths: ['/api/characters/all', '/api/characters/get', '/api/characters/chats'],
@@ -1620,6 +1651,8 @@ const charactersCacheMiddleware = createListCacheMiddleware({
     hitKey: 'charCacheHits',
     missKey: 'charCacheMisses',
     getDirMtime: (req) => getSafeDirMtime(req.user?.directories?.characters),
+    shouldBypass: (req) => req.body?.shallow === false || req.body?.full === true,
+    transformPayload: (_req, body) => (Array.isArray(body) ? body.map(toShallowCharacterCard) : body),
 });
 
 const groupsCacheMiddleware = createListCacheMiddleware({
