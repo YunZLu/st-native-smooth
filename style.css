@@ -900,6 +900,28 @@ body.qra-enabled #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-or
     color: var(--SmartThemeQuoteColor, #9ad6cf);
 }
 
+.st-ns-bg-subtab-clear {
+    margin-left: auto;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    cursor: pointer;
+    border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor, #e8e8e4) 16%, transparent);
+    background: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 4%, transparent);
+    color: var(--SmartThemeBodyColor, #e8e8e4);
+    opacity: 0.85;
+}
+
+#Backgrounds[data-st-ns-bg-tab="native"] .st-ns-bg-subtab-clear {
+    display: none;
+}
+
+#Backgrounds .bg_example[data-st-ns-bg-selected="1"] {
+    outline: 2px solid var(--SmartThemeQuoteColor, #9ad6cf) !important;
+    outline-offset: -2px;
+    box-shadow: 0 0 8px color-mix(in srgb, var(--SmartThemeQuoteColor, #9ad6cf) 35%, transparent);
+}
+
 #Backgrounds[data-st-ns-bg-tab="native"] .bg_example[bgfile$=".mp4" i],
 #Backgrounds[data-st-ns-bg-tab="native"] .bg_example[bgfile$=".webm" i] {
     display: none !important;

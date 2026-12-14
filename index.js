@@ -198,6 +198,10 @@ const DEFAULT_SETTINGS = {
     autoRestoreLastChat: true,
     bgAnimatedDefer: true,
     deferredAnimatedBgUrl: '',
+    nativeBgFile: '',
+    nativeBgUrl: '',
+    companionBgFile: '',
+    companionBgUrl: '',
     mp4BgEnabled: true,
     mp4BgSound: true,
     mp4BgVolume: 0.5,
@@ -684,6 +688,28 @@ function installImeGuard() {
         clearTimeout(otherInputPendingTimer);
         otherInputPending = false;
     };
+    const isElementVisible = (el) => Boolean(el && el.nodeType === 1 && el.isConnected && el.getClientRects().length > 0);
+
+    const isMainInputNode = (el) => Boolean(
+        el && (el === textarea || (el.nodeType === 1 && el.ownerDocument === document && el.closest('#form_sheld, #send_form'))),
+    );
+
+    const isNonMainTextInput = (el) => {
+        if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+        if (isMainInputNode(el)) return false;
+        if (el.tagName === 'TEXTAREA') return true;
+        if (el.tagName === 'INPUT') {
+            const type = String(el.getAttribute('type') || 'text').toLowerCase();
+            return !NON_TEXT_INPUT_TYPES.has(type);
+        }
+        if (el.isContentEditable) return true;
+        return false;
+    };
+
+    const isVisibleNonMainIframe = (el) => Boolean(
+        el && el.nodeType === 1 && el.tagName === 'IFRAME' && isElementVisible(el) && !el.closest('#form_sheld, #send_form'),
+    );
+
     const boundIframeDocs = new WeakSet();
     const iframeCleanups = [];
 
@@ -789,28 +815,6 @@ function installImeGuard() {
             setRootFlag('stNsImeAnim', false);
         }, durationMs);
     };
-
-    const isElementVisible = (el) => Boolean(el && el.nodeType === 1 && el.isConnected && el.getClientRects().length > 0);
-
-    const isMainInputNode = (el) => Boolean(
-        el && (el === textarea || (el.nodeType === 1 && el.ownerDocument === document && el.closest('#form_sheld, #send_form'))),
-    );
-
-    const isNonMainTextInput = (el) => {
-        if (!el || el.nodeType !== 1 || !el.isConnected) return false;
-        if (isMainInputNode(el)) return false;
-        if (el.tagName === 'TEXTAREA') return true;
-        if (el.tagName === 'INPUT') {
-            const type = String(el.getAttribute('type') || 'text').toLowerCase();
-            return !NON_TEXT_INPUT_TYPES.has(type);
-        }
-        if (el.isContentEditable) return true;
-        return false;
-    };
-
-    const isVisibleNonMainIframe = (el) => Boolean(
-        el && el.nodeType === 1 && el.tagName === 'IFRAME' && isElementVisible(el) && !el.closest('#form_sheld, #send_form'),
-    );
 
     const isKeyboardCurrentlyOpen = () => {
         const vv = window.visualViewport;
@@ -4537,6 +4541,7 @@ function activateOptimizers() {
     if (!settings.enabled) {
         delete document.documentElement.dataset.stNsBootPreview;
         document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((n) => n.remove());
+        globalThis.__stNsRestoreNativeBg?.();
         return;
     }
 
@@ -7378,6 +7383,85 @@ function installAnimatedBgOptimizer() {
             video.src = videoUrl;
         }
 
+        // 伴侣单视频模式（非播放列表）：同样严格绑定静止帧路径、文件名与时间节点，刷新时以静止帧记录为准
+        if (!playlistMode && videoUrl) {
+            const compKey = normalizeBgKey(videoUrl);
+            const compName = (() => {
+                try { return decodeURIComponent(String(videoUrl).split('?')[0].split('/').pop() || ''); } catch { return ''; }
+            })();
+            let compSavedTime = getSavedProgressForPath(compKey);
+            try {
+                const rawMeta = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
+                if (rawMeta) {
+                    const meta = JSON.parse(rawMeta);
+                    if (meta?.path === compKey && Number.isFinite(meta.time) && meta.time >= 0) {
+                        compSavedTime = meta.time;
+                    }
+                }
+            } catch { /* ignore */ }
+
+            let compRestored = !(compSavedTime > 1);
+            let compLastPersistAt = 0;
+            const captureCompanionPoster = () => {
+                if (!video.isConnected || video.readyState < 2 || getActivePlaylistMode() !== 'none') return;
+                const t = Math.max(0, Math.floor(video.currentTime || 0));
+                const frame = grabFrameFromVideoElement(video, 480, false);
+                if (!frame) return;
+                try {
+                    localStorage.setItem(VIDEO_RESUME_POSTER_META_LS_KEY, JSON.stringify({
+                        mode: 'companion',
+                        path: compKey,
+                        name: compName,
+                        time: t,
+                        updatedAt: Date.now(),
+                    }));
+                    localStorage.setItem(VIDEO_RESUME_PATH_LS_KEY, compKey);
+                    if (compName) localStorage.setItem(VIDEO_RESUME_NAME_LS_KEY, compName);
+                    localStorage.setItem(VIDEO_RESUME_TIME_LS_KEY, String(t));
+                    if (frame.length <= 240 * 1024) {
+                        localStorage.setItem(PLAYLIST_POSTER_LS_KEY, frame);
+                        localStorage.setItem(PLAYLIST_POSTER_PATH_LS_KEY, compKey);
+                    }
+                } catch { /* ignore */ }
+                setSavedProgressForPath(compKey, t, true);
+                savePoster(compKey, frame).catch(() => {});
+            };
+
+            video.onloadedmetadata = () => {
+                if (!compRestored && compSavedTime > 1 && Number.isFinite(video.duration) && compSavedTime < video.duration - 1) {
+                    try { video.currentTime = compSavedTime; } catch { /* ignore */ }
+                }
+                compRestored = true;
+            };
+            video.ontimeupdate = () => {
+                if (!compRestored || !Number.isFinite(video.duration) || video.duration <= 0) return;
+                const now = Date.now();
+                if (now - compLastPersistAt < 2500) return;
+                compLastPersistAt = now;
+                const t = Math.max(0, Math.floor(video.currentTime || 0));
+                setSavedProgressForPath(compKey, t, false);
+                try {
+                    localStorage.setItem(VIDEO_RESUME_PATH_LS_KEY, compKey);
+                    localStorage.setItem(VIDEO_RESUME_TIME_LS_KEY, String(t));
+                } catch { /* ignore */ }
+            };
+            video.onloadeddata = () => {
+                window.setTimeout(captureCompanionPoster, 900);
+            };
+            globalThis.__stNsActiveBeaconVideo = {
+                mode: 'companion',
+                path: compKey,
+                sid: '',
+                posterKey: compKey,
+                getTime: () => (video && Number.isFinite(video.currentTime) ? video.currentTime : 0),
+                captureOnHide: captureCompanionPoster,
+            };
+        } else if (!playlistMode) {
+            video.onloadedmetadata = null;
+            video.ontimeupdate = null;
+            video.onloadeddata = null;
+        }
+
         const finalizeSwap = () => {
             video.style.opacity = '';
             video.style.zIndex = '';
@@ -7540,14 +7624,107 @@ function installAnimatedBgOptimizer() {
         window.setTimeout(trySwitch, 600);
     };
 
+    const getFallbackNativeBgCss = () => {
+        if (settings.nativeBgUrl && !isVideoBgUrl(extractBgUrl(settings.nativeBgUrl))) {
+            return settings.nativeBgUrl;
+        }
+        const cur = background_settings?.url || '';
+        const curUrl = extractBgUrl(cur);
+        if (cur && curUrl && !isVideoBgUrl(curUrl) && !isPosterUrl(curUrl)) {
+            return cur;
+        }
+        const firstNativeCard = document.querySelector('#Backgrounds .bg_example:not([bgfile$=".mp4" i]):not([bgfile$=".webm" i])');
+        const bgfile = firstNativeCard?.getAttribute('bgfile');
+        if (bgfile) {
+            const isCustom = firstNativeCard.getAttribute('custom') === 'true';
+            return isCustom ? `url("${bgfile}")` : `url("backgrounds/${encodeURIComponent(bgfile)}")`;
+        }
+        return '';
+    };
+
+    const resolveCompanionVideoUrl = () => {
+        if (!settings.enabled || !settings.mp4BgEnabled) return '';
+        const raw = extractBgUrl(settings.companionBgUrl || '');
+        if (raw && isVideoBgUrl(raw)) return raw;
+        const curRaw = extractBgUrl(background_settings?.url || '');
+        if (curRaw && isVideoBgUrl(curRaw) && !settings.nativeBgUrl) return curRaw;
+        return '';
+    };
+
+    // 将页面背景彻底还原为酒馆选择的非伴侣原生背景（关闭总开关或无伴侣背景时调用）
+    const restoreToNativeBg = () => {
+        smbRunId++;
+        clearPlaybackTimers();
+        pendingNextPlaylistItem = null;
+        activeCacheTarget = null;
+        activeCacheProgress = 0;
+        smbVideos = [];
+        smbFailedPaths.clear();
+        currentPlayingItem = null;
+        syncBootLock(false);
+        deferredToken++;
+        activeWebpUrl = '';
+        unmountVideoPlayer();
+        bg1.style.backgroundColor = '';
+        const nativeCss = getFallbackNativeBgCss();
+        if (nativeCss) {
+            if (background_settings && background_settings.url !== nativeCss) {
+                background_settings.url = nativeCss;
+            }
+            isSelfMutating = true;
+            bg1.style.backgroundImage = nativeCss;
+            window.setTimeout(() => { isSelfMutating = false; }, 0);
+        } else {
+            isSelfMutating = true;
+            bg1.style.backgroundImage = '';
+            window.setTimeout(() => { isSelfMutating = false; }, 0);
+        }
+        globalThis.__stNsPlayerBar?.refresh?.();
+    };
+    globalThis.__stNsRestoreNativeBg = restoreToNativeBg;
+    globalThis.__stNsApplyCompanionOrNativeBg = () => {
+        if (!settings.enabled) {
+            restoreToNativeBg();
+            return;
+        }
+        if (getActivePlaylistMode() !== 'none' && !playlistFallbackActive) return;
+        const compUrl = resolveCompanionVideoUrl();
+        if (compUrl) {
+            mountVideoPlayer(compUrl, { companionMode: true });
+            return;
+        }
+        restoreToNativeBg();
+    };
+
+    // 若之前尚未记录原生背景，启动时从非视频的 background_settings.url 捕获一次
+    if (!settings.nativeBgUrl && background_settings?.url) {
+        const initRaw = extractBgUrl(background_settings.url);
+        if (initRaw && !isVideoBgUrl(initRaw) && !isPosterUrl(initRaw)) {
+            settings.nativeBgUrl = background_settings.url;
+        }
+    }
+
     const handleBg1Mutation = async () => {
-        if (isSelfMutating || !settings.enabled) return;
+        if (isSelfMutating) return;
+        if (!settings.enabled) {
+            unmountVideoPlayer();
+            return;
+        }
         if (getActivePlaylistMode() !== 'none' && !playlistFallbackActive) {
             deferredToken++;
             activeWebpUrl = '';
             // 仅当还没有播起文件夹视频时贴文件夹视频的静止帧，绝不显示酒馆原生视频静止帧
             if (!document.getElementById('st_ns_bg_video')) {
                 applyPlaylistPosterToBg1();
+            }
+            return;
+        }
+        // 播放列表关闭后：优先降级到伴侣页签选中的视频
+        const compUrl = resolveCompanionVideoUrl();
+        if (compUrl) {
+            if (activeWebpUrl !== compUrl || !document.getElementById('st_ns_bg_video')) {
+                activeWebpUrl = compUrl;
+                mountVideoPlayer(compUrl, { companionMode: true });
             }
             return;
         }
@@ -7997,16 +8174,13 @@ function installAnimatedBgOptimizer() {
         let hasCapturedCurrentPoster = false;
         const currentPosterResumeKey = `playlist::${mode}::${item.path}`;
         let savedTime = getSavedProgressForPath(item.path);
-        // 若当前已保存的海报帧绑定了明确的时间戳，且与独立进度相差 >3s（例如意外闪退未抓到最后帧），
-        // 优先对齐到海报绑定时间，保证首屏静止帧与续播第一帧画面无缝衔接
+        // 刷新恢复时严格以静止帧记录的绑定路径和时间节点为准，确保静止帧画面与播放文件/进度 100% 一致
         try {
             const rawMeta = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
             if (rawMeta) {
                 const meta = JSON.parse(rawMeta);
                 if (meta?.path === item.path && Number.isFinite(meta.time) && meta.time >= 0) {
-                    if (Math.abs(savedTime - meta.time) > 3) {
-                        savedTime = meta.time;
-                    }
+                    savedTime = meta.time;
                 }
             }
         } catch { /* ignore */ }
@@ -8268,7 +8442,9 @@ function installAnimatedBgOptimizer() {
                 : (vEl && Number.isFinite(vEl.currentTime) ? Math.max(0, Math.floor(vEl.currentTime)) : 0);
             try {
                 localStorage.setItem(VIDEO_RESUME_POSTER_META_LS_KEY, JSON.stringify({
+                    mode: 'playlist',
                     path: item.path,
+                    name: item.name || '',
                     time: frameTime,
                     updatedAt: Date.now(),
                 }));
@@ -9018,16 +9194,8 @@ function installAnimatedBgOptimizer() {
         setSmbStatus('已停止');
         deferredToken++;
         activeWebpUrl = '';
-        unmountVideoPlayer();
-        bg1.style.backgroundColor = '';
-        if (background_settings?.url) {
-            isSelfMutating = true;
-            bg1.style.backgroundImage = background_settings.url;
-            window.setTimeout(() => {
-                isSelfMutating = false;
-                handleBg1Mutation();
-            }, 0);
-        }
+        // 播放列表关闭后：按优先级降级到酒馆伴侣视频，若无伴侣视频则降级到酒馆原生背景
+        globalThis.__stNsApplyCompanionOrNativeBg?.();
         globalThis.__stNsPlayerBar?.refresh?.();
     };
 
@@ -9055,7 +9223,17 @@ function installAnimatedBgOptimizer() {
             }
             smbConsecutiveErrors = 0;
             smbIndex = -1;
-            const resumeTarget = startTargetPath || (manual ? '' : (settings.videoResumePath || ''));
+            let posterResumePath = '';
+            if (!startTargetPath && !manual) {
+                try {
+                    const rawMeta = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
+                    if (rawMeta) {
+                        const meta = JSON.parse(rawMeta);
+                        if (meta?.mode === 'playlist' && meta.path) posterResumePath = meta.path;
+                    }
+                } catch { /* ignore */ }
+            }
+            const resumeTarget = startTargetPath || (manual ? '' : (posterResumePath || settings.videoResumePath || ''));
             await playPlaylistLoop(runId, 1, resumeTarget);
             return;
         }
@@ -10162,6 +10340,24 @@ function installNativeBgCompanionTabs() {
         if (thumbQueue.length > 0) drainThumbQueue();
     };
 
+    const syncDualBgSelection = () => {
+        const bgRoot = document.getElementById('Backgrounds');
+        if (!bgRoot) return;
+        const cards = bgRoot.querySelectorAll('.bg_example');
+        for (const card of cards) {
+            const bgfile = card.getAttribute('bgfile') || '';
+            const isComp = /\.(mp4|webm)$/i.test(bgfile);
+            const selected = isComp
+                ? (settings.companionBgFile && bgfile === settings.companionBgFile)
+                : (settings.nativeBgFile && bgfile === settings.nativeBgFile);
+            if (selected) {
+                card.dataset.stNsBgSelected = '1';
+            } else {
+                delete card.dataset.stNsBgSelected;
+            }
+        }
+    };
+
     const ensureSubtabs = () => {
         const bgRoot = document.getElementById('Backgrounds');
         const bgGlobalTab = document.getElementById('bg_global_tab');
@@ -10169,7 +10365,10 @@ function installNativeBgCompanionTabs() {
         if (!bgRoot.dataset.stNsBgTab) {
             bgRoot.dataset.stNsBgTab = 'native';
         }
-        if (document.getElementById('st_ns_bg_subtabs')) return;
+        if (document.getElementById('st_ns_bg_subtabs')) {
+            syncDualBgSelection();
+            return;
+        }
 
         const bar = document.createElement('div');
         bar.id = 'st_ns_bg_subtabs';
@@ -10177,10 +10376,20 @@ function installNativeBgCompanionTabs() {
         bar.innerHTML = `
             <button type="button" class="st-ns-bg-subtab-btn is-active" data-st-ns-bg-subtab="native">原生</button>
             <button type="button" class="st-ns-bg-subtab-btn" data-st-ns-bg-subtab="companion">伴侣</button>
+            <button type="button" class="st-ns-bg-subtab-clear" id="st_ns_bg_clear_companion" title="取消伴侣视频选择，降级回酒馆原生背景">清除伴侣背景</button>
         `;
         bgGlobalTab.insertAdjacentElement('afterbegin', bar);
 
         bar.addEventListener('click', (e) => {
+            if (e.target?.closest?.('#st_ns_bg_clear_companion')) {
+                settings.companionBgFile = '';
+                settings.companionBgUrl = '';
+                saveSettingsDebounced();
+                syncDualBgSelection();
+                globalThis.__stNsApplyCompanionOrNativeBg?.();
+                if (typeof toastr !== 'undefined') toastr.info('已清除伴侣背景，使用酒馆原生背景');
+                return;
+            }
             const btn = e.target?.closest?.('.st-ns-bg-subtab-btn');
             if (!btn) return;
             const mode = btn.getAttribute('data-st-ns-bg-subtab') || 'native';
@@ -10191,7 +10400,9 @@ function installNativeBgCompanionTabs() {
             if (mode === 'companion') {
                 hydrateVideoThumbnails();
             }
+            syncDualBgSelection();
         });
+        syncDualBgSelection();
     };
 
     ensureSubtabs();
@@ -10205,12 +10416,42 @@ function installNativeBgCompanionTabs() {
     });
     if (bgMenu) obs.observe(bgMenu, { childList: true });
     if (bgCustom) obs.observe(bgCustom, { childList: true });
-    document.getElementById('Backgrounds')?.addEventListener('click', () => {
+    document.getElementById('Backgrounds')?.addEventListener('click', (e) => {
         ensureSubtabs();
+        const card = e.target?.closest?.('.bg_example');
+        if (card) {
+            const bgfile = card.getAttribute('bgfile') || '';
+            const isCustom = card.getAttribute('custom') === 'true';
+            const cssUrl = isCustom ? `url("${bgfile}")` : `url("backgrounds/${encodeURIComponent(bgfile)}")`;
+            const isComp = /\.(mp4|webm)$/i.test(bgfile);
+            if (isComp) {
+                settings.companionBgFile = bgfile;
+                settings.companionBgUrl = cssUrl;
+                saveSettingsDebounced();
+                // 保持酒馆原生 background_settings 不被伴侣视频覆盖
+                if (settings.nativeBgUrl && background_settings) {
+                    window.setTimeout(() => {
+                        background_settings.url = settings.nativeBgUrl;
+                        globalThis.__stNsApplyCompanionOrNativeBg?.();
+                    }, 30);
+                } else {
+                    window.setTimeout(() => globalThis.__stNsApplyCompanionOrNativeBg?.(), 30);
+                }
+            } else {
+                settings.nativeBgFile = bgfile;
+                settings.nativeBgUrl = cssUrl;
+                saveSettingsDebounced();
+                // 选择原生背景时不取消伴侣页签的勾选；若伴侣/播放列表当前正在接管，保持优先级
+                if (settings.enabled && (settings.videoSourceMode !== 'none' || (settings.mp4BgEnabled && settings.companionBgUrl))) {
+                    window.setTimeout(() => globalThis.__stNsApplyCompanionOrNativeBg?.(), 30);
+                }
+            }
+            window.setTimeout(syncDualBgSelection, 0);
+        }
         if (document.getElementById('Backgrounds')?.dataset?.stNsBgTab === 'companion') {
             hydrateVideoThumbnails();
         }
-    }, { passive: true });
+    }, { capture: true, passive: true });
 }
 
 function init() {
@@ -10259,12 +10500,30 @@ function init() {
     };
 
     const boot = () => {
-        activateOptimizers();
-        installStreamResumeClient(() => settings, { deferNetworkUntilAppReady: true });
+        try {
+            activateOptimizers();
+        } catch (err) {
+            console.error('[st-native-smooth] activateOptimizers error', err);
+        }
+        try {
+            installStreamResumeClient(() => settings, { deferNetworkUntilAppReady: true });
+        } catch (err) {
+            console.error('[st-native-smooth] installStreamResumeClient error', err);
+        }
         if (globalThis.__stNsAppReadyFired) {
             window.setTimeout(runDeferredBoot, 0);
         } else {
             eventSource.once(event_types.APP_READY, () => window.setTimeout(runDeferredBoot, 0));
+            const ensureDeferredBootTimer = window.setInterval(() => {
+                if (deferredBootDone) {
+                    clearInterval(ensureDeferredBootTimer);
+                    return;
+                }
+                if (globalThis.__stNsAppReadyFired || !document.getElementById('loader') || getComputedStyle(document.getElementById('loader')).display === 'none') {
+                    clearInterval(ensureDeferredBootTimer);
+                    runDeferredBoot();
+                }
+            }, 500);
         }
         // 同步检测数据库插件 (shujuku) 是否隐藏了桌面宠物，供下次开屏 0ms 预隐藏并释放临时遮罩
         const syncAcuDeskPetState = () => {
