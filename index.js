@@ -4531,7 +4531,14 @@ function installEditScrollGuard() {
 function activateOptimizers() {
     deactivateOptimizers();
     applyBodyFlags();
-    if (!settings.enabled) return;
+    try {
+        localStorage.setItem(DISABLE_EARLY_PREVIEW_LS_KEY, (settings.enabled && settings.autoRestoreLastChat) ? '0' : '1');
+    } catch { /* ignore */ }
+    if (!settings.enabled) {
+        delete document.documentElement.dataset.stNsBootPreview;
+        document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((n) => n.remove());
+        return;
+    }
 
     applySmartTruncation();
     cleanupFns.push(installImeGuard());
@@ -4585,7 +4592,7 @@ function renderSettingsUi() {
 
             <label class="checkbox_label">
                 <input id="st_ns_enabled" type="checkbox" ${settings.enabled ? 'checked' : ''} />
-                <span>启用原生流畅总开关</span>
+                <span>启用性能优化总开关</span>
             </label>
 
             <div class="st-ns-tabs" role="tablist">
@@ -4600,7 +4607,7 @@ function renderSettingsUi() {
             <div class="st-ns-tab-pane is-active" data-st-ns-pane="boot">
                 <label class="checkbox_label">
                     <input id="st_ns_tail_cache" type="checkbox" ${settings.tailCacheInstantLoad ? 'checked' : ''} />
-                    <span>尾楼缓存秒开 + Worker 多线程解析（实验性）</span>
+                    <span>尾楼缓存秒开 + Worker 多线程解析</span>
                 </label>
                 <label class="checkbox_label">
                     <input id="st_ns_auto_restore_chat" type="checkbox" ${settings.autoRestoreLastChat ? 'checked' : ''} />
@@ -6761,7 +6768,11 @@ function applyLastChatPreviewEarly() {
     try {
         localStorage.setItem(DISABLE_EARLY_PREVIEW_LS_KEY, (settings.enabled && settings.autoRestoreLastChat) ? '0' : '1');
     } catch { /* ignore */ }
-    if (!settings.enabled || !settings.autoRestoreLastChat) return;
+    if (!settings.enabled || !settings.autoRestoreLastChat) {
+        delete document.documentElement.dataset.stNsBootPreview;
+        document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((n) => n.remove());
+        return;
+    }
     if (globalThis.__stNsPreviewApplied || document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]')) {
         setTailSyncStatus('syncing', '⚡ 正在恢复上次聊天画面（后台加载扩展中）...');
         return;
