@@ -580,21 +580,6 @@ function installImeGuard() {
 
     const KB_OPEN_THRESHOLD = 100;
     const OTHER_PENDING_MS = 550;
-    const vkApi = typeof navigator !== 'undefined' && navigator.virtualKeyboard && typeof navigator.virtualKeyboard.overlaysContent === 'boolean'
-        ? navigator.virtualKeyboard
-        : null;
-    let prevVkOverlaysContent = vkApi ? vkApi.overlaysContent : false;
-    const syncVirtualKeyboardMode = (enableMobile) => {
-        if (!vkApi) return;
-        const target = Boolean(enableMobile && settings.enabled && settings.imeGuard);
-        if (vkApi.overlaysContent !== target) {
-            try { vkApi.overlaysContent = target; } catch { /* ignore */ }
-        }
-    };
-    const getVirtualKeyboardHeight = () => {
-        if (!vkApi || !vkApi.overlaysContent) return 0;
-        return Math.max(0, Math.round(vkApi.boundingRect?.height || 0));
-    };
 
     let isComposing = false;
     let lockedMinHeight = '';
@@ -789,8 +774,6 @@ function installImeGuard() {
     );
 
     const isKeyboardCurrentlyOpen = () => {
-        const vkH = getVirtualKeyboardHeight();
-        if (vkH > KB_OPEN_THRESHOLD) return true;
         const vv = window.visualViewport;
         const winH = Math.round(window.innerHeight || 0);
         const vvH = Math.round(vv ? vv.height : winH);
@@ -904,9 +887,6 @@ function installImeGuard() {
         const currentH = Math.round(vv ? vv.height : winH);
         const vvTop = Math.round(vv ? (vv.offsetTop || 0) : 0);
         const isMobileWidth = curW > 0 && curW <= 1000;
-        syncVirtualKeyboardMode(isMobileWidth);
-        const vkH = getVirtualKeyboardHeight();
-        const effectiveH = vkH > 0 ? Math.max(120, Math.min(currentH || winH, winH - vkH)) : currentH;
 
         if (curW !== lastWidth) {
             lastWidth = curW;
@@ -920,7 +900,6 @@ function installImeGuard() {
                 baselineHeight = maxCur;
             } else if (
                 !wasKbOpen
-                && vkH === 0
                 && currentH >= baselineHeight - 96
                 && currentH >= winH - 16
                 && document.activeElement !== textarea
@@ -939,9 +918,8 @@ function installImeGuard() {
 
         const visualBottomGap = Math.max(0, Math.round(winH - (currentH + vvTop)));
         const refH = Math.max(baselineHeight, winH);
-        const isKbOpenNow = effectiveH > 0 && (
-            vkH > KB_OPEN_THRESHOLD
-            || visualBottomGap > 90
+        const isKbOpenNow = currentH > 0 && (
+            visualBottomGap > 90
             || (refH > 0 && currentH < refH - KB_OPEN_THRESHOLD)
         );
         const kbJustOpened = isKbOpenNow && !wasKbOpen;
@@ -997,8 +975,8 @@ function installImeGuard() {
             doc.style.removeProperty('--st-ns-vv-h');
         }
 
-        if (isKbOpenNow && effectiveH > 0) {
-            lastVvHeight = effectiveH;
+        if (isKbOpenNow && currentH > 0) {
+            lastVvHeight = currentH;
             if (kbJustOpened && isMainFocused && wasMainChatNearBottom) {
                 // 使用大常量直推到底部，避免同步读取 chatEl.scrollHeight 触发二次 Forced Layout
                 const chatEl = getChatEl();
@@ -1017,8 +995,8 @@ function installImeGuard() {
         }
 
         // 仅当焦点在酒馆主输入框时锁定最大高度避免 dvh 抖动
-        if (isMainFocused && effectiveH > 0) {
-            const maxH = Math.max(84, Math.min(220, Math.round(effectiveH * 0.34)));
+        if (isMainFocused && currentH > 0) {
+            const maxH = Math.max(84, Math.min(220, Math.round(currentH * 0.34)));
             const nextMaxH = `${maxH}px`;
             if (doc.style.getPropertyValue('--st-ns-textarea-max-h') !== nextMaxH) {
                 doc.style.setProperty('--st-ns-textarea-max-h', nextMaxH);
@@ -1028,7 +1006,7 @@ function installImeGuard() {
         // --doc-height 供消息内图片等次级布局使用，键盘稳定后再更新，避免动画帧重算全页消息
         clearTimeout(docHeightSettleTimer);
         docHeightSettleTimer = window.setTimeout(() => {
-            commitDocHeight(effectiveH || winH);
+            commitDocHeight(currentH || winH);
         }, 220);
     };
 
@@ -1227,20 +1205,12 @@ function installImeGuard() {
         window.visualViewport.addEventListener('resize', onVisualViewportChange, { passive: true });
         window.visualViewport.addEventListener('scroll', onVisualViewportChange, { passive: true });
     }
-    if (vkApi) {
-        vkApi.addEventListener('geometrychange', onVisualViewportChange, { passive: true });
-    }
     window.addEventListener('resize', onVisualViewportChange, { passive: true });
 
-    // 初始化一次稳定高度变量与 VirtualKeyboard overlaysContent 模式
-    syncVirtualKeyboardMode((window.innerWidth || 0) <= 1000);
+    // 初始化一次稳定高度变量
     scheduleViewportSync();
 
     return () => {
-        if (vkApi) {
-            vkApi.removeEventListener('geometrychange', onVisualViewportChange);
-            try { vkApi.overlaysContent = prevVkOverlaysContent; } catch { /* ignore */ }
-        }
         eventSource.removeListener('message_iframe_render_ended', onIframeRendered);
         eventSource.removeListener(event_types.APP_READY, onIframeRendered);
         while (iframeCleanups.length) {
