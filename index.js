@@ -608,6 +608,45 @@ function installImeGuard() {
     let lastKbPadPx = -1;
     let minKbVvHeight = 0;
     let preLiftFallbackTimer = 0;
+    let preLiftActiveUntil = 0;
+    let lastMainTextareaPointerAt = 0;
+    let lastMainTextareaPointerTouch = false;
+
+    const isTouchLikePointer = (ev) => {
+        const pt = String(ev?.pointerType || '').toLowerCase();
+        if (pt === 'touch' || pt === 'pen') return true;
+        if (pt === 'mouse') return false;
+        return Boolean(
+            window.matchMedia?.('(pointer: coarse)')?.matches
+            || ('ontouchstart' in window)
+            || (navigator.maxTouchPoints > 0),
+        );
+    };
+
+    const clearPreLiftState = () => {
+        clearTimeout(preLiftFallbackTimer);
+        preLiftFallbackTimer = 0;
+        preLiftActiveUntil = 0;
+    };
+
+    const triggerPreLift = () => {
+        const curW = window.innerWidth || 0;
+        if (curW <= 0 || curW > 1000 || cachedKbHeight <= 0) return;
+        if (wasKbOpen || isKeyboardCurrentlyOpen()) return;
+        const now = Date.now();
+        // 仅允许真实用户点击主输入框（650ms 内）触发预抬升，拦截启动/切聊天/发消息等 JS 自动 .focus()
+        if (!lastMainTextareaPointerTouch || (now - lastMainTextareaPointerAt) > 650) return;
+        preLiftActiveUntil = now + 400;
+        setImeLift(cachedKbHeight);
+        clearTimeout(preLiftFallbackTimer);
+        preLiftFallbackTimer = window.setTimeout(() => {
+            preLiftActiveUntil = 0;
+            if (!isKeyboardCurrentlyOpen() && !wasKbOpen) {
+                setImeLift(0);
+                setKbChatPad(0);
+            }
+        }, 400);
+    };
 
     // 切换移动端 viewport 为 resizes-visual：键盘弹起时不缩小 Layout Viewport，彻底免除全页重排卡顿
     const viewportMetaEl = document.querySelector('meta[name="viewport"]');
@@ -1035,7 +1074,7 @@ function installImeGuard() {
         }
 
         if (isMobileWidth && isKbOpenNow && currentH > 0) {
-            clearTimeout(preLiftFallbackTimer);
+            clearPreLiftState();
             if (!minKbVvHeight || currentH < minKbVvHeight) {
                 minKbVvHeight = currentH;
             }
@@ -1057,7 +1096,8 @@ function installImeGuard() {
             }
         } else {
             minKbVvHeight = 0;
-            if (kbJustClosed || !isMainFocused) {
+            if (kbJustClosed || !isMainFocused || Date.now() >= preLiftActiveUntil) {
+                clearPreLiftState();
                 setImeLift(0);
                 setKbChatPad(0);
             }
@@ -1101,8 +1141,15 @@ function installImeGuard() {
         const target = ev.target;
         if (!(target instanceof Element)) return;
 
-        // 1. 点击主输入区/发送栏：仅恢复状态标志，不在 pointerdown 移走输入框，避免 pointerup/click 落空打断点击与焦点
+        // 1. 点击主输入区/发送栏：仅记录真实点击手势与恢复状态标志，不在 pointerdown 移走输入框，避免 pointerup/click 落空打断点击与焦点
         if (isMainInputNode(target)) {
+            if (target === textarea || target.closest('#send_textarea')) {
+                lastMainTextareaPointerAt = Date.now();
+                lastMainTextareaPointerTouch = isTouchLikePointer(ev);
+            } else {
+                lastMainTextareaPointerAt = 0;
+                lastMainTextareaPointerTouch = false;
+            }
             clearOtherInputPending();
             iframeKeyboardOpen = false;
             otherKbDismissed = false;
@@ -1110,6 +1157,8 @@ function installImeGuard() {
             requestAnimationFrame(captureChatNearBottom);
             return;
         }
+        lastMainTextareaPointerAt = 0;
+        lastMainTextareaPointerTouch = false;
 
         // 2. 点击任何非主输入文本控件（即便上次收起键盘后它仍保持焦点）：在键盘弹起前第 0ms 同步隐藏主输入框
         const editableTarget = target.closest('input, textarea, [contenteditable]');
@@ -1134,11 +1183,8 @@ function installImeGuard() {
             iframeKeyboardOpen = false;
             otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
-            if ((target === textarea || target.closest('#send_textarea')) && cachedKbHeight > 0 && !wasKbOpen) {
-                const curW = window.innerWidth || 0;
-                if (curW > 0 && curW <= 1000) {
-                    setImeLift(cachedKbHeight);
-                }
+            if (target === textarea || target.closest('#send_textarea')) {
+                triggerPreLift();
             }
             return;
         }
@@ -1166,22 +1212,12 @@ function installImeGuard() {
 
     const onMainFocusIn = () => {
         if (!settings.enabled || !settings.imeGuard) return;
-        // 最高优先级：聚焦第 0ms 先把主输入框用 GPU transform 拉到缓存展开位置，其余非关键读布局延后到 rAF
+        // 最高优先级：仅在真实用户点击后聚焦时才先用 GPU transform 拉到缓存展开位置，其余非关键读布局延后到 rAF
         clearOtherInputPending();
         iframeKeyboardOpen = false;
         otherKbDismissed = false;
         setRootFlag('stNsOtherFocus', false);
-        const curW = window.innerWidth || 0;
-        if (curW > 0 && curW <= 1000 && cachedKbHeight > 0 && !wasKbOpen) {
-            setImeLift(cachedKbHeight);
-            clearTimeout(preLiftFallbackTimer);
-            preLiftFallbackTimer = window.setTimeout(() => {
-                if (!isKeyboardCurrentlyOpen() && !wasKbOpen) {
-                    setImeLift(0);
-                    setKbChatPad(0);
-                }
-            }, 450);
-        }
+        triggerPreLift();
         markImeAnimating(180);
         requestAnimationFrame(captureChatNearBottom);
         scheduleViewportSync();
@@ -1192,7 +1228,9 @@ function installImeGuard() {
         // 最高优先级：失焦瞬间立刻回到收起键盘的缓存基线位置（0px）
         const nextTarget = ev?.relatedTarget;
         if (!isMainInputNode(nextTarget)) {
-            clearTimeout(preLiftFallbackTimer);
+            clearPreLiftState();
+            lastMainTextareaPointerAt = 0;
+            lastMainTextareaPointerTouch = false;
             setImeLift(0);
             setKbChatPad(0);
         }
@@ -1211,12 +1249,6 @@ function installImeGuard() {
             iframeKeyboardOpen = false;
             otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
-            if ((target === textarea || target.closest('#send_textarea')) && cachedKbHeight > 0 && !wasKbOpen) {
-                const curW = window.innerWidth || 0;
-                if (curW > 0 && curW <= 1000) {
-                    setImeLift(cachedKbHeight);
-                }
-            }
             return;
         }
         if (isNonMainTextInput(target)) {
@@ -1324,7 +1356,7 @@ function installImeGuard() {
     scheduleViewportSync();
 
     return () => {
-        clearTimeout(preLiftFallbackTimer);
+        clearPreLiftState();
         syncViewportMetaMode(false);
         setImeLift(0);
         setKbChatPad(0);
