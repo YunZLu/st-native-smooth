@@ -598,6 +598,7 @@ function installImeGuard() {
     let cachedKbHeight = readSavedKbHeight();
     let lastImeLiftPx = -1;
     let lastKbPadPx = -1;
+    let minKbVvHeight = 0;
     let preLiftFallbackTimer = 0;
 
     // 切换移动端 viewport 为 resizes-visual：键盘弹起时不缩小 Layout Viewport，彻底免除全页重排卡顿
@@ -899,6 +900,7 @@ function installImeGuard() {
         const next = Math.max(0, Math.round(px || 0));
         if (next === lastImeLiftPx) return;
         lastImeLiftPx = next;
+        setRootFlag('stNsImeLifting', next > 0);
         const doc = document.documentElement;
         if (next > 0) {
             doc.style.setProperty('--st-ns-ime-lift', `${next}px`);
@@ -1016,22 +1018,28 @@ function installImeGuard() {
 
         if (isMobileWidth && isKbOpenNow && currentH > 0) {
             clearTimeout(preLiftFallbackTimer);
+            if (!minKbVvHeight || currentH < minKbVvHeight) {
+                minKbVvHeight = currentH;
+            }
+            const kbStartingToClose = minKbVvHeight > 0 && currentH > minKbVvHeight + 24;
             const rawKbH = Math.max(0, Math.round(refH - currentH));
-            if (rawKbH >= 180) {
+            if (!kbStartingToClose && rawKbH >= 180) {
                 saveKbHeight(rawKbH);
             }
             // 计算底部相对当前 visualViewport 底边的实际上升距离（自动抵消浏览器可能带来的 vvTop 偏移）
-            const liftPx = Math.max(0, Math.round(winH - (currentH + vvTop)));
-            if (isMainFocused || document.activeElement === textarea) {
+            const liftPx = kbStartingToClose ? 0 : Math.max(0, Math.round(winH - (currentH + vvTop)));
+            if (liftPx > 0 && (isMainFocused || document.activeElement === textarea)) {
                 setImeLift(liftPx);
             } else {
                 setImeLift(0);
+                if (kbStartingToClose) setKbChatPad(0);
             }
             lastVvHeight = currentH;
             if (isMobileWidth && (window.scrollY || window.scrollX || doc.scrollTop)) {
                 try { window.scrollTo(0, 0); } catch { /* ignore */ }
             }
         } else {
+            minKbVvHeight = 0;
             if (kbJustClosed || !isMainFocused) {
                 setImeLift(0);
                 setKbChatPad(0);
@@ -1156,12 +1164,18 @@ function installImeGuard() {
         scheduleViewportSync();
     };
 
-    const onMainFocusOut = () => {
+    const onMainFocusOut = (ev) => {
         if (!settings.enabled || !settings.imeGuard) return;
-        markImeAnimating(200);
+        markImeAnimating(150);
         isComposing = false;
         textarea.style.minHeight = lockedMinHeight || '';
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
+        const nextTarget = ev?.relatedTarget;
+        if (!isMainInputNode(nextTarget)) {
+            clearTimeout(preLiftFallbackTimer);
+            setImeLift(0);
+            setKbChatPad(0);
+        }
         scheduleFocusReconcile();
     };
 
