@@ -4173,6 +4173,7 @@ function installTailCacheInstantLoad() {
         if (extensionsBootReady) return;
         extensionsBootReady = true;
         try { delete document.documentElement.dataset.stNsEarlyBootLock; } catch { /* ignore */ }
+        try { delete document.documentElement.dataset.stNsAcuGate; } catch { /* ignore */ }
         syncSendBootLockUi();
     };
     if (document.readyState === 'loading') {
@@ -10948,57 +10949,10 @@ function init() {
                 }
             }, 500);
         }
-        // 数据库桌宠/提示开屏闸门：所有扩展加载完、桌宠状态稳定前，整层 .acu-desk-pet-layer 完全屏蔽，稳定后再放开渲染（防桌宠闪一下）
-        const releaseAcuGate = () => {
+        // 数据库桌宠/提示开屏闸门已绑定至 unlockExtensionsBoot()：在发送按钮解禁时同步移除 data-st-ns-acu-gate 放开 .acu-desk-pet-layer 渲染
+        if (!settings.enabled) {
             try { delete document.documentElement.dataset.stNsAcuGate; } catch { /* ignore */ }
-        };
-        const startedAt = Date.now();
-        let settleTimer = 0;
-        let layerObserver = null;
-        const armSettle = () => {
-            clearTimeout(settleTimer);
-            settleTimer = setTimeout(() => {
-                layerObserver?.disconnect();
-                releaseAcuGate();
-            }, 1200);
-        };
-        const gateTick = setInterval(() => {
-            const elapsed = Date.now() - startedAt;
-            if (document.documentElement.dataset.stNsAcuGate !== '1') {
-                clearInterval(gateTick);
-                return;
-            }
-            const extsReady = !document.documentElement.dataset.stNsEarlyBootLock;
-            if (elapsed > 25000) {
-                clearInterval(gateTick);
-                releaseAcuGate();
-                return;
-            }
-            if (!extsReady) return;
-            clearInterval(gateTick);
-            const layer = document.querySelector('.acu-desk-pet-layer');
-            if (!layer) {
-                // 数据库层尚未挂载：继续等待其出现，最多再等 8s
-                let waited = 0;
-                const finder = setInterval(() => {
-                    const l = document.querySelector('.acu-desk-pet-layer');
-                    waited += 200;
-                    if (l) {
-                        clearInterval(finder);
-                        layerObserver = new MutationObserver(armSettle);
-                        layerObserver.observe(l, { childList: true });
-                        armSettle();
-                    } else if (waited >= 8000) {
-                        clearInterval(finder);
-                        releaseAcuGate();
-                    }
-                }, 200);
-                return;
-            }
-            layerObserver = new MutationObserver(armSettle);
-            layerObserver.observe(layer, { childList: true });
-            armSettle();
-        }, 200);
+        }
         const syncQraBootState = () => {
             try {
                 localStorage.setItem(QRA_ENABLED_LS_KEY, document.body.classList.contains('qra-enabled') ? '1' : '0');
