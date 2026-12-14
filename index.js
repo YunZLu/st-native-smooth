@@ -1037,12 +1037,11 @@ function installImeGuard() {
                 minKbVvHeight = currentH;
             }
             const kbStartingToClose = minKbVvHeight > 0 && currentH > minKbVvHeight + 24;
-            const rawKbH = Math.max(0, Math.round(refH - currentH));
-            if (!kbStartingToClose && rawKbH >= 180) {
-                saveKbHeight(rawKbH);
-            }
             // 计算底部相对当前 visualViewport 底边的实际上升距离（自动抵消浏览器可能带来的 vvTop 偏移）
             const liftPx = kbStartingToClose ? 0 : Math.max(0, Math.round(winH - (currentH + vvTop)));
+            if (!kbStartingToClose && liftPx >= 150 && liftPx <= (winH || refH) * 0.72) {
+                saveKbHeight(liftPx);
+            }
             if (liftPx > 0 && (isMainFocused || document.activeElement === textarea)) {
                 setImeLift(liftPx);
             } else {
@@ -1099,13 +1098,19 @@ function installImeGuard() {
         const target = ev.target;
         if (!(target instanceof Element)) return;
 
-        // 1. 点击主输入区/发送栏：立即恢复主输入框、取消其他输入锁定，并提前记录是否在聊天底部
+        // 1. 点击主输入区/发送栏：最高优先级恢复主输入框并在点击第 0ms 立即预起跳到缓存展开高度
         if (isMainInputNode(target)) {
             clearOtherInputPending();
             iframeKeyboardOpen = false;
             otherKbDismissed = false;
             setRootFlag('stNsOtherFocus', false);
-            captureChatNearBottom();
+            if ((target === textarea || target.closest('#send_textarea')) && cachedKbHeight > 0 && !wasKbOpen) {
+                const curW = window.innerWidth || 0;
+                if (curW > 0 && curW <= 1000) {
+                    setImeLift(cachedKbHeight);
+                }
+            }
+            requestAnimationFrame(captureChatNearBottom);
             return;
         }
 
@@ -1158,13 +1163,11 @@ function installImeGuard() {
 
     const onMainFocusIn = () => {
         if (!settings.enabled || !settings.imeGuard) return;
+        // 最高优先级：聚焦第 0ms 先把主输入框用 GPU transform 拉到缓存展开位置，其余非关键读布局延后到 rAF
         clearOtherInputPending();
         iframeKeyboardOpen = false;
         otherKbDismissed = false;
         setRootFlag('stNsOtherFocus', false);
-        captureChatNearBottom();
-        markImeAnimating(220);
-        // 聚焦瞬间若已有上次键盘高度缓存，第 0ms 立即用 GPU transform 预起跳，无需等系统键盘动画结束
         const curW = window.innerWidth || 0;
         if (curW > 0 && curW <= 1000 && cachedKbHeight > 0 && !wasKbOpen) {
             setImeLift(cachedKbHeight);
@@ -1176,21 +1179,24 @@ function installImeGuard() {
                 }
             }, 450);
         }
+        markImeAnimating(180);
+        requestAnimationFrame(captureChatNearBottom);
         scheduleViewportSync();
     };
 
     const onMainFocusOut = (ev) => {
         if (!settings.enabled || !settings.imeGuard) return;
-        markImeAnimating(150);
-        isComposing = false;
-        textarea.style.minHeight = lockedMinHeight || '';
-        document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
+        // 最高优先级：失焦瞬间立刻回到收起键盘的缓存基线位置（0px）
         const nextTarget = ev?.relatedTarget;
         if (!isMainInputNode(nextTarget)) {
             clearTimeout(preLiftFallbackTimer);
             setImeLift(0);
             setKbChatPad(0);
         }
+        markImeAnimating(120);
+        isComposing = false;
+        textarea.style.minHeight = lockedMinHeight || '';
+        document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
         scheduleFocusReconcile();
     };
 

@@ -104,11 +104,11 @@ html[data-st-ns-ime="1"] #bg1 {
         z-index: 30;
         transform: translate3d(0, calc(var(--st-ns-ime-lift, 0px) * -1), 0) !important;
         will-change: transform;
-        transition: transform 75ms ease-out !important;
+        transition: transform 65ms ease-out !important;
     }
 
     html[data-st-ns-ime="1"][data-st-ns-ime-lifting="1"] #form_sheld {
-        transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+        transition: transform 95ms cubic-bezier(0.22, 1, 0.36, 1) !important;
     }
 }
 
