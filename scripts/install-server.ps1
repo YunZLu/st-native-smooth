@@ -1,9 +1,17 @@
 ﻿# 酒馆伴侣 (st-native-smooth) 后端助手一键安装脚本 (Windows PowerShell)
 param(
-    [string]$Repo = $(if ($env:ST_NS_SERVER_REPO) { $env:ST_NS_SERVER_REPO } else { "https://github.com/YunZLu/st-native-smooth.git" }),
+    [string]$Repo = "",
     [string]$StDir = "",
     [switch]$DryRun
 )
+
+if (-not $Repo) {
+    if ($env:ST_NS_SERVER_REPO) {
+        $Repo = $env:ST_NS_SERVER_REPO
+    } else {
+        $Repo = "https://github.com/YunZLu/st-native-smooth.git"
+    }
+}
 
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
