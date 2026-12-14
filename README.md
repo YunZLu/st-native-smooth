@@ -40,3 +40,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = Get-ChildItem -Path
 2. 进入该目录运行 `npm install --omit=dev`；
 3. 编辑 `SillyTavern/config.yaml`，确保存在 `enableServerPlugins: true`；
 4. 重启 SillyTavern。
+
+## 后端自动更新
+
+首次运行本地安装命令后，后端目录 `plugins/st-native-smooth-server` 会绑定到本仓库的 `server` 分支，并自动开启 `enableServerPluginsAutoUpdate: true`。此后每次启动酒馆，酒馆会自动 `git pull` 更新后端（需已安装 git）。维护者发版后运行 `scripts/publish-server-branch.sh` 同步 `server` 分支。
