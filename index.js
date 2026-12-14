@@ -10449,10 +10449,10 @@ function installNativeBgCompanionTabs() {
                 : Boolean(settings.nativeBgFile && bgfile === settings.nativeBgFile);
             if (selected) {
                 card.dataset.stNsBgSelected = '1';
-                card.classList.add('st-ns-bg-selected');
+                card.classList.add('selected-background');
             } else {
                 delete card.dataset.stNsBgSelected;
-                card.classList.remove('st-ns-bg-selected');
+                card.classList.remove('selected-background');
             }
         }
     };
