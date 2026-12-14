@@ -3774,26 +3774,32 @@ function installTailCacheInstantLoad() {
                         }
                     } catch { /* ignore */ }
                     setTailSyncStatus('syncing', '⚡ 尾楼已秒开 · 后台同步全量中（暂不可发送）');
-                    document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
-                    if (typeof cached.totalCount === 'number' && cached.totalCount > cached.tail.length) {
-                        const expectedTailVisible = Math.min(cached.tail.length, Number(power_user.chat_truncation) || 2);
-                        const baseRealIdx = cached.totalCount - expectedTailVisible;
-                        const activeToken = token;
-                        const patchTailFloorNumbers = () => {
-                            if (!pendingFullLoad || pendingFullLoad.token !== activeToken || pendingFullLoad.domReplaced) return;
-                            const nodes = document.querySelectorAll('#chat > .mes:not([data-st-ns-chat-preview="1"])');
-                            if (nodes.length > 0 && nodes.length <= expectedTailVisible) {
-                                nodes.forEach((el, idx) => {
-                                    const idEl = el.querySelector('.mesIDDisplay');
-                                    if (idEl) idEl.textContent = `#${baseRealIdx + idx}`;
-                                });
-                            }
-                            if (nodes.length < expectedTailVisible) {
-                                requestAnimationFrame(patchTailFloorNumbers);
-                            }
-                        };
-                        requestAnimationFrame(patchTailFloorNumbers);
-                    }
+                    // 保留尾楼快照直至真实 .mes 渲染出来，避免在 printMessages() 前提前清空造成“闪一下消失再出现”
+                    const expectedTailVisible = Math.min(cached.tail.length, Number(power_user.chat_truncation) || 2);
+                    const baseRealIdx = (typeof cached.totalCount === 'number' && cached.totalCount > cached.tail.length)
+                        ? (cached.totalCount - expectedTailVisible)
+                        : null;
+                    const activeToken = token;
+                    const previewCleanDeadline = performance.now() + 1500;
+                    const syncRealTailAndCleanupPreview = () => {
+                        if (!pendingFullLoad || pendingFullLoad.token !== activeToken || pendingFullLoad.domReplaced) {
+                            document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
+                            return;
+                        }
+                        const nodes = document.querySelectorAll('#chat > .mes:not([data-st-ns-chat-preview="1"])');
+                        if (baseRealIdx !== null && nodes.length > 0 && nodes.length <= expectedTailVisible) {
+                            nodes.forEach((el, idx) => {
+                                const idEl = el.querySelector('.mesIDDisplay');
+                                if (idEl) idEl.textContent = `#${baseRealIdx + idx}`;
+                            });
+                        }
+                        if (nodes.length >= expectedTailVisible || expectedTailVisible === 0 || performance.now() >= previewCleanDeadline) {
+                            document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
+                            return;
+                        }
+                        requestAnimationFrame(syncRealTailAndCleanupPreview);
+                    };
+                    requestAnimationFrame(syncRealTailAndCleanupPreview);
                     loadFullChatInBackground(pendingFullLoad, input, init);
                     recordStartupApi(urlStr, 2, cacheSource === 'SERVER-TAIL' ? '服务端尾楼秒开' : '尾楼缓存秒开');
 
