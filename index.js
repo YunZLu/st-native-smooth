@@ -126,7 +126,7 @@ try{
       ev.preventDefault();ev.stopImmediatePropagation();
     }
   },true);
-  setTimeout(function(){if(document.documentElement.dataset.stNsEarlyBootLock==='1')delete document.documentElement.dataset.stNsEarlyBootLock;},22000);
+  setTimeout(function(){if(document.documentElement.dataset.stNsEarlyBootLock==='1')delete document.documentElement.dataset.stNsEarlyBootLock;if(document.documentElement.dataset.stNsAcuGate==='1')delete document.documentElement.dataset.stNsAcuGate;},22000);
 }catch(e){}
 try{if(uid&&localStorage.getItem(sk('st_ns_playlist_active_v1'))==='1'){var bp=localStorage.getItem(sk('st_ns_playlist_poster_v1'))||'';if(bp){document.documentElement.dataset.stNsPlaylistBoot='1';document.documentElement.style.setProperty('--st-ns-playlist-poster','url("'+bp+'")');}}}catch(e){}
 if(window.__stNsEarlyBootInstalled)return;window.__stNsEarlyBootInstalled=true;
