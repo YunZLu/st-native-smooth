@@ -508,7 +508,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         attachToRunningJobStream(jobSnap, myEpoch, false);
     }
 
-    async function triggerSafeReload(reason = '') {
+    async function triggerSafeReload(reason = '', emitRecovered = false) {
         if (fsm.reloading) return;
         const ctx = getActiveChatContext();
         if (!ctx) {
@@ -528,7 +528,30 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             fsm.reloading = false;
             if (myEpoch === fsm.chatEpoch) {
                 finishLoadingAndReconcile();
+                if (emitRecovered) emitRecoveredMessageEvents();
             }
+        }
+    }
+
+    // 取回/接管的消息由后端写盘、前端仅重载聊天，酒馆不会触发 MESSAGE_RECEIVED 等事件，
+    // 导致数据库等依赖这些事件的扩展不自动填表。重载完成后补发一次，行为与正常生成完成一致。
+    function emitRecoveredMessageEvents() {
+        try {
+            const chat = globalThis.SillyTavern?.getContext?.()?.chat;
+            if (!Array.isArray(chat) || !chat.length) return;
+            const idx = chat.length - 1;
+            const last = chat[idx];
+            if (!last || last.is_user || last.is_system) return;
+            if (last.__stNsRecoveredEmitted) return;
+            last.__stNsRecoveredEmitted = true;
+            const emit = (name, ...args) => {
+                try { return eventSource.emit(event_types[name], ...args); } catch (e) { console.warn('[st-native-smooth/fsm] 补发事件失败', name, e); }
+            };
+            Promise.resolve(emit('MESSAGE_RECEIVED', idx, 'normal'))
+                .then(() => emit('CHARACTER_MESSAGE_RENDERED', idx, 'normal'))
+                .then(() => emit('GENERATION_ENDED', chat.length));
+        } catch (e) {
+            console.warn('[st-native-smooth/fsm] 补发取回事件异常', e);
         }
     }
 
@@ -742,7 +765,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                 notifyToast(`后台生成出错: ${finalSnap.error}`, 'error');
             }
             if (finalSnap?.savedByServer || finalSnap?.persisted) {
-                triggerSafeReload('attach_done_persisted');
+                triggerSafeReload('attach_done_persisted', !!isRecoverOwner);
                 return;
             }
             // 发起端在线完成或点停时可能晚 100~500ms 写盘，等 chat_persisted 或 2.5s 兜底重载
@@ -752,7 +775,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                 fsm.persistFallbackTimer = null;
                 if (waitEpoch !== fsm.chatEpoch) return;
                 if (fsm.state === 'OBSERVER_STREAMING' || fsm.state === 'RECOVERING') {
-                    triggerSafeReload('persist_fallback_timeout');
+                    triggerSafeReload('persist_fallback_timeout', !!isRecoverOwner);
                 }
             }, 2500);
         });
@@ -1016,7 +1039,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                     if (targetDone.status === 'error') {
                         notifyToast(`后端恢复生成失败: ${targetDone.error || '未知错误'}，已还原聊天记录`, 'error');
                     }
-                    triggerSafeReload('recover_found_completed');
+                    triggerSafeReload('recover_found_completed', true);
                     return;
                 }
                 // 后端已重启连通但查无此任务（如 V1 未持久化或未落盘即崩溃），立即解锁并重载还原防死锁
