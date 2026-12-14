@@ -246,6 +246,7 @@ function installStreamResume(router, helpers = {}) {
             lastSeq: job.lastSeq,
             content: job.content || '',
             reasoning: job.reasoning || '',
+            toolCalls: Array.isArray(job.toolCalls) ? job.toolCalls : [],
             chatKey: job.chatKey,
             chatFilePath: job.chatFilePath,
             genType: job.genType || 'normal',
@@ -582,9 +583,46 @@ function installStreamResume(router, helpers = {}) {
         }
     }
 
+    function hasJobOutput(job) {
+        return Boolean(job?.content || job?.reasoning || (Array.isArray(job?.toolCalls) && job.toolCalls.length > 0));
+    }
+
+    function formatToolCallsText(toolCalls) {
+        if (!Array.isArray(toolCalls) || toolCalls.length === 0) return '';
+        return toolCalls.map((tc) => {
+            const name = tc?.function?.name || 'tool';
+            const args = tc?.function?.arguments || '';
+            return `[tool_call: ${name}]\n${args}`;
+        }).join('\n\n');
+    }
+
+    function mergeToolCallDelta(job, tc, fallbackIndex = 0) {
+        if (!tc || typeof tc !== 'object') return false;
+        if (!Array.isArray(job.toolCalls)) job.toolCalls = [];
+        const idx = Number.isInteger(tc.index) && tc.index >= 0 ? tc.index : fallbackIndex;
+        let entry = job.toolCalls[idx];
+        if (!entry) {
+            entry = { id: '', type: 'function', function: { name: '', arguments: '' } };
+            job.toolCalls[idx] = entry;
+        }
+        if (typeof tc.id === 'string' && tc.id) entry.id = tc.id;
+        if (typeof tc.type === 'string' && tc.type) entry.type = tc.type;
+        if (tc.function && typeof tc.function === 'object') {
+            if (typeof tc.function.name === 'string' && tc.function.name) {
+                entry.function.name += tc.function.name;
+            }
+            if (typeof tc.function.arguments === 'string' && tc.function.arguments) {
+                entry.function.arguments += tc.function.arguments;
+            }
+        }
+        return true;
+    }
+
     async function writeJobResultToJsonl(job) {
         if (!job?.chatFilePath) return false;
-        const text = String(job.content || '');
+        const rawContent = String(job.content || '');
+        const hasTools = Array.isArray(job.toolCalls) && job.toolCalls.length > 0;
+        const text = rawContent || (hasTools ? formatToolCallsText(job.toolCalls) : '');
         if (!text && !job.reasoning) return false;
 
         return withChatFileLock(job.chatFilePath, async () => {
@@ -659,6 +697,7 @@ function installStreamResume(router, helpers = {}) {
                         model: job.model || undefined,
                         st_ns_job_id: job.jobId,
                         ...(job.reasoning ? { reasoning: job.reasoning } : {}),
+                        ...(hasTools ? { tool_calls: job.toolCalls } : {}),
                     },
                     swipes: [text],
                     swipe_id: 0,
@@ -730,6 +769,7 @@ function installStreamResume(router, helpers = {}) {
 
         let deltaContent = '';
         let deltaReasoning = '';
+        let hasToolDelta = false;
         let hasFinishReason = false;
         let errorMsg = '';
 
@@ -747,6 +787,18 @@ function installStreamResume(router, helpers = {}) {
                         if (typeof part?.text === 'string') {
                             if (part.thought) deltaReasoning += part.text;
                             else deltaContent += part.text;
+                        } else if (part?.functionCall && typeof part.functionCall === 'object') {
+                            if (!Array.isArray(job.toolCalls)) job.toolCalls = [];
+                            const fc = part.functionCall;
+                            job.toolCalls.push({
+                                id: typeof fc.id === 'string' ? fc.id : '',
+                                type: 'function',
+                                function: {
+                                    name: String(fc.name || ''),
+                                    arguments: typeof fc.args === 'string' ? fc.args : JSON.stringify(fc.args ?? {}),
+                                },
+                            });
+                            hasToolDelta = true;
                         }
                     }
                 }
@@ -765,13 +817,23 @@ function installStreamResume(router, helpers = {}) {
                     if (typeof delta.reasoning_content === 'string') deltaReasoning += delta.reasoning_content;
                     else if (typeof delta.reasoning === 'string') deltaReasoning += delta.reasoning;
                     else if (typeof delta.thinking === 'string') deltaReasoning += delta.thinking;
-                } else if (typeof choice?.message?.content === 'string') {
-                    deltaContent += choice.message.content;
+                    if (Array.isArray(delta.tool_calls)) {
+                        for (let i = 0; i < delta.tool_calls.length; i++) {
+                            if (mergeToolCallDelta(job, delta.tool_calls[i], i)) hasToolDelta = true;
+                        }
+                    }
+                } else if (choice?.message && typeof choice.message === 'object') {
+                    if (typeof choice.message.content === 'string') deltaContent += choice.message.content;
+                    if (Array.isArray(choice.message.tool_calls)) {
+                        for (let i = 0; i < choice.message.tool_calls.length; i++) {
+                            if (mergeToolCallDelta(job, choice.message.tool_calls[i], i)) hasToolDelta = true;
+                        }
+                    }
                 }
             }
         } catch { /* ignore non-JSON frame */ }
 
-        if (!deltaContent && !deltaReasoning && dataStr) {
+        if (!deltaContent && !deltaReasoning && !hasToolDelta && dataStr) {
             job.lastEmptyFramePreview = dataStr.replace(/\s+/g, ' ').slice(0, 180);
         }
 
@@ -800,20 +862,21 @@ function installStreamResume(router, helpers = {}) {
         job.status = finalStatus;
         job.updatedAt = Date.now();
 
-        const hasMainContent = String(job.content || '').trim().length > 0;
+        const hasOutput = hasJobOutput(job);
+        const hasMainContent = String(job.content || '').trim().length > 0 || (Array.isArray(job.toolCalls) && job.toolCalls.length > 0);
         const allowPartialOnAbort = Boolean(job.allowSavePartial && hasMainContent && (job.detached || job.epoch > 0 || job.forceObserverAbort));
         const shouldServerSave = !job.passthroughOnly
             && !job.savedByServer
             && (
                 (allowPartialOnAbort)
-                || (!job.abortedByUser && finalStatus !== 'aborted' && (job.detached || job.epoch > 0) && (job.content || job.reasoning))
+                || (!job.abortedByUser && finalStatus !== 'aborted' && (job.detached || job.epoch > 0) && hasOutput)
             );
         if (shouldServerSave) {
             const ok = await writeJobResultToJsonl(job);
             if (ok) {
                 await sendRelayAck(job);
             }
-        } else if (!job.passthroughOnly && (job.detached || job.epoch > 0 || job.abortedByUser || finalStatus === 'aborted') && !job.content && !job.reasoning && job.mode === 'v2') {
+        } else if (!job.passthroughOnly && (job.detached || job.epoch > 0 || job.abortedByUser || finalStatus === 'aborted') && !hasOutput && job.mode === 'v2') {
             // P0-2: 首帧前断连/主动停止且最终无内容，通知中转站 abort + ack 清理，防永久泄漏
             appendServerLog('warn', job, `无有效正文/推理内容 (seq=${job.lastSeq}, sample=${job.lastEmptyFramePreview || 'none'})，通知中转站清理会话`);
             await sendRelayAbort(job);
@@ -824,7 +887,7 @@ function installStreamResume(router, helpers = {}) {
         }
 
         // P1-1: 在线结束但前端未调 /gen-client-saved 时的 30s 兜底写盘定时器（主动停止不触发）
-        if (!job.passthroughOnly && !job.abortedByUser && finalStatus !== 'aborted' && !job.detached && job.epoch === 0 && !job.clientSaved && !job.savedByServer && (job.content || job.reasoning)) {
+        if (!job.passthroughOnly && !job.abortedByUser && finalStatus !== 'aborted' && !job.detached && job.epoch === 0 && !job.clientSaved && !job.savedByServer && hasOutput) {
             if (job.clientSaveTimer) clearTimeout(job.clientSaveTimer);
             job.clientSaveTimer = setTimeout(async () => {
                 if (job.clientSaved || job.savedByServer) return;
@@ -1514,6 +1577,7 @@ function installStreamResume(router, helpers = {}) {
             lastSeq: -1,
             content: '',
             reasoning: '',
+            toolCalls: [],
             chatKey,
             chatFilePath,
             passthroughOnly,
