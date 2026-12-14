@@ -5454,6 +5454,42 @@ function renderSettingsUi() {
             if (guideEl) guideEl.style.display = 'none';
             if (gridEl) gridEl.style.display = '';
             if (badgeEl) badgeEl.textContent = `运行中 v${d.pluginVersion || '1.0'}`;
+            // 后端版本检查：落后则提示并提供一键更新（旧后端无 selfUpdate 字段，需手动重装一次）
+            try {
+                let bar = document.getElementById('st_ns_srv_update_bar');
+                if (!bar && gridEl?.parentElement) {
+                    bar = document.createElement('div');
+                    bar.id = 'st_ns_srv_update_bar';
+                    bar.className = 'st-ns-desc';
+                    bar.style.cssText = 'margin:6px 0;padding:6px 8px;border:1px solid var(--SmartThemeBorderColor);border-radius:6px;display:none;';
+                    gridEl.parentElement.insertBefore(bar, gridEl);
+                }
+                if (bar) {
+                    if (d.selfUpdate?.updateAvailable) {
+                        bar.style.display = '';
+                        bar.innerHTML = '⚠ 后端助手有新版本（运行 <code>' + d.selfUpdate.runningHash + '</code> → 最新 <code>' + d.selfUpdate.bundledHash + '</code>）。<button id="st_ns_srv_selfupdate_btn" type="button" class="menu_button" style="margin-left:6px;">一键更新后端</button>';
+                        document.getElementById('st_ns_srv_selfupdate_btn')?.addEventListener('click', async (ev) => {
+                            const btn = ev.currentTarget;
+                            btn.disabled = true;
+                            try {
+                                const r = await fetch('/api/plugins/st-native-smooth-server/self-update', { method: 'POST', headers: getRequestHeaders() });
+                                const j = await r.json().catch(() => ({}));
+                                if (!r.ok || !j?.ok) throw new Error(j?.error || `HTTP ${r.status}`);
+                                bar.innerHTML = '✅ 后端文件已更新，<b>请重启酒馆</b>后生效。' + (j.depsChanged ? '（依赖有变化，请再运行一次本地安装命令以安装依赖）' : '');
+                                if (typeof toastr !== 'undefined') toastr.success('后端已更新，请重启酒馆');
+                            } catch (e) {
+                                btn.disabled = false;
+                                if (typeof toastr !== 'undefined') toastr.error(`后端更新失败：${e?.message || e}`);
+                            }
+                        });
+                    } else if (!d.selfUpdate) {
+                        bar.style.display = '';
+                        bar.textContent = '⚠ 当前后端版本较旧，不支持一键更新。请按上方步骤重新运行一次本地安装命令并重启酒馆，之后即可一键更新。';
+                    } else {
+                        bar.style.display = 'none';
+                    }
+                }
+            } catch { /* ignore */ }
             const setVal = (id, txt) => {
                 const el = document.getElementById(id);
                 if (el) el.textContent = txt;
