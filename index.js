@@ -591,6 +591,26 @@ function installImeGuard() {
     let otherInputPending = false;
     let otherInputPendingTimer = 0;
     let iframeKeyboardOpen = false;
+    let cachedSheldEl = null;
+    let cachedChatEl = null;
+    let cachedTopBarEl = null;
+    let cachedTopBarHeight = 0;
+    let cachedTopDistance = 0;
+    const getSheldEl = () => (cachedSheldEl && cachedSheldEl.isConnected ? cachedSheldEl : (cachedSheldEl = document.getElementById('sheld')));
+    const getChatEl = () => (cachedChatEl && cachedChatEl.isConnected ? cachedChatEl : (cachedChatEl = document.getElementById('chat')));
+    const getTopBarEl = () => (cachedTopBarEl && cachedTopBarEl.isConnected ? cachedTopBarEl : (cachedTopBarEl = document.getElementById('top-bar')));
+    const refreshStaticInsets = () => {
+        const topBar = getTopBarEl();
+        const topBarRectH = topBar ? Math.round(topBar.getBoundingClientRect().height) : 0;
+        if (topBarRectH > 0) {
+            cachedTopBarHeight = topBarRectH;
+        } else {
+            const rawTopBar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--topBarBlockSize'));
+            cachedTopBarHeight = Number.isFinite(rawTopBar) && rawTopBar > 0 ? rawTopBar : 42;
+        }
+        const rawTopDist = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--top-distance'));
+        cachedTopDistance = Number.isFinite(rawTopDist) ? rawTopDist : 0;
+    };
     let prevPosDesc = null;
     let prevPosOwner = null;
     let posGuardInstalled = false;
@@ -809,9 +829,12 @@ function installImeGuard() {
         }
     };
 
-    // 每帧直接同步 --st-ns-vv-h 驱动 #sheld 高度，1:1 跟手跟随键盘升起与收起（零防抖延迟）
+    // 同步直写 --st-ns-vv-h 与 #sheld 像素高度，在 visualViewport 回调同一帧内完成布局提交，消除 rAF 滞后一帧的卡顿
     const syncViewportMetrics = () => {
-        docHeightRaf = 0;
+        if (docHeightRaf) {
+            cancelAnimationFrame(docHeightRaf);
+            docHeightRaf = 0;
+        }
         if (!settings.enabled || !settings.imeGuard) return;
 
         const doc = document.documentElement;
@@ -821,6 +844,7 @@ function installImeGuard() {
         if (curW !== lastWidth) {
             lastWidth = curW;
             baselineHeight = currentH;
+            refreshStaticInsets();
         } else if (currentH > baselineHeight) {
             baselineHeight = currentH;
         } else if (currentH >= (window.innerHeight || currentH) - 16 && document.activeElement !== textarea && !isNonMainTextInput(document.activeElement) && !iframeKeyboardOpen) {
@@ -850,9 +874,11 @@ function installImeGuard() {
         const isKbOpenNow = currentH > 0 && Math.max(baselineHeight, window.innerHeight || 0) > 0 && currentH < Math.max(baselineHeight, window.innerHeight || 0) - 24;
         setRootFlag('stNsKbOpen', isKbOpenNow);
 
+        const sheldEl = getSheldEl();
         if (isKbOpenNow && currentH > 0) {
             if (currentH !== lastVvHeight) {
-                const chatEl = isMainFocused ? document.getElementById('chat') : null;
+                if (!cachedTopBarHeight) refreshStaticInsets();
+                const chatEl = isMainFocused ? getChatEl() : null;
                 const wasNearBottom = Boolean(
                     chatEl && (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 72,
                 );
@@ -861,6 +887,14 @@ function installImeGuard() {
                 if (doc.style.getPropertyValue('--st-ns-vv-h') !== nextVvH) {
                     doc.style.setProperty('--st-ns-vv-h', nextVvH);
                 }
+                if (sheldEl) {
+                    const targetH = Math.max(120, Math.round(currentH - cachedTopBarHeight - cachedTopDistance));
+                    const nextSheldH = `${targetH}px`;
+                    if (sheldEl.style.height !== nextSheldH) {
+                        sheldEl.style.setProperty('height', nextSheldH, 'important');
+                        sheldEl.style.setProperty('max-height', nextSheldH, 'important');
+                    }
+                }
                 if (wasNearBottom && chatEl) {
                     chatEl.scrollTop = chatEl.scrollHeight;
                 }
@@ -868,9 +902,13 @@ function installImeGuard() {
             if ((window.scrollY || window.scrollX || doc.scrollTop) && (window.innerWidth || 0) <= 1000) {
                 try { window.scrollTo(0, 0); } catch { /* ignore */ }
             }
-        } else if (lastVvHeight !== 0 || doc.style.getPropertyValue('--st-ns-vv-h')) {
+        } else if (lastVvHeight !== 0 || doc.style.getPropertyValue('--st-ns-vv-h') || (sheldEl && sheldEl.style.height)) {
             lastVvHeight = 0;
             doc.style.removeProperty('--st-ns-vv-h');
+            if (sheldEl) {
+                sheldEl.style.removeProperty('height');
+                sheldEl.style.removeProperty('max-height');
+            }
             if ((window.scrollY || window.scrollX || doc.scrollTop) && (window.innerWidth || 0) <= 1000) {
                 try { window.scrollTo(0, 0); } catch { /* ignore */ }
             }
@@ -1070,8 +1108,8 @@ function installImeGuard() {
             iframeKeyboardOpen = false;
             reconcileOtherFocus();
         }
-        // 零 setTimeout 防抖：直接在下一动画帧同步视口高度，达到原生级 1:1 跟手响应
-        scheduleViewportSync();
+        // 零延迟同步更新：直接在当前帧同步设置 #sheld 高度，省去多等一帧 rAF 的滞后感
+        syncViewportMetrics();
     };
 
     const onWindowBlur = () => {
@@ -1142,6 +1180,11 @@ function installImeGuard() {
         setRootFlag('stNsOtherFocus', false);
         document.documentElement.style.removeProperty('--st-ns-vv-h');
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
+        const sheldEl = getSheldEl();
+        if (sheldEl) {
+            sheldEl.style.removeProperty('height');
+            sheldEl.style.removeProperty('max-height');
+        }
         textarea.style.minHeight = '';
     };
 }

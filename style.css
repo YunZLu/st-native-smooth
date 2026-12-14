@@ -83,6 +83,11 @@ html[data-st-ns-ime="1"] #bg1 {
         transition: none !important;
     }
 
+    /* 键盘动画期间冻结非末条消息的滚动锚点，避免键盘高度连续变化时浏览器每帧重算全列表滚动锚点 */
+    html[data-st-ns-ime="1"][data-st-ns-ime-anim="1"] #chat > .mes:not(.last_mes) {
+        overflow-anchor: none !important;
+    }
+
     html[data-st-ns-ime="1"][data-st-ns-ime-anim="1"] body::before {
         content: "";
         position: fixed;
@@ -340,8 +345,16 @@ html[data-st-ns-ime-anim="1"] #top-bar {
     transition: none !important;
 }
 
+/* 键盘升降动画期间暂停聊天消息的高耗时毛玻璃、阴影与文本阴影，把每帧合成耗时压到最低 */
+html[data-st-ns-ime-anim="1"] #chat {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    text-shadow: none !important;
+}
+
 html[data-st-ns-ime-anim="1"] #chat .mes {
     pointer-events: none !important;
+    box-shadow: none !important;
 }
 
 /* 5. 紧凑流畅动画模式：缩短抽屉与弹窗过渡时间，接近原生 App 响应 */
