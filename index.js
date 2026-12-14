@@ -1507,7 +1507,8 @@ function installScrollOptimizer() {
             return;
         }
         const best = findAnchorAtViewport();
-        if (best) {
+        // 尾楼（正在生成/重新生成/滑动切换的那一楼）交给酒馆自己管理，不做锚定，避免重新生成后视角被钉在旧位置
+        if (best && !best.classList.contains('last_mes') && best.nextElementSibling) {
             const rect = chatEl.getBoundingClientRect();
             anchorMesEl = best;
             lockedMesId = best.getAttribute('mesid') || '';
@@ -1529,6 +1530,7 @@ function installScrollOptimizer() {
             if (targetMes) anchorMesEl = targetMes;
         }
         if (!targetMes) return;
+        if (targetMes.classList.contains('last_mes') || !targetMes.nextElementSibling) return;
 
         const rect = chatEl.getBoundingClientRect();
         const newRelTop = targetMes.getBoundingClientRect().top - rect.top;
@@ -1605,6 +1607,10 @@ function installScrollOptimizer() {
     const onChatTouchEnd = () => {
         isUserTouchingChat = false;
     };
+    // 重新生成 / 滑动切换 / 删除楼层 / 开始生成：酒馆会重建尾楼并自行滚到底，立即释放锚点防止把视角钉在旧位置
+    for (const evName of ['GENERATION_STARTED', 'MESSAGE_SWIPED', 'MESSAGE_DELETED', 'MESSAGE_SENT', 'CHAT_CHANGED']) {
+        try { if (event_types[evName]) eventSource.on(event_types[evName], () => clearCurrentAnchor()); } catch { /* ignore */ }
+    }
 
     const onScroll = () => {
         if (!settings.enabled || selfAdjustingScroll || performance.now() < ignoreSelfScrollUntil) return;
