@@ -1267,7 +1267,9 @@ function installStreamResume(router, helpers = {}) {
                 if (currentBridgeRes && !currentBridgeRes.writableEnded) {
                     try { currentBridgeRes.end(); } catch { /* ignore */ }
                 }
-                const st = res.xStatus === 'aborted' ? 'aborted' : (res.xStatus === 'error' ? 'error' : 'completed');
+                const st = job.abortedByUser
+                    ? 'aborted'
+                    : (res.xStatus === 'aborted' ? 'aborted' : (res.xStatus === 'error' ? 'error' : 'completed'));
                 await finalizeJob(job, st);
                 return;
             }
@@ -1823,11 +1825,15 @@ function installStreamResume(router, helpers = {}) {
         const qKey = rawChatKey ? qualifyChatKey(reqHandle, rawChatKey) : '';
         const allowSavePartial = Boolean(req.body?.allowSavePartial);
         const forceObserver = Boolean(req.body?.forceObserver);
+        const triggerSource = String(req.body?.triggerSource || 'unknown').slice(0, 40);
+        const trustedVal = typeof req.body?.isTrusted === 'boolean' ? String(req.body.isTrusted) : 'unknown';
+        const uaShort = String(req.headers['user-agent'] || '').replace(/\s+/g, ' ').slice(0, 90);
 
         let targetJob = jobId ? jobs.get(jobId) : getRunningJobByChatKey(qKey);
         if (!targetJob || (targetJob.userHandle && targetJob.userHandle !== reqHandle)) {
             return res.json({ ok: true, found: false });
         }
+        appendServerLog('warn', targetJob, `收到停止请求 source=${triggerSource} trusted=${trustedVal} ua="${uaShort}"`);
         targetJob.abortedByUser = true;
         targetJob.allowSavePartial = allowSavePartial;
         targetJob.forceObserverAbort = forceObserver;
