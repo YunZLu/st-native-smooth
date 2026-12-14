@@ -917,15 +917,22 @@ function installImeGuard() {
         }
     };
 
+    let baseChatPadBottomPx = null;
     const setKbChatPad = (px) => {
         const next = Math.max(0, Math.round(px || 0));
         if (next === lastKbPadPx) return;
         lastKbPadPx = next;
-        const doc = document.documentElement;
+        const chatEl = document.getElementById('chat');
+        if (!chatEl) return;
         if (next > 0) {
-            doc.style.setProperty('--st-ns-kb-pad', `${next}px`);
+            if (baseChatPadBottomPx === null) {
+                const rawPad = parseFloat(getComputedStyle(chatEl).paddingBottom);
+                baseChatPadBottomPx = Number.isFinite(rawPad) ? rawPad : 0;
+            }
+            chatEl.style.paddingBottom = `${Math.round(baseChatPadBottomPx + next)}px`;
         } else {
-            doc.style.removeProperty('--st-ns-kb-pad');
+            chatEl.style.paddingBottom = '';
+            baseChatPadBottomPx = null;
         }
     };
 
@@ -1432,6 +1439,8 @@ function installScrollOptimizer() {
 
     const compensateAnchorShift = () => {
         if (!settings.enabled || selfAdjustingScroll || isUserTouchingChat) return;
+        const ds = document.documentElement.dataset;
+        if (ds.stNsScrolling === '1' || ds.stNsImeAnim === '1' || ds.stNsKbOpen === '1') return;
         if (document.body.classList.contains('st-ns-sending')) return;
         if (chatEl.querySelector('.edit_textarea, .reasoning_edit_textarea')) return;
 
@@ -1500,13 +1509,28 @@ function installScrollOptimizer() {
     };
     scanMesForHeight();
 
-    const onChatTouchStart = () => { isUserTouchingChat = true; };
+    const clearCurrentAnchor = () => {
+        anchorMesEl = null;
+        lockedMesId = '';
+        if (anchorRaf) {
+            cancelAnimationFrame(anchorRaf);
+            anchorRaf = 0;
+        }
+        refreshObservedNeighbors(null);
+    };
+
+    const onChatTouchStart = () => {
+        isUserTouchingChat = true;
+        clearCurrentAnchor();
+    };
     const onChatTouchEnd = () => {
         isUserTouchingChat = false;
     };
 
     const onScroll = () => {
         if (!settings.enabled || selfAdjustingScroll || performance.now() < ignoreSelfScrollUntil) return;
+        // 滑动与惯性滚动期间立即释放旧锚点，绝不把用户滑上去的视角拉回旧楼层
+        if (anchorMesEl || lockedMesId) clearCurrentAnchor();
         setRootFlag('stNsScrolling', true);
         clearTimeout(scrollTimer);
         scrollTimer = window.setTimeout(() => {
