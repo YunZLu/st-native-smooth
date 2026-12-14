@@ -1766,3 +1766,8 @@ html[data-st-ns-fsm-state="OBSERVER_STREAMING"][data-st-ns-observer-phase="waiti
     color: #ffa657 !important;
 }
 
+
+/* 数据库桌宠/提示开屏闸门：扩展全部加载且桌宠状态稳定前整层屏蔽，之后由脚本放开 */
+html[data-st-ns-acu-gate="1"] .acu-desk-pet-layer {
+    display: none !important;
+}
