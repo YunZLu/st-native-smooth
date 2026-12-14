@@ -4173,8 +4173,19 @@ function installTailCacheInstantLoad() {
         if (extensionsBootReady) return;
         extensionsBootReady = true;
         try { delete document.documentElement.dataset.stNsEarlyBootLock; } catch { /* ignore */ }
-        try { delete document.documentElement.dataset.stNsAcuGate; } catch { /* ignore */ }
         syncSendBootLockUi();
+        // 数据库闸门：必须等到真正可发送（扩展就绪 且 完整聊天已加载、尾楼预览已撤）才放开
+        const gateT0 = Date.now();
+        const releaseAcuGate = () => {
+            let blocked = false;
+            try { blocked = isBlockedByChatLoading(); } catch { /* ignore */ }
+            if (blocked && Date.now() - gateT0 < 20000) {
+                window.setTimeout(releaseAcuGate, 120);
+                return;
+            }
+            try { delete document.documentElement.dataset.stNsAcuGate; } catch { /* ignore */ }
+        };
+        releaseAcuGate();
     };
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', syncSendBootLockUi, { once: true });
