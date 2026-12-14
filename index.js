@@ -1356,9 +1356,43 @@ function installScrollOptimizer() {
     const PET_DRAG_SELECTOR = '#izumi-floating-window-v1, #daoyuan-feature-orb, #bp-switch-bubble, .acu-desk-pet-layer';
     let petDragTimer = 0;
     let pausedVideosDuringDrag = [];
-    const endPetDrag = () => {
+    let dragEl = null;
+    let dragActive = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let dragLastX = 0;
+    let dragLastY = 0;
+    let dragPointerId = 1;
+    let dragBaseTransform = '';
+    let dragBypassProxy = false;
+
+    const endPetDrag = (ev) => {
+        if (dragBypassProxy) return;
         clearTimeout(petDragTimer);
+        const finishedEl = dragEl;
+        const wasActive = dragActive;
+        const finalX = ev?.clientX ?? ev?.changedTouches?.[0]?.clientX ?? dragLastX;
+        const finalY = ev?.clientY ?? ev?.changedTouches?.[0]?.clientY ?? dragLastY;
+        const pid = ev?.pointerId ?? dragPointerId;
+        const baseTf = dragBaseTransform;
+
+        dragEl = null;
+        dragActive = false;
         setRootFlag('stNsDraggingPet', false);
+
+        if (wasActive && finishedEl && finishedEl.isConnected) {
+            finishedEl.style.transform = baseTf;
+            // 松手时一次性同步最终坐标给原脚本完成落位与持久化
+            dragBypassProxy = true;
+            try {
+                const moveInit = { bubbles: true, cancelable: true, clientX: finalX, clientY: finalY, pointerId: pid, isPrimary: true, buttons: 1 };
+                finishedEl.dispatchEvent(new PointerEvent('pointermove', moveInit));
+                finishedEl.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: finalX, clientY: finalY, buttons: 1 }));
+            } catch { /* ignore */ } finally {
+                dragBypassProxy = false;
+            }
+        }
+
         if (pausedVideosDuringDrag.length > 0) {
             const list = pausedVideosDuringDrag.splice(0, pausedVideosDuringDrag.length);
             for (const v of list) {
@@ -1368,30 +1402,66 @@ function installScrollOptimizer() {
             }
         }
     };
+
     const onPetPointerDown = (ev) => {
-        if (!settings.enabled) return;
+        if (!settings.enabled || dragBypassProxy) return;
         const target = ev.target;
-        if (target && target.nodeType === 1 && target.closest(PET_DRAG_SELECTOR)) {
-            setRootFlag('stNsDraggingPet', true);
-            if (pausedVideosDuringDrag.length === 0) {
-                document.querySelectorAll('video').forEach((v) => {
-                    if (!v.paused) {
-                        try {
-                            v.pause();
-                            pausedVideosDuringDrag.push(v);
-                        } catch { /* ignore */ }
-                    }
-                });
-            }
-            clearTimeout(petDragTimer);
-            petDragTimer = window.setTimeout(endPetDrag, 4000);
+        const petEl = target && target.nodeType === 1 ? target.closest(PET_DRAG_SELECTOR) : null;
+        if (!petEl) return;
+        if (dragEl === petEl) return;
+
+        const pt = ev.touches?.[0] || ev;
+        dragEl = petEl;
+        dragActive = false;
+        dragStartX = pt.clientX || 0;
+        dragStartY = pt.clientY || 0;
+        dragLastX = dragStartX;
+        dragLastY = dragStartY;
+        dragPointerId = ev.pointerId ?? 1;
+        dragBaseTransform = petEl.style.transform || '';
+
+        setRootFlag('stNsDraggingPet', true);
+        if (pausedVideosDuringDrag.length === 0) {
+            document.querySelectorAll('video').forEach((v) => {
+                if (!v.paused) {
+                    try {
+                        v.pause();
+                        pausedVideosDuringDrag.push(v);
+                    } catch { /* ignore */ }
+                }
+            });
         }
+        clearTimeout(petDragTimer);
+        petDragTimer = window.setTimeout(() => endPetDrag(null), 4000);
+    };
+
+    const onPetPointerMoveCapture = (ev) => {
+        if (!dragEl || dragBypassProxy) return;
+        const pt = ev.touches?.[0] || ev;
+        const cx = pt.clientX;
+        const cy = pt.clientY;
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+
+        const dx = cx - dragStartX;
+        const dy = cy - dragStartY;
+        if (!dragActive) {
+            if ((dx * dx + dy * dy) < 16) return;
+            dragActive = true;
+        }
+        dragLastX = cx;
+        dragLastY = cy;
+        // 屏蔽原脚本每帧重排级 pointermove 回调，仅用 GPU translate3d 0ms 跟手位移
+        ev.stopImmediatePropagation();
+        dragEl.style.transform = `${dragBaseTransform ? `${dragBaseTransform} ` : ''}translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
     };
 
     chatEl.addEventListener('scroll', onScroll, { passive: true });
     chatEl.addEventListener('touchmove', onScroll, { passive: true });
     document.addEventListener('pointerdown', onPetPointerDown, { capture: true, passive: true });
     document.addEventListener('touchstart', onPetPointerDown, { capture: true, passive: true });
+    window.addEventListener('pointermove', onPetPointerMoveCapture, { capture: true, passive: true });
+    window.addEventListener('touchmove', onPetPointerMoveCapture, { capture: true, passive: true });
+    window.addEventListener('mousemove', onPetPointerMoveCapture, { capture: true, passive: true });
     window.addEventListener('pointerup', endPetDrag, { capture: true, passive: true });
     window.addEventListener('pointercancel', endPetDrag, { capture: true, passive: true });
     window.addEventListener('touchend', endPetDrag, { capture: true, passive: true });
@@ -1402,12 +1472,16 @@ function installScrollOptimizer() {
         chatEl.removeEventListener('touchmove', onScroll);
         document.removeEventListener('pointerdown', onPetPointerDown, { capture: true });
         document.removeEventListener('touchstart', onPetPointerDown, { capture: true });
+        window.removeEventListener('pointermove', onPetPointerMoveCapture, { capture: true });
+        window.removeEventListener('touchmove', onPetPointerMoveCapture, { capture: true });
+        window.removeEventListener('mousemove', onPetPointerMoveCapture, { capture: true });
         window.removeEventListener('pointerup', endPetDrag, { capture: true });
         window.removeEventListener('pointercancel', endPetDrag, { capture: true });
         window.removeEventListener('touchend', endPetDrag, { capture: true });
         window.removeEventListener('touchcancel', endPetDrag, { capture: true });
         clearTimeout(scrollTimer);
         clearTimeout(petDragTimer);
+        endPetDrag(null);
         setRootFlag('stNsScrolling', false);
         setRootFlag('stNsDraggingPet', false);
     };

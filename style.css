@@ -460,12 +460,25 @@ html[data-st-ns-panel-isolation="1"] .acu-desk-pet-layer {
     will-change: transform, left, top;
 }
 
-/* 拖动悬浮窗瞬间：彻底移除 left/top/transform 过渡避免黏滞拖拽，并暂避重容器模糊合成让出全部帧率 */
+/* 拖动悬浮窗独占模式：屏蔽背景与 1.6 万个设置面板节点的渲染/命中/布局重算，只关注当前悬浮窗 */
 html[data-st-ns-dragging-pet="1"] #izumi-floating-window-v1,
 html[data-st-ns-dragging-pet="1"] #daoyuan-feature-orb,
 html[data-st-ns-dragging-pet="1"] #bp-switch-bubble,
 html[data-st-ns-dragging-pet="1"] .acu-desk-pet-layer {
     transition: none !important;
+}
+
+html[data-st-ns-dragging-pet="1"] #top-settings-holder {
+    content-visibility: hidden !important;
+    pointer-events: none !important;
+}
+
+html[data-st-ns-dragging-pet="1"] #sheld,
+html[data-st-ns-dragging-pet="1"] #bg1,
+html[data-st-ns-dragging-pet="1"] #bg_custom,
+html[data-st-ns-dragging-pet="1"] #top-bar {
+    contain: strict !important;
+    pointer-events: none !important;
 }
 
 html[data-st-ns-dragging-pet="1"][data-st-ns-blur="smart"] #top-bar,
