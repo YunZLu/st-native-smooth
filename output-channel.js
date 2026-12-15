@@ -91,17 +91,31 @@ function detectOutputChannelTools(payload) {
     if (isOutputChannelDisabled()) return names;
     const configured = getConfiguredToolNames();
     const tools = Array.isArray(payload?.tools) ? payload.tools : [];
+    const declaredBareNames = new Set();
+    let hasWaveContextTool = false;
     for (const t of tools) {
         if (!t || typeof t !== 'object') continue;
         const fn = t.function && typeof t.function === 'object' ? t.function : t;
         const rawName = typeof fn.name === 'string' ? fn.name.trim() : '';
         if (!rawName) continue;
         const bare = normalizeToolName(rawName);
+        declaredBareNames.add(bare);
         const desc = String(fn.description || '');
+        if (bare === 'wave_context_reference' || /本轮续写资料/.test(desc)) hasWaveContextTool = true;
         const matched = configured.has(bare)
             || isOutputChannelDescription(desc)
             || (isOutputChannelSchema(fn.parameters) && /(输出|回复|reply|output|final|完整)/i.test(desc));
         if (matched) names.add(bare);
+    }
+    // 兜底：浪潮预设的搬运工具（wave_context_reference）在请求里、但 actual_content 工具定义没被注入时，
+    // 仍按已知输出通道名接管响应里的 actual_content 伪工具调用。
+    // 典型场景：预设前端脚本在沙箱 iframe 里 fetch 钩子失配，没能把 actual_content 注入请求，
+    // 但上游仍按约定返回该伪工具调用；此时服务端照样把正文解包出来。
+    // 普通带工具的请求（没有浪潮搬运工具）不会触发此兜底，避免影响真实客户端工具。
+    if (hasWaveContextTool) {
+        for (const n of configured) {
+            if (!declaredBareNames.has(n)) names.add(n);
+        }
     }
     return names;
 }
