@@ -82,7 +82,7 @@ function buildSsrStyleContent(rootVarsCss, stylesCss) {
         return '';
     });
     const safeImports = imports.join('\n').replace(/<\/style/gi, '<\\/style');
-    const TRANSIENT_SSR_VAR_RE = /--(?:st-ns-playlist-poster|st-ns-vv-h|st-ns-textarea-max-h|st-ns-kb-h|doc-height)\s*:[^;]+;?/gi;
+    const TRANSIENT_SSR_VAR_RE = /--(?:st-ns-playlist-poster|st-ns-vv-h|st-ns-textarea-max-h|st-ns-kb-h|st-ns-ime-lift|st-ns-topbar-bottom|st-ns-playerbar-bottom|doc-height)\s*:[^;{}]+;?/gi;
     const cleanedRootVars = rootVarsCss
         ? String(rootVarsCss).replace(TRANSIENT_SSR_VAR_RE, '').trim()
         : '';
