@@ -129,13 +129,16 @@ function getLastMesFingerprint(msg) {
 function slimTailEntry(value) {
     if (!value || !value.header || !Array.isArray(value.tail)) return value;
     const h = value.header;
+    const meta = h.chat_metadata && typeof h.chat_metadata === 'object' ? h.chat_metadata : {};
     return {
         ...value,
         header: {
             user_name: h.user_name || 'unused',
             character_name: h.character_name || 'unused',
             ...(h.create_date ? { create_date: h.create_date } : {}),
-            chat_metadata: {},
+            // 仅保留 integrity（极小且关键）：避免酒馆 getChat 在尾楼秒开阶段发现缺少 integrity 而随机重铸，
+            // 也避免后续任何保存携带随机 integrity 与磁盘不一致
+            chat_metadata: meta.integrity ? { integrity: meta.integrity } : {},
         },
     };
 }
@@ -3875,8 +3878,16 @@ function installTailCacheInstantLoad() {
                     saveTailIdle();
                 }
             } else if (pendingFullLoad?.token === loadInfo.token) {
-                pendingFullLoad = null;
-                setTailSyncStatus('hidden', '');
+                // 后台拉取结果不是有效全量数组（如接口异常返回 {} / 空数组）：若已知原聊天多于尾楼，必须保持保存锁，
+                // 绝不能让页面停留在"只有尾楼"的状态还能把残片写回磁盘
+                if (typeof loadInfo.cachedTotal === 'number' && loadInfo.cachedTotal > TAIL_CACHE_COUNT) {
+                    tailOnlyCorruptedKey = loadInfo.key;
+                    pendingFullLoad = null;
+                    setTailSyncStatus('error', '⚠️ 完整聊天后台加载异常（已锁定保存防覆盖），请刷新重试');
+                } else {
+                    pendingFullLoad = null;
+                    setTailSyncStatus('hidden', '');
+                }
             }
         } catch (err) {
             console.warn('[st-native-smooth] 后台加载完整聊天失败:', err);
@@ -3932,8 +3943,36 @@ function installTailCacheInstantLoad() {
             const isTailOnlyLocked = Boolean(tailOnlyCorruptedKey && curChatKey && tailOnlyCorruptedKey === curChatKey);
             const isTailPreviewOnly = Boolean(globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]'));
             const isStreamFsmLocked = Boolean(globalThis.__stNsIsStreamSaveLocked?.(curRawChatKey));
-            if (pendingFullLoad || activeChatGetInFlight > 0 || isTailPreviewOnly || isTailOnlyLocked || isStreamFsmLocked) {
+            // 兜底：即使 pendingFullLoad 已被其它路径清掉，只要待保存内容仍是"尾楼残片"（与尾缓存片段首尾一致、且楼层数明显少于已知总楼数），也拦截保存并尝试从服务端重载全量
+            let isTailSliceSave = false;
+            try {
+                if (!selected_group && curChatKey && typeof init?.body === 'string') {
+                    const saveBodyProbe = JSON.parse(init.body);
+                    const savingMsgs = Array.isArray(saveBodyProbe?.chat) ? saveBodyProbe.chat.slice(1) : null;
+                    const cachedTail = tailMemCache.get(curChatKey) || getLastTailLocal(curChatKey);
+                    if (savingMsgs && cachedTail && Array.isArray(cachedTail.tail) && cachedTail.tail.length > 0) {
+                        const knownTotal = Number(cachedTail.totalCount) || 0;
+                        const tailLen = cachedTail.tail.length;
+                        if (knownTotal > tailLen + 1 && savingMsgs.length >= 1 && savingMsgs.length <= tailLen) {
+                            const sameHead = getLastMesFingerprint(savingMsgs[0]) === getLastMesFingerprint(cachedTail.tail[0]);
+                            const sameEnd = getLastMesFingerprint(savingMsgs[savingMsgs.length - 1]) === getLastMesFingerprint(cachedTail.tail[tailLen - 1]);
+                            if (sameHead && sameEnd) isTailSliceSave = true;
+                        }
+                    }
+                }
+            } catch { /* ignore */ }
+            if (pendingFullLoad || activeChatGetInFlight > 0 || isTailPreviewOnly || isTailOnlyLocked || isStreamFsmLocked || isTailSliceSave) {
                 console.debug('[st-native-smooth] 已拦截受保护状态下的 saveChat，保护原聊天文件不被覆盖');
+                if (isTailSliceSave && !pendingFullLoad) {
+                    const nowTs = Date.now();
+                    if (nowTs - (globalThis.__stNsLastTailSliceReloadAt || 0) > 8000) {
+                        globalThis.__stNsLastTailSliceReloadAt = nowTs;
+                        try { setTailSyncStatus('syncing', '⚡ 检测到尾楼残片，正在从服务端同步完整聊天...'); } catch { /* ignore */ }
+                        setTimeout(() => {
+                            try { globalThis.__stNsReloadCurrentChatFromServer?.(); } catch { /* ignore */ }
+                        }, 0);
+                    }
+                }
                 return new Response(JSON.stringify({ result: 'ok' }), {
                     status: 200,
                     headers: { 'Content-Type': 'application/json' },
@@ -3945,9 +3984,12 @@ function installTailCacheInstantLoad() {
         // 注：#chat 为空表示处于初始化或切换聊天流程（clearChat 后），以此精确区分“聊天管理列表预读”
         const chatEl = isChatGetEndpoint ? document.getElementById('chat') : null;
         const isActiveChatLoad = isChatGetEndpoint && (!chatEl || chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"])').length === 0);
+        // 仅拦截酒馆自身 getChat 发出的请求（它固定带 cache: 'no-cache'）：
+        // 其它扩展/脚本（如前端助手、数据库、分支工具）调用 /api/chats/get 时必须拿到完整聊天，绝不能被尾楼残片误导
         if (settings.enabled && settings.tailCacheInstantLoad
             && isChatGetEndpoint
             && typeof init?.body === 'string'
+            && init?.cache === 'no-cache'
             && isActiveChatLoad) {
             let body = null;
             try { body = JSON.parse(init.body); } catch { /* ignore */ }
@@ -3987,7 +4029,7 @@ function installTailCacheInstantLoad() {
                                     file_name: body.file_name,
                                     count: TAIL_CACHE_COUNT,
                                 }),
-                                signal: AbortSignal.timeout(6000),
+                                signal: AbortSignal.timeout(15000),
                             });
                             trace.srvStatus = tailRes.status;
                             trace.srvMs = Math.round(performance.now() - tRace);
@@ -4073,9 +4115,15 @@ function installTailCacheInstantLoad() {
                     loadFullChatInBackground(pendingFullLoad, input, init);
                     recordStartupApi(urlStr, 2, cacheSource === 'SERVER-TAIL' ? '服务端尾楼秒开' : '尾楼缓存秒开');
 
+                    // 明确标记这是"仅尾楼残片"的临时响应，任何调用方都可据此识别并等待/重取全量
                     return new Response(JSON.stringify([cached.header, ...cached.tail]), {
                         status: 200,
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-ST-NS-Tail-Only': '1',
+                            'X-ST-NS-Tail-Count': String(cached.tail.length),
+                            'X-ST-NS-Tail-Total': String(Number(cached.totalCount) || 0),
+                        },
                     });
                 }
 
@@ -4173,13 +4221,14 @@ function installTailCacheInstantLoad() {
                 if (newRev) setChatRev(saveChatRevKey, newRev);
             } else if (res.status === 409) {
                 res.clone().json().then((errBody) => {
-                    if (errBody?.error === 'chat_rev_conflict') {
+                    const guardCode = String(errBody?.error || '');
+                    if (guardCode === 'chat_rev_conflict' || guardCode === 'cliff_truncation_guard' || guardCode === 'integrity_loss_guard') {
                         const now = Date.now();
                         if (now - lastConflictToastAt > 4000) {
                             lastConflictToastAt = now;
                             try {
                                 toastr?.warning?.(
-                                    '检测到该聊天记录已在其他页面或后端更新，已拦截当前旧页面的覆盖保存以防丢失数据，请刷新或重进聊天同步最新内容。',
+                                    String(errBody?.message || '检测到该聊天记录已在其他页面或后端更新，已拦截当前旧页面的覆盖保存以防丢失数据，请刷新或重进聊天同步最新内容。'),
                                     '酒馆伴侣 · 数据保护',
                                     { timeOut: 7000 },
                                 );
