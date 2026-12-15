@@ -171,6 +171,22 @@ const CSS_SNAPSHOT_IDB_KEY = '__css_snapshot_v1__';
 const CSS_SNAPSHOT_MAX_BYTES = 1024 * 1024; // 同步快照上限 1MB，完整缓存现代化界面全部主骨架与菜单抽屉样式
 const CSS_SNAPSHOT_IDB_MAX_BYTES = 1536 * 1024;
 const CDN_CACHE_MAX_BYTES = 8 * 1024 * 1024; // 单文件最大缓存 8MB
+// 仅属于运行时瞬时状态的 CSS 变量，绝不能进入样式快照 / SSR 内联样式，否则刷新后会残留（如输入框卡在键盘抬升位置）
+const TRANSIENT_CSS_VAR_NAMES = [
+    'st-ns-playlist-poster',
+    'st-ns-vv-h',
+    'st-ns-textarea-max-h',
+    'st-ns-kb-h',
+    'st-ns-ime-lift',
+    'st-ns-topbar-bottom',
+    'st-ns-playerbar-bottom',
+    'doc-height',
+];
+const TRANSIENT_CSS_VAR_SET = new Set(TRANSIENT_CSS_VAR_NAMES.map((n) => `--${n}`));
+const TRANSIENT_CSS_VAR_RE = /--(?:st-ns-playlist-poster|st-ns-vv-h|st-ns-textarea-max-h|st-ns-kb-h|st-ns-ime-lift|st-ns-topbar-bottom|st-ns-playerbar-bottom|doc-height)\s*:[^;{}]+;?/gi;
+function stripTransientCssVars(cssText) {
+    return String(cssText || '').replace(TRANSIENT_CSS_VAR_RE, '');
+}
 
 const CDN_CACHE_HOSTS = new Set([
     'cdn.jsdelivr.net',
@@ -510,6 +526,17 @@ function isUserScrolling() {
 
 function isUserTyping() {
     return document.documentElement?.dataset?.stNsTyping === '1';
+}
+
+// 以酒馆真实 UI 状态判断是否正在生成：避免某些插件在启动期触发一次 GENERATION_STARTED 却未发 ENDED，
+// 导致 __stNsGenerating 永久为 true 而卡死向上回填/后台预热
+function isStGenerationActive() {
+    const stopBtn = document.getElementById('mes_stop');
+    if (stopBtn) {
+        const disp = stopBtn.style.display || getComputedStyle(stopBtn).display;
+        if (disp && disp !== 'none') return true;
+    }
+    return Boolean(document.querySelector('#chat .mes_streaming'));
 }
 
 /**
@@ -954,11 +981,9 @@ function installImeGuard() {
         lastImeLiftPx = next;
         setRootFlag('stNsImeLifting', next > 0);
         const doc = document.documentElement;
-        if (next > 0) {
-            doc.style.setProperty('--st-ns-ime-lift', `${next}px`);
-        } else {
-            doc.style.removeProperty('--st-ns-ime-lift');
-        }
+        // 始终写入行内变量：即使旧样式快照/SSR 中残留了 :root 的 --st-ns-ime-lift，
+        // 行内 0px 也能覆盖它，避免收起键盘后输入框仍停在缓存抬升位置
+        doc.style.setProperty('--st-ns-ime-lift', `${next}px`);
     };
 
     let baseChatPadBottomPx = null;
@@ -1445,6 +1470,7 @@ function installScrollOptimizer() {
     let selfAdjustingScroll = false;
     let ignoreSelfScrollUntil = 0;
     let anchorRaf = 0;
+    let scanHeightTimer = 0;
     let observedResizeList = [];
 
     const findAnchorAtViewport = () => {
@@ -1535,7 +1561,7 @@ function installScrollOptimizer() {
         const rect = chatEl.getBoundingClientRect();
         const newRelTop = targetMes.getBoundingClientRect().top - rect.top;
         const diff = newRelTop - anchorRelTop;
-        if (Math.abs(diff) > 1 && Math.abs(diff) < 12000) {
+        if (Math.abs(diff) > 1 && Math.abs(diff) < 60000) {
             selfAdjustingScroll = true;
             ignoreSelfScrollUntil = performance.now() + 90;
             chatEl.scrollTop = Math.max(0, (chatEl.scrollTop || 0) + diff);
@@ -1554,10 +1580,12 @@ function installScrollOptimizer() {
 
     // 仅监听直接子楼层增删（subtree: false），绝不监听属性/子树变化
     const anchorMo = typeof MutationObserver === 'function' ? new MutationObserver((mutations) => {
-        if (!anchorMesEl && !lockedMesId) return;
         for (const m of mutations) {
             if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
-                scheduleAnchorCompensate();
+                if (anchorMesEl || lockedMesId) scheduleAnchorCompensate();
+                // 新插入的楼层（回填/自动加载）也需要尽快纳入高度测量，测量后才会启用离屏虚拟化
+                clearTimeout(scanHeightTimer);
+                scanHeightTimer = window.setTimeout(() => scanMesForHeight(), 120);
                 break;
             }
         }
@@ -1567,13 +1595,26 @@ function installScrollOptimizer() {
     }
 
     // 记忆已渲染 .mes 的真实高度到 contain-intrinsic-size（直接读取 IO 自带几何信息，零额外重排）
+    // 仅对“已被真实测量过”的楼层打上 data-st-ns-cv="1" 后才启用 content-visibility:auto，
+    // 这样离屏跳过时使用的就是真实高度，滚回视野不会突然撑开导致尾楼被推走。
     const mesHeightIo = typeof IntersectionObserver === 'function' ? new IntersectionObserver((entries) => {
         for (const entry of entries) {
-            if (!entry.isIntersecting) {
-                const h = Math.round(entry.boundingClientRect?.height || 0);
-                if (h > 40) {
-                    entry.target.style.setProperty('contain-intrinsic-size', `auto ${h}px`);
-                }
+            const el = entry.target;
+            if (!el || el.classList?.contains('last_mes')) continue;
+            const h = Math.round(entry.boundingClientRect?.height || 0);
+            if (h <= 40) continue;
+            // contain-intrinsic-size 作用于内容盒，而 boundingClientRect 含 padding；减去上下 padding 避免每次测量累积 20px 漂移
+            let padV = 0;
+            try {
+                const cs = getComputedStyle(el);
+                padV = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+            } catch { /* ignore */ }
+            const contentH = Math.max(1, Math.round(h - padV));
+            // 注意不能用 contain-intrinsic-size: auto <h>px：auto 会优先使用浏览器记住的旧尺寸（可能是 20px 的塌陷值），
+            // 必须写成固定 <h>px，离屏跳过时才严格等于真实测量高度
+            el.style.setProperty('contain-intrinsic-size', `${contentH}px`);
+            if (!entry.isIntersecting && el.dataset.stNsCv !== '1') {
+                el.dataset.stNsCv = '1';
             }
         }
     }, { root: chatEl, rootMargin: '600px 0px' }) : null;
@@ -1634,7 +1675,7 @@ function installScrollOptimizer() {
         if (!snap?.el || !snap.el.isConnected) return;
         const afterTop = snap.el.getBoundingClientRect().top;
         const diff = afterTop - snap.beforeTop;
-        if (Math.abs(diff) > 1 && Math.abs(diff) < 20000) {
+        if (Math.abs(diff) > 1 && Math.abs(diff) < 200000) {
             selfAdjustingScroll = true;
             ignoreSelfScrollUntil = performance.now() + 90;
             chatEl.scrollTop = Math.max(0, (chatEl.scrollTop || 0) + diff);
@@ -1794,6 +1835,7 @@ function installScrollOptimizer() {
         window.removeEventListener('touchend', endPetDrag, { capture: true });
         window.removeEventListener('touchcancel', endPetDrag, { capture: true });
         clearTimeout(scrollTimer);
+        clearTimeout(scanHeightTimer);
         clearTimeout(petDragTimer);
         endPetDrag(null);
         setRootFlag('stNsScrolling', false);
@@ -1929,7 +1971,7 @@ function installInstantLastFloor() {
         const needScrollableBoot = currentCount <= 2 || chatEl.scrollHeight <= chatEl.clientHeight + 60;
         if (pendingFullLoad
             || (!needScrollableBoot && globalThis.__stNsChatSyncing)
-            || globalThis.__stNsGenerating
+            || isStGenerationActive()
             || document.documentElement?.dataset?.stNsImeAnim === '1'
             || (performance.now() - lastScrollAt < 650)
             || (performance.now() - lastPointerAt < 1800)
@@ -2146,8 +2188,9 @@ function installInstantLastFloor() {
             if (mesEl) {
                 const curOffset = mesEl.getBoundingClientRect().top - chatEl.getBoundingClientRect().top;
                 const delta = curOffset - swipeAnchorOffset;
-                if (Math.abs(delta) > 40) {
-                    chatEl.scrollTop += delta;
+                // 只做小幅视口修正，绝不因离屏重排/高度异常把 scrollTop 推飞
+                if (Math.abs(delta) > 8 && Math.abs(delta) < 4000) {
+                    chatEl.scrollTop = Math.max(0, (chatEl.scrollTop || 0) + delta);
                 }
             }
         }
@@ -2234,6 +2277,21 @@ let pendingFullLoad = null;
 let tailLoadToken = 0;
 let tailSyncPillTimer = 0;
 
+// 尾楼缓存后台补全/安全重载后，DOM 被 printMessages() 重建过；必须补发 CHAT_LOADED，
+// 让前端助手（JS-Slash-Runner）等监听 chatLoaded 的扩展重新把 ```html 块挂载成 iframe，
+// 否则新渲染出来的楼层会一直停留在原始前端代码块。
+function emitChatLoadedAfterRerender() {
+    try {
+        const id = typeof this_chid !== 'undefined' ? this_chid : null;
+        const character = (id !== null && typeof characters !== 'undefined' && characters?.[id]) ? characters[id] : null;
+        return Promise.resolve(eventSource.emit(event_types.CHAT_LOADED, { detail: { id, character } }))
+            .catch((err) => console.warn('[st-native-smooth] 补发 CHAT_LOADED 异常:', err));
+    } catch (err) {
+        console.warn('[st-native-smooth] 补发 CHAT_LOADED 异常:', err);
+        return Promise.resolve();
+    }
+}
+
 const bootMetrics = {
     extInitMs: Math.round(performance.now()),
     settingsLoadedMs: null,
@@ -2265,16 +2323,24 @@ function applyCssSnapshotText(parsed) {
         el.id = 'st_ns_css_snapshot';
         (document.head || document.documentElement).appendChild(el);
     }
-    const cleanRootVars = String(parsed.rootVarsCss || '')
-        .replace(/--(?:st-ns-playlist-poster|st-ns-vv-h|st-ns-textarea-max-h|st-ns-kb-h|doc-height)\s*:[^;]+;?/gi, '')
-        .trim();
-    const cleanStylesCss = String(parsed.stylesCss || '')
-        .replace(/--(?:st-ns-playlist-poster|st-ns-vv-h|st-ns-textarea-max-h|st-ns-kb-h|doc-height)\s*:[^;]+;?/gi, '');
+    const cleanRootVars = stripTransientCssVars(parsed.rootVarsCss).trim();
+    const cleanStylesCss = stripTransientCssVars(parsed.stylesCss);
     el.textContent = `${cleanRootVars ? `:root,body {\n${cleanRootVars}\n}\n` : ''}${cleanStylesCss}`;
     if (document.body && Array.isArray(parsed.bodyClasses)) {
         for (const cls of parsed.bodyClasses) {
             if (cls) document.body.classList.add(cls);
         }
+    }
+}
+
+// 兼容修复历史快照：若已内联的 SSR 样式或旧快照里残留了运行时瞬时变量，启动时立即剔除
+function sanitizeExistingSnapshotStyles() {
+    for (const id of ['st_ns_ssr_css', 'st_ns_css_snapshot']) {
+        const node = document.getElementById(id);
+        if (!node) continue;
+        const raw = node.textContent || '';
+        const cleaned = stripTransientCssVars(raw);
+        if (cleaned !== raw) node.textContent = cleaned;
     }
 }
 
@@ -2288,6 +2354,7 @@ function applyCssSnapshotEarly() {
         try { localStorage.removeItem(CSS_SNAPSHOT_KEY); } catch { /* ignore */ }
         return;
     }
+    sanitizeExistingSnapshotStyles();
     // 若后端已通过 SSR 内联注入了 #st_ns_ssr_css，则无需重复注入 #st_ns_css_snapshot
     if (document.getElementById('st_ns_ssr_css')) {
         return;
@@ -2415,11 +2482,7 @@ function captureCssSnapshot() {
                 if (
                     prop
                     && prop.startsWith('--')
-                    && prop !== '--st-ns-playlist-poster'
-                    && prop !== '--st-ns-vv-h'
-                    && prop !== '--st-ns-textarea-max-h'
-                    && prop !== '--st-ns-kb-h'
-                    && prop !== '--doc-height'
+                    && !TRANSIENT_CSS_VAR_SET.has(prop)
                 ) {
                     const val = targetStyle.getPropertyValue(prop);
                     if (val) varMap.set(prop, val.trim());
@@ -2501,8 +2564,8 @@ function captureCssSnapshot() {
         // 避免启动期主题/扩展二次重插 <style> 时输入框短暂回退成原生样式；仅在主题/设置变更后移除旧 SSR 节点。
         document.getElementById('st_ns_css_snapshot')?.remove();
 
-        const rootVarsCss = varLines.join('');
-        const stylesCss = styleParts.join('\n');
+        const rootVarsCss = stripTransientCssVars(varLines.join(''));
+        const stylesCss = stripTransientCssVars(styleParts.join('\n'));
         const snapSig = `${rootVarsCss.length}:${stylesCss.length}:${bodyClasses.join(',')}:${stylesCss.slice(0, 80)}:${stylesCss.slice(-80)}`;
         if (snapSig === lastCapturedSnapSig) {
             return;
@@ -3584,6 +3647,8 @@ function installTailCacheInstantLoad() {
             chatEl.innerHTML = '';
             applySmartTruncation();
             await printMessages();
+            // 重绘后补发 CHAT_LOADED，让前端助手重新挂载 ```html 楼层为 iframe
+            emitChatLoadedAfterRerender();
         }
 
         // 恢复用户输入草稿
@@ -3740,6 +3805,8 @@ function installTailCacheInstantLoad() {
                             chatEl.innerHTML = '';
                             applySmartTruncation();
                             await printMessages();
+                            // 重绘后补发 CHAT_LOADED，让前端助手重新挂载 ```html 楼层为 iframe
+                            emitChatLoadedAfterRerender();
                             saveTailIdle();
                         }
                     }
@@ -4297,7 +4364,7 @@ function installBackgroundPrewarmer(origFetch) {
     const waitIdle = () => new Promise((resolve) => {
         const check = () => {
             const busy = pendingFullLoad
-                || isGenerating
+                || isStGenerationActive()
                 || document.visibilityState !== 'visible'
                 || isUserTyping()
                 || isUserScrolling();
@@ -4588,7 +4655,6 @@ function installOffscreenIframeObserver() {
 
     const FREEZE_STYLE_ID = 'st_ns_iframe_freeze';
     const observed = new WeakSet();
-    const pendingRafByFrame = new WeakMap();
     const cleanups = [];
 
     const isRecentHotMes = (el) => {
@@ -4596,71 +4662,24 @@ function installOffscreenIframeObserver() {
         return Boolean(mes && (!mes.nextElementSibling || !mes.nextElementSibling.nextElementSibling));
     };
 
-    const patchIframeRaf = (el) => {
-        try {
-            const win = el.contentWindow;
-            if (!win || win.__stNsRafPatched || typeof win.requestAnimationFrame !== 'function') return;
-            win.__stNsRafPatched = true;
-            const origRaf = win.requestAnimationFrame.bind(win);
-            const origCancel = typeof win.cancelAnimationFrame === 'function' ? win.cancelAnimationFrame.bind(win) : null;
-            let seq = 1;
-            const pausedQueue = new Map();
-
-            const flushPaused = () => {
-                if (el.dataset.stNsOffscreen === '1' || pausedQueue.size === 0) return;
-                const items = Array.from(pausedQueue.entries());
-                pausedQueue.clear();
-                for (const [, cb] of items) {
-                    try { origRaf(cb); } catch { /* ignore */ }
-                }
-            };
-            pendingRafByFrame.set(el, flushPaused);
-
-            win.requestAnimationFrame = (cb) => {
-                if (typeof cb !== 'function') return 0;
-                if (el.dataset.stNsOffscreen === '1') {
-                    const id = -(seq++);
-                    pausedQueue.set(id, cb);
-                    return id;
-                }
-                return origRaf(cb);
-            };
-            if (origCancel) {
-                win.cancelAnimationFrame = (id) => {
-                    if (typeof id === 'number' && id < 0) {
-                        pausedQueue.delete(id);
-                        return;
-                    }
-                    return origCancel(id);
-                };
-            }
-        } catch {
-            // 跨域 iframe 静默跳过
-        }
-    };
-
+    // 仅暂停离屏 iframe 内的装饰动画；绝不劫持 iframe 的 requestAnimationFrame，
+    // 也绝不对 iframe 设置 content-visibility / contain-intrinsic-size：
+    // JS-Slash-Runner 的 iframe 靠内部 rAF + ResizeObserver 测量 body.scrollHeight 回写高度，
+    // 拦截 rAF 或跳过渲染会让高度测量滞后/失真，滚回视野时 iframe 突然撑开把尾楼推走或只显示半截。
     const syncIframeFreezeState = (el, offscreen) => {
         try {
             const doc = el.contentDocument || el.contentWindow?.document;
             if (!doc || !doc.head) return;
-            patchIframeRaf(el);
             const existing = doc.getElementById(FREEZE_STYLE_ID);
             if (offscreen) {
-                // 冻结前锁定当前真实高度到 contain-intrinsic-size，避免离屏/回屏高度跳动
-                const parsedH = parseInt(el.style.height || '0', 10) || el.offsetHeight || 0;
-                if (parsedH > 40) {
-                    el.style.setProperty('contain-intrinsic-size', `auto ${parsedH}px`);
-                }
                 if (!existing) {
                     const st = doc.createElement('style');
                     st.id = FREEZE_STYLE_ID;
                     st.textContent = '*, *::before, *::after { animation-play-state: paused !important; transition: none !important; }';
                     doc.head.appendChild(st);
                 }
-            } else {
-                if (existing) existing.remove();
-                const flush = pendingRafByFrame.get(el);
-                if (flush) flush();
+            } else if (existing) {
+                existing.remove();
             }
         } catch {
             // 跨域或尚未就绪的 iframe 静默跳过
@@ -7061,11 +7080,43 @@ function installEventStagger() {
         }
     });
 
+    // 前端助手 (JS-Slash-Runner) 的 better_message_to_load 会监听以下事件，并根据 power_user.chat_truncation
+    // 删除 #chat 中多余的旧楼层。我们为了秒开把 chat_truncation 设为 2，若不加保护，每次发送/生成结束/删除楼层都会：
+    // 1) 把 DOM 裁剪到只剩最后 2 条 → 页面高度骤减，视角跳到很上面、尾楼被推走；
+    // 2) 被删楼层的 iframe runtime 仍留在前端助手 store 中，之后滚回去重加载时被判定“已渲染”而不再挂载 iframe，
+    //    导致召回等 ```html 楼层变成原始代码块（半截前端代码）。
+    // 因此在派发这些事件期间临时抬高 chat_truncation（让前端助手的裁剪成为 no-op），事件链结束后恢复。
+    const TRUNCATION_GUARD_EVENTS = new Set([
+        event_types.USER_MESSAGE_RENDERED,
+        event_types.CHARACTER_MESSAGE_RENDERED,
+        event_types.MESSAGE_DELETED,
+    ].filter(Boolean));
+
     eventSource.emit = async function stNsEmit(event, ...args) {
         const isInitEvent = settings.enabled && event === event_types.APP_INITIALIZED;
         const isHeavyChatEvent = settings.enabled
             && (event === event_types.CHAT_CHANGED || event === event_types.CHAT_LOADED);
-        if ((!isHeavyChatEvent && !isInitEvent) || typeof this.events?.[event] !== 'object') {
+        if (!isHeavyChatEvent && !isInitEvent) {
+            if (settings.enabled && TRUNCATION_GUARD_EVENTS.has(event) && typeof this.events?.[event] === 'object') {
+                const prevTrunc = power_user?.chat_truncation;
+                let guarded = false;
+                if (typeof prevTrunc === 'number' && prevTrunc > 0) {
+                    try {
+                        power_user.chat_truncation = 1000000;
+                        guarded = true;
+                    } catch { /* ignore */ }
+                }
+                try {
+                    return await origEmit(event, ...args);
+                } finally {
+                    if (guarded) {
+                        try { power_user.chat_truncation = prevTrunc; } catch { /* ignore */ }
+                    }
+                }
+            }
+            return origEmit(event, ...args);
+        }
+        if (typeof this.events?.[event] !== 'object') {
             return origEmit(event, ...args);
         }
 
@@ -7081,34 +7132,25 @@ function installEventStagger() {
         const thresholdMs = isInitEvent ? 65 : 8;
         try {
             for (let i = 0; i < listeners.length; i++) {
-                if (activeEventTokens.get(event) !== eventToken) {
-                    // 已有更新的同类事件触发，立即中止旧事件链，避免并发重入卡死主线程
-                    return;
-                }
+                // 关键：即使期间有更新的同类事件触发，也必须把当前监听器链全部执行完，
+                // 绝不可中途 return 丢弃后续监听器（否则前端助手 iframe 渲染/正则/数据库同步会被跳过，
+                // 导致消息只显示原始 ```html 代码块，需切预设重载聊天才恢复）
                 try {
                     await listeners[i].apply(this, args);
                 } catch (err) {
                     console.error(err);
                     console.trace('Error in event listener');
                 }
-                if (activeEventTokens.get(event) !== eventToken) {
-                    return;
-                }
-                // 累计耗时超过阈值或用户正在滑动/打字时，主动让出渲染帧；初始化遮罩未关闭前仅做极轻微任务让步，避免拖延遮罩消退
                 const elapsed = performance.now() - budgetStart;
                 const recentPointer = (performance.now() - (globalThis.__stNsLastPointerAt || 0)) < 650;
                 const userBusy = !isInitEvent && (isUserScrolling() || isUserTyping() || recentPointer);
                 if (i + 1 < listeners.length && (elapsed >= thresholdMs || userBusy)) {
                     if (isInitEvent) {
                         await new Promise((r) => setTimeout(r, 0));
-                    } else if (userBusy) {
-                        let waited = 0;
-                        while (waited < 420 && activeEventTokens.get(event) === eventToken) {
-                            await yieldFrame(140);
-                            waited += 140;
-                            const stillPointer = (performance.now() - (globalThis.__stNsLastPointerAt || 0)) < 450;
-                            if (!isUserScrolling() && !stillPointer) break;
-                        }
+                    } else if (userBusy && activeEventTokens.get(event) === eventToken) {
+                        // 用户正在滑动/输入时仅做一次短暂让帧（上限 80ms），避免长时间拖住监听器链
+                        // 造成前端助手/正则渲染延迟或消息长时间显示为原始代码
+                        await yieldFrame(80);
                     } else {
                         await yieldFrame(16);
                     }

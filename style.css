@@ -205,10 +205,17 @@ html[data-st-ns-chat-cv="1"] #chat {
     -webkit-overflow-scrolling: touch;
 }
 
-/* 仅保留最新一条消息始终热渲染，其余所有历史消息启用离屏虚拟化（视口内自动100%渲染，跳过远在多屏外的万像素长消息） */
-html[data-st-ns-chat-cv="1"] #chat > .mes:not(.last_mes) {
+/* 仅保留最新一条消息始终热渲染；历史消息必须先被真实测量过（data-st-ns-cv="1"，写入真实 contain-intrinsic-size）
+   才启用离屏虚拟化。绝不对未测量楼层使用 180px 占位高度，否则滚动时占位高度与真实高度来回切换会导致整页高度抖动、
+   尾楼被不断推走、楼层跳回顶部。 */
+html[data-st-ns-chat-cv="1"] #chat > .mes[data-st-ns-cv="1"]:not(.last_mes) {
     content-visibility: auto;
-    contain-intrinsic-size: auto 180px;
+    contain-intrinsic-size: 180px;
+    /* 关键：#chat 是纵向 flex 容器，.mes 默认 flex-shrink:1。
+       启用 content-visibility:auto 后浏览器对被跳过元素施加 size containment，自动最小高度退化为 0，
+       flex 布局会把离屏楼层压扁到只剩内边距（实测 20px），滚入视口再撑开 → 整页高度抖动、尾楼被推走。
+       固定 flex-shrink:0 后，被跳过楼层严格使用 contain-intrinsic-size 的真实测量高度。 */
+    flex-shrink: 0;
 }
 
 /* 注意：不可对 #chat > .acu-wrapper 启用 content-visibility: auto，
@@ -281,13 +288,10 @@ html[data-st-ns-iframe-opt="1"] #chat .mes_text iframe {
     contain: layout style paint;
 }
 
-html[data-st-ns-iframe-opt="1"] #chat > .mes:not(:nth-last-child(-n+3)) .mes_text iframe {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 240px;
-}
-
+/* 注意：不可对 iframe 使用 content-visibility:auto/hidden 或固定 240px 占位高度。
+   JS-Slash-Runner 的 iframe 依赖内部脚本实时测量 body.scrollHeight 并回写高度，
+   跳过渲染会导致测量失效/高度滞后，滚回视野时 iframe 突然撑开把尾楼推走，甚至让卡片只显示半截。 */
 html[data-st-ns-iframe-opt="1"] #chat .mes_text iframe[data-st-ns-offscreen="1"] {
-    content-visibility: hidden !important;
     pointer-events: none !important;
 }
 
