@@ -3607,6 +3607,19 @@ function installTailCacheInstantLoad() {
                 cache: 'no-cache',
             });
             if (!res.ok) return false;
+            // 安全重载走的是 origFetch，绕过了全局 fetch 拦截器，这里必须手动同步乐观锁版本号，
+            // 否则重载后页面聊天数组已是最新磁盘内容，但版本号仍是旧的，下一次保存必被后端 409 拦截。
+            const reloadedRev = res.headers.get('X-ST-NS-Chat-Rev') || '';
+            if (reloadedRev) {
+                const revMap = globalThis.__stNsChatRevMap instanceof Map
+                    ? globalThis.__stNsChatRevMap
+                    : (globalThis.__stNsChatRevMap = new Map());
+                if (isGroup) {
+                    revMap.set(`groupFile:${String(curFile).replace(/\.jsonl$/i, '')}`, reloadedRev);
+                } else if (ch?.avatar) {
+                    revMap.set(`char:${String(ch.avatar)}:${String(curFile)}`, reloadedRev);
+                }
+            }
             fullData = await res.json();
         } finally {
             activeChatGetInFlight = Math.max(0, activeChatGetInFlight - 1);

@@ -900,6 +900,23 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                 const cur = getActiveChatContext();
                 if (!cur || !sameChatKey(cur.rawChatKey, data.chatKey || data.rawChatKey)) return;
 
+                // 后端写盘广播携带最新乐观锁版本号：立即同步到本页版本表，避免下一次原生保存带着旧版本被 409 拦截
+                if (data.rev) {
+                    try {
+                        const revMap = globalThis.__stNsChatRevMap instanceof Map
+                            ? globalThis.__stNsChatRevMap
+                            : (globalThis.__stNsChatRevMap = new Map());
+                        const rawKey = String(data.rawChatKey || '');
+                        if (rawKey.startsWith('char:')) {
+                            revMap.set(rawKey, String(data.rev));
+                        } else if (rawKey.startsWith('group:')) {
+                            const idx = rawKey.lastIndexOf(':');
+                            const fileName = idx >= 0 ? rawKey.slice(idx + 1) : '';
+                            if (fileName) revMap.set(`groupFile:${fileName.replace(/\.jsonl$/i, '')}`, String(data.rev));
+                        }
+                    } catch { /* ignore */ }
+                }
+
                 if (fsm.state === 'OWNER_STREAMING' && data.jobId && data.jobId === fsm.activeJobId && data.source !== 'server') {
                     return;
                 }
