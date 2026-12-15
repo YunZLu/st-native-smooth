@@ -7,6 +7,11 @@ const { StringDecoder } = require('node:string_decoder');
 const { pathToFileURL } = require('node:url');
 const express = require('express');
 const sanitize = require('sanitize-filename');
+const {
+    detectOutputChannelTools,
+    OutputChannelStreamRewriter,
+    rewriteNonStreamJsonForOutputChannel,
+} = require('./output-channel.js');
 
 const STATE_DIR = process.env.ST_NS_STATE_DIR || __dirname;
 const PENDING_JOBS_FILE = path.join(STATE_DIR, 'pending-gen-jobs.json');
@@ -583,6 +588,21 @@ function installStreamResume(router, helpers = {}) {
         }
     }
 
+    function getJobOutputChannelRewriter(job) {
+        if (!job || !job.outputChannelToolNames || job.outputChannelToolNames.size === 0) return null;
+        if (!job.outputChannelRewriter) {
+            job.outputChannelRewriter = new OutputChannelStreamRewriter({ toolNames: job.outputChannelToolNames });
+        }
+        return job.outputChannelRewriter;
+    }
+
+    function noteOutputChannelRewrote(job, text) {
+        const rw = job?.outputChannelRewriter;
+        if (!rw || !rw.stats.rewrote || job.outputChannelLogged) return;
+        job.outputChannelLogged = true;
+        appendServerLog('info', job, `输出通道解包：${rw.stats.toolName || '伪工具'} → 正文 ${rw.stats.decodedChars} 字（服务端已还原，前端无需依赖浏览器脚本）`);
+    }
+
     function hasJobOutput(job) {
         return Boolean(job?.content || job?.reasoning || (Array.isArray(job?.toolCalls) && job.toolCalls.length > 0));
     }
@@ -861,6 +881,7 @@ function installStreamResume(router, helpers = {}) {
         job.finalized = true;
         job.status = finalStatus;
         job.updatedAt = Date.now();
+        if (job.outputChannelRewriter?.stats?.rewrote) noteOutputChannelRewrote(job);
 
         const hasOutput = hasJobOutput(job);
         const hasMainContent = String(job.content || '').trim().length > 0 || (Array.isArray(job.toolCalls) && job.toolCalls.length > 0);
@@ -1001,36 +1022,68 @@ function installStreamResume(router, helpers = {}) {
                     let sseBuffer = '';
                     let sawFinishReason = false;
                     const upDecoder = new StringDecoder('utf8');
+                    const rewriter = getJobOutputChannelRewriter(job);
+                    const writeOutEvent = (outEv) => {
+                        if (pipeToBridgeRes && !pipeToBridgeRes.writableEnded) {
+                            try { pipeToBridgeRes.write(outEv + '\n\n'); } catch { /* ignore */ }
+                        }
+                        const parsed = applySseFrameToJob(job, outEv);
+                        if (parsed.hasFinishReason) sawFinishReason = true;
+                    };
 
                     upRes.on('data', (chunk) => {
                         const str = upDecoder.write(chunk);
-                        // 原样透传给桥接下游（包含 : keep-alive 注释帧，防止 SillyTavern 超时）
-                        if (pipeToBridgeRes && !pipeToBridgeRes.writableEnded) {
-                            try { pipeToBridgeRes.write(chunk); } catch { /* ignore */ }
+                        if (!rewriter) {
+                            // 未启用输出通道解包：保持原样整块透传给桥接下游（包含 : keep-alive 注释帧，防止 SillyTavern 超时）
+                            if (pipeToBridgeRes && !pipeToBridgeRes.writableEnded) {
+                                try { pipeToBridgeRes.write(chunk); } catch { /* ignore */ }
+                            }
+                            sseBuffer += str;
+                            let sepIdx;
+                            while ((sepIdx = sseBuffer.search(/\r?\n\r?\n/)) !== -1) {
+                                const matchLen = sseBuffer[sepIdx] === '\r' && sseBuffer[sepIdx + 1] === '\n' && sseBuffer[sepIdx + 2] === '\r' ? 4 : 2;
+                                const rawEvent = sseBuffer.slice(0, sepIdx);
+                                sseBuffer = sseBuffer.slice(sepIdx + matchLen);
+                                if (rawEvent.trim()) {
+                                    const parsed = applySseFrameToJob(job, rawEvent);
+                                    if (parsed.hasFinishReason) sawFinishReason = true;
+                                }
+                            }
+                            return;
                         }
-
+                        // 启用输出通道解包：按 SSE 事件粒度改写后再下发（tool_call 帧 → delta.content 帧）
                         sseBuffer += str;
                         let sepIdx;
                         while ((sepIdx = sseBuffer.search(/\r?\n\r?\n/)) !== -1) {
                             const matchLen = sseBuffer[sepIdx] === '\r' && sseBuffer[sepIdx + 1] === '\n' && sseBuffer[sepIdx + 2] === '\r' ? 4 : 2;
                             const rawEvent = sseBuffer.slice(0, sepIdx);
                             sseBuffer = sseBuffer.slice(sepIdx + matchLen);
-                            if (rawEvent.trim()) {
-                                const parsed = applySseFrameToJob(job, rawEvent);
-                                if (parsed.hasFinishReason) sawFinishReason = true;
-                            }
+                            if (!rawEvent.trim()) continue;
+                            for (const outEv of rewriter.rewriteEvent(rawEvent)) writeOutEvent(outEv);
                         }
                     });
 
                     upRes.on('end', () => {
                         sseBuffer += upDecoder.end();
                         if (sseBuffer.trim()) {
-                            const parsed = applySseFrameToJob(job, sseBuffer);
-                            if (parsed.hasFinishReason) sawFinishReason = true;
+                            if (rewriter) {
+                                for (const outEv of rewriter.rewriteEvent(sseBuffer)) writeOutEvent(outEv);
+                            } else {
+                                const parsed = applySseFrameToJob(job, sseBuffer);
+                                if (parsed.hasFinishReason) sawFinishReason = true;
+                            }
+                            sseBuffer = '';
                         }
                         const completedByStatus = xStatus === 'completed' || xStatus === 'aborted' || xStatus === 'error';
                         const hasStreamEnd = Boolean(job.streamEndStatus);
                         const isComplete = Boolean(job.sawDone || hasStreamEnd || sawFinishReason || completedByStatus);
+
+                        if (rewriter && isComplete) {
+                            // 仅在流正常收尾时冲刷尾部，断流时保留解码状态等待 resume 续传
+                            for (const outEv of rewriter.flush()) writeOutEvent(outEv);
+                            if (rewriter.stats.rewrote && !rewriter.sawDone) writeOutEvent('data: [DONE]');
+                            noteOutputChannelRewrote(job);
+                        }
 
                         try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
                         resolve({
@@ -1581,6 +1634,10 @@ function installStreamResume(router, helpers = {}) {
             chatKey,
             chatFilePath,
             passthroughOnly,
+            viaBridge: Boolean(useV2 && targetOrigin),
+            outputChannelToolNames: detectOutputChannelTools(payload),
+            outputChannelRewriter: null,
+            outputChannelLogged: false,
             genType: String(meta.genType || 'normal'),
             baseChatLength: Number(meta.baseChatLength) || 0,
             model: String(payload.model || meta.model || ''),
@@ -1674,19 +1731,43 @@ function installStreamResume(router, helpers = {}) {
 
                 let v1Buffer = '';
                 const stDecoder = new StringDecoder('utf8');
-                stRes.on('data', (chunk) => {
-                    const chunkStr = stDecoder.write(chunk);
-                    if (chunkStr.includes('data: [DONE]')) {
-                        streamDoneWritten = true;
-                    }
+                // 仅当请求未经过环回桥（ST 直接连中转站）时，输出通道解包与 v1 帧解析才在这里做；
+                // 经过桥接器的请求已由 streamFromUrlToJob 完成改写与解析，避免重复处理。
+                const directFromSt = !job.viaBridge;
+                const outRewriter = directFromSt ? getJobOutputChannelRewriter(job) : null;
+                const writeToClient = (text) => {
                     if (!clientDisconnected && !res.writableEnded) {
                         try {
-                            res.write(chunk);
+                            res.write(text);
                             res.flush?.();
                         } catch { /* ignore */ }
                     }
-                    // 若走 v1 单端保活模式，由这里直接解析 SSE 累积内容
-                    if (job.mode === 'v1') {
+                };
+                const handleOutEvent = (outEv) => {
+                    if (outEv.includes('data: [DONE]')) streamDoneWritten = true;
+                    writeToClient(outEv + '\n\n');
+                    if (job.mode === 'v1') applySseFrameToJob(job, outEv);
+                };
+                stRes.on('data', (chunk) => {
+                    const chunkStr = stDecoder.write(chunk);
+                    if (outRewriter) {
+                        v1Buffer += chunkStr;
+                        let idx;
+                        while ((idx = v1Buffer.search(/\r?\n\r?\n/)) !== -1) {
+                            const mLen = v1Buffer[idx] === '\r' && v1Buffer[idx + 1] === '\n' && v1Buffer[idx + 2] === '\r' ? 4 : 2;
+                            const ev = v1Buffer.slice(0, idx);
+                            v1Buffer = v1Buffer.slice(idx + mLen);
+                            if (!ev.trim()) continue;
+                            for (const outEv of outRewriter.rewriteEvent(ev)) handleOutEvent(outEv);
+                        }
+                        return;
+                    }
+                    if (chunkStr.includes('data: [DONE]')) {
+                        streamDoneWritten = true;
+                    }
+                    writeToClient(chunk);
+                    // 若走 v1 单端保活模式（且未经过桥接器），由这里直接解析 SSE 累积内容
+                    if (job.mode === 'v1' && directFromSt) {
                         v1Buffer += chunkStr;
                         let idx;
                         while ((idx = v1Buffer.search(/\r?\n\r?\n/)) !== -1) {
@@ -1699,10 +1780,55 @@ function installStreamResume(router, helpers = {}) {
                 });
 
                 stRes.on('end', () => {
-                    v1Buffer += stDecoder.end();
-                    if (job.mode === 'v1') {
-                        if (v1Buffer.trim()) applySseFrameToJob(job, v1Buffer);
-                        finalizeJob(job, job.abortedByUser ? 'aborted' : 'completed');
+                    const rest = stDecoder.end();
+                    if (outRewriter) {
+                        v1Buffer += rest;
+                        const leftover = v1Buffer.trim();
+                        v1Buffer = '';
+                        if (leftover) {
+                            const looksLikeSse = leftover.startsWith('data:') || leftover.startsWith(':') || /\r?\ndata:/.test(leftover);
+                            if (looksLikeSse) {
+                                for (const outEv of outRewriter.rewriteEvent(leftover)) handleOutEvent(outEv);
+                            } else {
+                                // 非流式 JSON 响应：尝试把输出通道 tool_call 解包成 message.content
+                                const rewritten = rewriteNonStreamJsonForOutputChannel(leftover, { toolNames: job.outputChannelToolNames });
+                                if (rewritten) {
+                                    writeToClient(rewritten.text);
+                                    if (job.mode === 'v1') {
+                                        job.content += rewritten.content;
+                                        job.updatedAt = Date.now();
+                                        outRewriter.stats.rewrote = true;
+                                        outRewriter.stats.toolName = outRewriter.stats.toolName || rewritten.toolName;
+                                        outRewriter.stats.decodedChars += rewritten.content.length;
+                                        pushAttachUpdate(job, 'delta', {
+                                            jobId: job.jobId,
+                                            content: job.content,
+                                            reasoning: job.reasoning,
+                                            deltaContent: rewritten.content,
+                                            deltaReasoning: '',
+                                            lastSeq: job.lastSeq,
+                                        });
+                                    }
+                                } else {
+                                    writeToClient(leftover);
+                                }
+                            }
+                        }
+                        for (const outEv of outRewriter.flush()) handleOutEvent(outEv);
+                        if (outRewriter.stats.rewrote && !outRewriter.sawDone && !streamDoneWritten && job.mode === 'v1') {
+                            // 上游已正常结束但没发 [DONE]：补一个，保证前端定稿
+                            handleOutEvent('data: [DONE]');
+                        }
+                        if (job.mode === 'v1') {
+                            noteOutputChannelRewrote(job);
+                            finalizeJob(job, job.abortedByUser ? 'aborted' : 'completed');
+                        }
+                    } else {
+                        v1Buffer += rest;
+                        if (job.mode === 'v1' && directFromSt) {
+                            if (v1Buffer.trim()) applySseFrameToJob(job, v1Buffer);
+                            finalizeJob(job, job.abortedByUser ? 'aborted' : 'completed');
+                        }
                     }
                     if (!clientDisconnected && !res.writableEnded) {
                         try { res.end(); } catch { /* ignore */ }
