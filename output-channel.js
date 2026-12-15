@@ -86,6 +86,30 @@ function isOutputChannelSchema(params) {
     return req.includes('content');
 }
 
+const WAVE_MESSAGE_MARKERS = /【本轮交付方式】|<wave_delivery>|<\/wave_delivery>|\[\[WAVE_CONTEXT_BEGIN_|wave_context_reference/;
+
+function messageContentText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+        let out = '';
+        for (const p of content) {
+            if (typeof p === 'string') out += p;
+            else if (p && typeof p.text === 'string') out += p.text;
+        }
+        return out;
+    }
+    return '';
+}
+
+function payloadLooksLikeWaveRequest(payload) {
+    const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+    for (const m of messages) {
+        if (!m || typeof m !== 'object') continue;
+        if (WAVE_MESSAGE_MARKERS.test(messageContentText(m.content))) return true;
+    }
+    return false;
+}
+
 function detectOutputChannelTools(payload) {
     const names = new Set();
     if (isOutputChannelDisabled()) return names;
@@ -107,12 +131,16 @@ function detectOutputChannelTools(payload) {
             || (isOutputChannelSchema(fn.parameters) && /(输出|回复|reply|output|final|完整)/i.test(desc));
         if (matched) names.add(bare);
     }
-    // 兜底：浪潮预设的搬运工具（wave_context_reference）在请求里、但 actual_content 工具定义没被注入时，
+    // 兜底：浪潮系预设（我即浪潮 / 我即渊神 …）的请求里没有注入 actual_content 工具定义时，
     // 仍按已知输出通道名接管响应里的 actual_content 伪工具调用。
-    // 典型场景：预设前端脚本在沙箱 iframe 里 fetch 钩子失配，没能把 actual_content 注入请求，
-    // 但上游仍按约定返回该伪工具调用；此时服务端照样把正文解包出来。
-    // 普通带工具的请求（没有浪潮搬运工具）不会触发此兜底，避免影响真实客户端工具。
-    if (hasWaveContextTool) {
+    // 典型场景 1：预设前端脚本在沙箱 iframe 里 fetch 钩子失配，没能把 actual_content 注入请求，
+    //   但上游仍按约定返回该伪工具调用；此时服务端照样把正文解包出来。
+    // 典型场景 2：请求没有任何 tools（如「我即渊神」预设），浪潮输出通道走「文本标记」模式
+    //   （【本轮交付方式】 / <wave_delivery>），浏览器脚本会在回包时把整段正文重新拼成单帧，
+    //   且只认 delta.content，不认 actual_content 工具调用；服务端先解包成正文才能被前端还原。
+    // 普通请求（既没有浪潮搬运工具、消息里也没有浪潮标记）不会触发此兜底，避免影响真实客户端工具。
+    const waveRequest = hasWaveContextTool || payloadLooksLikeWaveRequest(payload);
+    if (waveRequest) {
         for (const n of configured) {
             if (!declaredBareNames.has(n)) names.add(n);
         }
