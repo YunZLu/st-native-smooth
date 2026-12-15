@@ -1371,6 +1371,52 @@ function trimJsonLineBuf(buf, start, end) {
  * 零解析纯 Buffer 读取大聊天文件的第 1 行（header）和最后 N 行（tail），
  * 彻底消除 20MB+ header 的 JSON.parse + JSON.stringify 耗时（614ms -> ~30ms）
  */
+/**
+ * 将聊天文件首行 header 裁剪为尾楼秒开所需的最小集合：user_name / character_name / create_date / chat_metadata.integrity。
+ * 巨型 header（>256KB，常见于内嵌 TavernDB/ACU 数据库或大变量）不整段 JSON.parse，仅从头部窗口正则提取关键字段；
+ * 提取不到 integrity 时原样返回，绝不伪造或丢弃完整性标识。
+ */
+function buildSlimTailHeaderBuf(headerBuf) {
+    if (!headerBuf || headerBuf.length === 0) return headerBuf;
+    if (headerBuf.length <= 256 * 1024) {
+        try {
+            const h = JSON.parse(headerBuf.toString('utf8'));
+            const meta = h && typeof h.chat_metadata === 'object' && h.chat_metadata ? h.chat_metadata : {};
+            const slim = {
+                user_name: h?.user_name || 'unused',
+                character_name: h?.character_name || 'unused',
+                ...(h?.create_date ? { create_date: h.create_date } : {}),
+                chat_metadata: meta.integrity ? { integrity: meta.integrity } : {},
+            };
+            return Buffer.from(JSON.stringify(slim), 'utf8');
+        } catch {
+            return headerBuf;
+        }
+    }
+    try {
+        const winLen = Math.min(headerBuf.length, 1024 * 1024);
+        const win = headerBuf.subarray(0, winLen).toString('utf8');
+        const pick = (re) => {
+            const m = win.match(re);
+            return m ? m[1] : '';
+        };
+        const integrity = pick(/"integrity"\s*:\s*"([^"]+)"/);
+        if (!integrity) return headerBuf;
+        const user_name = pick(/"user_name"\s*:\s*"([^"]*)"/) || 'unused';
+        const character_name = pick(/"character_name"\s*:\s*"([^"]*)"/) || 'unused';
+        const create_date = pick(/"create_date"\s*:\s*"([^"]*)"/);
+        const slim = {
+            user_name,
+            character_name,
+            ...(create_date ? { create_date } : {}),
+            chat_metadata: { integrity },
+        };
+        return Buffer.from(JSON.stringify(slim), 'utf8');
+    } catch {
+        return headerBuf;
+    }
+}
+
 async function readChatHeadAndTailRawJson(chatFilePath, tailCount = 6) {
     const stat = await fs.promises.stat(chatFilePath);
     if (!stat.isFile() || stat.size === 0) return null;
@@ -1456,13 +1502,35 @@ async function readChatHeadAndTailRawJson(chatFilePath, tailCount = 6) {
         } finally {
             await fh.close();
         }
+        // 3. 分块流式统计总楼层数（1MB 分块、低内存），供前端尾楼楼层号与保存锁精确判断
+        try {
+            let nlCount = 0;
+            let lastByte = 0;
+            const countStream = fs.createReadStream(chatFilePath, { highWaterMark: 1024 * 1024 });
+            for await (const chunk of countStream) {
+                let idx = chunk.indexOf(0x0A, 0);
+                while (idx !== -1) {
+                    nlCount++;
+                    idx = chunk.indexOf(0x0A, idx + 1);
+                }
+                if (chunk.length > 0) lastByte = chunk[chunk.length - 1];
+            }
+            if (nlCount > 0) {
+                totalCount = lastByte === 0x0A ? nlCount - 1 : nlCount;
+                exactCount = true;
+            }
+        } catch { /* 统计失败时保持 totalCount=null，不阻塞尾楼返回 */ }
     }
 
     if (!headerBuf || tailBufs.length === 0) return null;
 
+    // 尾楼秒开只需要展示字段 + chat_metadata.integrity：巨型 header（几十 MB 的数据库/变量元数据）原样回传会让
+    // chat-tail 动辄 20MB+（经 gzip 甚至超时），这里统一瘦身，避免把大元数据拖进每次打开/预热的传输
+    const slimHeaderBuf = buildSlimTailHeaderBuf(headerBuf);
+
     const parts = [
         Buffer.from('{"ok":true,"header":'),
-        headerBuf,
+        slimHeaderBuf,
         Buffer.from(',"tail":['),
     ];
     const comma = Buffer.from(',');
@@ -1716,9 +1784,11 @@ function resolveSafeGroupChatFilePath(req, fileId) {
 
 /**
  * 防断崖覆盖保护 + 写盘完成广播中间件：
- * 1) 拦截单聊 POST /api/chats/save 与群聊 POST /api/chats/group/save 两类高危异常覆盖写入（force: true 除外）：
- *    - 规则 1：多楼层断崖缩水（原 >=10 行、传入 <=8 且 <=35%）且 0 楼内容指纹不匹配（放行用户合法删楼/回溯）；
- *    - 规则 2：原文件 >=2 行且含 chat_metadata.integrity，但传入丢失 integrity 且行数变少（补齐酒馆原生漏洞）；
+ * 1) 拦截单聊 POST /api/chats/save 与群聊 POST /api/chats/group/save 两类高危异常覆盖写入（规则 1/2 对 force: true 同样生效，仅规则 3 版本号校验在 force: true 时放行）：
+ *    - 规则 1a：传入聊天恰为磁盘聊天的末尾后缀且明显缩水（尾楼缓存/截断视图整份覆盖的典型特征）；
+ *    - 规则 1b：多楼层断崖缩水（原 >=9 楼、传入 <=7 且 <=35%）且 0 楼内容指纹不匹配（放行用户合法删楼/回溯）；
+ *    - 规则 2：原文件含 chat_metadata.integrity，但传入丢失 integrity 或 integrity 不一致且楼层变少（补齐酒馆原生漏洞）；
+ *    - 规则 3：X-ST-NS-Chat-Rev 乐观锁版本并发校验（force: true 时跳过）；
  * 2) 放行后监听响应成功（2xx），若该聊天刚结束/中止托管任务，立刻向同账号广播 chat_persisted。
  */
 async function chatSaveCliffGuardMiddleware(req, res, next) {
@@ -1746,90 +1816,137 @@ async function chatSaveCliffGuardMiddleware(req, res, next) {
     if (!resolved) return next();
 
     const incomingLen = req.body.chat.length;
-    if (req.body?.force !== true) {
-        try {
-            const stat = await fs.promises.stat(resolved.chatFilePath);
-            if (stat.isFile() && stat.size > 0) {
-                const buf = await fs.promises.readFile(resolved.chatFilePath);
-                let lineCount = 0;
-                let firstLineEnd = -1;
-                let secondLineEnd = -1;
-                for (let i = 0; i < buf.length; i++) {
-                    if (buf[i] === 10) {
-                        if (firstLineEnd === -1) firstLineEnd = i;
-                        else if (secondLineEnd === -1) secondLineEnd = i;
-                        lineCount++;
+    const incomingMsgs = req.body.chat.slice(1);
+    const incomingMsgCount = Math.max(0, incomingLen - 1);
+    const forceSave = req.body?.force === true;
+    try {
+        const stat = await fs.promises.stat(resolved.chatFilePath);
+        if (stat.isFile() && stat.size > 0) {
+            const buf = await fs.promises.readFile(resolved.chatFilePath);
+            // 仅扫描换行记录每行起止偏移，不一次性 JSON.parse 全文件（大聊天 64MB+ 也很快）
+            const lineStarts = [];
+            const lineEnds = [];
+            let ls = 0;
+            for (let i = 0; i < buf.length; i++) {
+                if (buf[i] === 10) {
+                    lineStarts.push(ls);
+                    lineEnds.push(i);
+                    ls = i + 1;
+                }
+            }
+            if (ls < buf.length) {
+                lineStarts.push(ls);
+                lineEnds.push(buf.length);
+            }
+            const lineCount = lineStarts.length;
+            const diskMsgCount = Math.max(0, lineCount - 1);
+            const parseDiskLine = (idx) => {
+                if (idx < 0 || idx >= lineCount) return null;
+                try {
+                    return JSON.parse(buf.subarray(lineStarts[idx], lineEnds[idx]).toString('utf8'));
+                } catch {
+                    return null;
+                }
+            };
+            const blockSave = (code, message, logLine) => {
+                console.warn(logLine);
+                return res.status(409).json({ error: code, message });
+            };
+
+            // 规则 1a：尾部残片覆盖保护（与 force 无关，始终生效）
+            // 传入聊天恰好是磁盘聊天的"末尾后缀"且明显缩水（丢弃 >=2 楼，且传入 <=8 楼或丢弃过半）：
+            // 这是前端尾楼缓存/截断视图整份覆盖磁盘的典型特征（12-15 14:54 事故即 659 楼被 5 楼尾片覆盖）
+            if (incomingMsgCount >= 2 && diskMsgCount >= 3) {
+                const dropped = diskMsgCount - incomingMsgCount;
+                const looksLikeTailSlice = dropped >= 2 && (incomingMsgCount <= 8 || dropped * 2 >= diskMsgCount);
+                if (looksLikeTailSlice) {
+                    let suffixMatch = false;
+                    try {
+                        const diskFirst = parseDiskLine(diskMsgCount - incomingMsgCount + 1); // 第 0 楼在 line 1
+                        const diskLast = parseDiskLine(lineCount - 1);
+                        const fpDiskFirst = getFloorZeroFingerprint(diskFirst);
+                        const fpDiskLast = getFloorZeroFingerprint(diskLast);
+                        suffixMatch = Boolean(fpDiskFirst && fpDiskLast)
+                            && fpDiskFirst === getFloorZeroFingerprint(incomingMsgs[0])
+                            && fpDiskLast === getFloorZeroFingerprint(incomingMsgs[incomingMsgs.length - 1]);
+                    } catch {
+                        suffixMatch = false;
+                    }
+                    if (suffixMatch) {
+                        return blockSave(
+                            'cliff_truncation_guard',
+                            '检测到传入聊天只是磁盘聊天的末尾片段（疑似尾楼缓存/截断视图整份覆盖），已拦截写入以防历史楼层丢失',
+                            `[st-native-smooth-server] 尾部残片覆盖保护已拦截 ${urlPath}: file=${resolved.chatFilePath} diskMsgs=${diskMsgCount} incomingMsgs=${incomingMsgCount} force=${forceSave}`,
+                        );
                     }
                 }
-                if (buf.length > 0 && buf[buf.length - 1] !== 10) {
-                    if (firstLineEnd !== -1 && secondLineEnd === -1) secondLineEnd = buf.length;
-                    lineCount++;
-                }
+            }
 
-                // 规则 1：多楼层断崖缩水 + 0 楼内容指纹突变保护（允许合法删楼保留 0 楼）
-                if (lineCount >= 10 && incomingLen <= 8 && incomingLen <= Math.floor(lineCount * 0.35)) {
-                    let floorZeroMismatch = incomingLen < 2;
-                    if (!floorZeroMismatch && firstLineEnd > 0 && secondLineEnd > firstLineEnd + 1) {
-                        try {
-                            const origFloor0 = JSON.parse(buf.subarray(firstLineEnd + 1, secondLineEnd).toString('utf8'));
-                            const origFp = getFloorZeroFingerprint(origFloor0);
-                            const incomingFp = getFloorZeroFingerprint(req.body.chat[1]);
-                            if (origFp && incomingFp !== origFp) {
-                                floorZeroMismatch = true;
-                            }
-                        } catch {
+            // 规则 1b：多楼层断崖缩水 + 0 楼内容指纹突变保护（允许合法删楼保留 0 楼；force 也生效）
+            if (diskMsgCount >= 9 && incomingMsgCount <= 7 && incomingMsgCount <= Math.floor(diskMsgCount * 0.35)) {
+                let floorZeroMismatch = incomingMsgCount < 1;
+                if (!floorZeroMismatch) {
+                    try {
+                        const origFloor0 = parseDiskLine(1);
+                        const origFp = getFloorZeroFingerprint(origFloor0);
+                        const incomingFp = getFloorZeroFingerprint(incomingMsgs[0]);
+                        if (origFp && incomingFp !== origFp) {
                             floorZeroMismatch = true;
                         }
-                    }
-                    if (floorZeroMismatch) {
-                        console.warn(
-                            `[st-native-smooth-server] 防断崖覆盖保护已拦截异常 ${urlPath}: file=${resolved.chatFilePath} size=${stat.size}B lines=${lineCount} incomingLen=${incomingLen}`,
-                        );
-                        return res.status(409).json({
-                            error: 'cliff_truncation_guard',
-                            message: '检测到聊天记录从多楼层异常缩水且 0 楼发生突变，已拦截覆盖写入以防数据丢失',
-                        });
+                    } catch {
+                        floorZeroMismatch = true;
                     }
                 }
+                if (floorZeroMismatch) {
+                    return blockSave(
+                        'cliff_truncation_guard',
+                        '检测到聊天记录从多楼层异常缩水且 0 楼发生突变，已拦截覆盖写入以防数据丢失',
+                        `[st-native-smooth-server] 防断崖覆盖保护已拦截异常 ${urlPath}: file=${resolved.chatFilePath} size=${stat.size}B diskMsgs=${diskMsgCount} incomingMsgs=${incomingMsgCount} force=${forceSave}`,
+                    );
+                }
+            }
 
-                // 规则 2：小/中聊天完整性保护（原文件有消息且带 integrity，但传入丢失 integrity 且楼层变少）
-                if (lineCount >= 2 && incomingLen < lineCount && firstLineEnd > 0) {
-                    try {
-                        const origHeader = JSON.parse(buf.subarray(0, firstLineEnd).toString('utf8'));
-                        const origIntegrity = origHeader?.chat_metadata?.integrity;
-                        const incomingIntegrity = req.body.chat[0]?.chat_metadata?.integrity;
-                        if (origIntegrity && !incomingIntegrity) {
-                            console.warn(
-                                `[st-native-smooth-server] 完整性覆盖保护已拦截残缺 ${urlPath}: file=${resolved.chatFilePath} lines=${lineCount} incomingLen=${incomingLen}`,
-                            );
-                            return res.status(409).json({
-                                error: 'integrity_loss_guard',
-                                message: '检测到残缺聊天元数据尝试覆盖完整聊天文件，已拦截以防 0 楼与历史消息丢失',
-                            });
-                        }
-                    } catch {
-                        // 头部非合法 JSON 时不误拦
+            // 规则 2：完整性覆盖保护（原文件有 integrity 但传入丢失 integrity 且楼层变少；或 integrity 不一致且楼层变少；force 也生效）
+            if (diskMsgCount >= 1 && incomingMsgCount < diskMsgCount) {
+                try {
+                    const origHeader = parseDiskLine(0);
+                    const origIntegrity = origHeader?.chat_metadata?.integrity;
+                    const incomingIntegrity = req.body.chat[0]?.chat_metadata?.integrity;
+                    if (origIntegrity && !incomingIntegrity) {
+                        return blockSave(
+                            'integrity_loss_guard',
+                            '检测到残缺聊天元数据尝试覆盖完整聊天文件，已拦截以防 0 楼与历史消息丢失',
+                            `[st-native-smooth-server] 完整性覆盖保护已拦截残缺 ${urlPath}: file=${resolved.chatFilePath} diskMsgs=${diskMsgCount} incomingMsgs=${incomingMsgCount} force=${forceSave}`,
+                        );
                     }
+                    if (origIntegrity && incomingIntegrity && origIntegrity !== incomingIntegrity) {
+                        return blockSave(
+                            'integrity_loss_guard',
+                            '检测到传入聊天的完整性标识与磁盘不一致且楼层变少（疑似过期/残片视图覆盖），已拦截写入以防数据丢失',
+                            `[st-native-smooth-server] 完整性覆盖保护已拦截标识不一致缩水写入 ${urlPath}: file=${resolved.chatFilePath} diskMsgs=${diskMsgCount} incomingMsgs=${incomingMsgCount} force=${forceSave}`,
+                        );
+                    }
+                } catch {
+                    // 头部非合法 JSON 时不误拦
                 }
             }
 
             // 规则 3：乐观锁 X-ST-NS-Chat-Rev 版本并发校验（防止跨端/旧页签拿着过期内存覆盖新进度）
-            const clientRev = String(req.get('x-st-ns-chat-rev') || '').trim();
-            const diskRev = buildChatRevFromStat(stat);
-            if (clientRev && diskRev && clientRev !== diskRev) {
-                console.warn(
-                    `[st-native-smooth-server] 乐观锁版本冲突已拦截 ${urlPath}: file=${resolved.chatFilePath} expected=${diskRev} received=${clientRev} incomingLen=${incomingLen}`,
-                );
-                return res.status(409).json({
-                    error: 'chat_rev_conflict',
-                    message: '检测到该聊天记录已在其他页面或后端更新，已拦截旧页面覆盖保存以防数据丢失',
-                    expectedRev: diskRev,
-                    receivedRev: clientRev,
-                });
+            // 仅 force:true（用户在酒馆完整性弹窗里确认覆盖）时跳过版本号校验，但仍受上面规则 1/2 约束
+            if (!forceSave) {
+                const clientRev = String(req.get('x-st-ns-chat-rev') || '').trim();
+                const diskRev = buildChatRevFromStat(stat);
+                if (clientRev && diskRev && clientRev !== diskRev) {
+                    return blockSave(
+                        'chat_rev_conflict',
+                        '检测到该聊天记录已在其他页面或后端更新，已拦截旧页面覆盖保存以防数据丢失',
+                        `[st-native-smooth-server] 乐观锁版本冲突已拦截 ${urlPath}: file=${resolved.chatFilePath} expected=${diskRev} received=${clientRev} incomingLen=${incomingLen}`,
+                    );
+                }
             }
-        } catch {
-            // 文件不存在或不可读时不拦截
         }
+    } catch {
+        // 文件不存在或不可读时不拦截
     }
 
     // 写盘成功后在响应头回传最新 X-ST-NS-Chat-Rev，确保本页后续保存携带最新版本号
