@@ -1854,7 +1854,7 @@ async function chatSaveCliffGuardMiddleware(req, res, next) {
     res.on('finish', () => {
         if (res.statusCode >= 200 && res.statusCode < 300 && rawNotifyKey) {
             try {
-                streamResumeCtrl?.notifyExternalChatSaved?.(userHandle, rawNotifyKey);
+                streamResumeCtrl?.notifyExternalChatSaved?.(userHandle, rawNotifyKey, resolved.chatFilePath);
             } catch { /* ignore */ }
         }
     });

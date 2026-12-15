@@ -212,6 +212,17 @@ function installStreamResume(router, helpers = {}) {
         return next;
     }
 
+    function computeChatFileRev(filePath) {
+        if (!filePath) return '';
+        try {
+            const st = fs.statSync(filePath);
+            if (!st.isFile()) return '';
+            return `${Math.round((Number(st.mtimeMs) || 0) * 1000)}:${Number(st.size) || 0}`;
+        } catch {
+            return '';
+        }
+    }
+
     const serverLogs = [];
 
     function appendServerLog(level, jobOrNull, message) {
@@ -434,25 +445,28 @@ function installStreamResume(router, helpers = {}) {
         }
     }
 
-    function markAndBroadcastChatPersisted(userHandle, qualifiedChatKey, jobId = '', source = 'server') {
+    function markAndBroadcastChatPersisted(userHandle, qualifiedChatKey, jobId = '', source = 'server', chatFilePath = '') {
         if (!qualifiedChatKey) return;
         const h = String(userHandle || 'default-user').trim() || 'default-user';
         const rawChatKey = stripChatKeyUserPrefix(qualifiedChatKey);
         const rec = recentEndedChatKeys.get(qualifiedChatKey);
+        const rev = computeChatFileRev(chatFilePath || rec?.chatFilePath || '');
         if (rec) {
             rec.persisted = true;
             rec.ts = Date.now();
+            if (chatFilePath) rec.chatFilePath = chatFilePath;
         }
         broadcastEvent('chat_persisted', {
             chatKey: qualifiedChatKey,
             rawChatKey,
             jobId: String(jobId || rec?.jobId || ''),
             source,
+            rev,
             at: Date.now(),
         }, h);
     }
 
-    function notifyExternalChatSaved(userHandle, rawChatKey) {
+    function notifyExternalChatSaved(userHandle, rawChatKey, chatFilePath = '') {
         const h = String(userHandle || 'default-user').trim() || 'default-user';
         const now = Date.now();
         // 清理过期记录
@@ -488,7 +502,7 @@ function installStreamResume(router, helpers = {}) {
                 sendRelayAck(job).catch(() => {});
             }
             if (!rec.persisted) {
-                markAndBroadcastChatPersisted(h, targetQKey, rec.jobId, 'client_save');
+                markAndBroadcastChatPersisted(h, targetQKey, rec.jobId, 'client_save', chatFilePath);
             }
         }
     }
@@ -2380,7 +2394,7 @@ function installStreamResume(router, helpers = {}) {
         if (job.chatKey) {
             const rec = recentEndedChatKeys.get(job.chatKey);
             if (!rec || !rec.persisted) {
-                markAndBroadcastChatPersisted(job.userHandle, job.chatKey, job.jobId, 'client_saved');
+                markAndBroadcastChatPersisted(job.userHandle, job.chatKey, job.jobId, 'client_saved', job.chatFilePath);
             }
         }
         await sendRelayAck(job);
@@ -2496,6 +2510,12 @@ function installStreamResume(router, helpers = {}) {
             return res.status(writeResult.status || 500).json(writeResult);
         }
 
+        // 直接写盘绕过了 /api/chats/save 中间件，这里在响应头回传最新版本号，前端据此同步乐观锁版本表
+        const finalizedRev = computeChatFileRev(chatFilePath);
+        if (finalizedRev) {
+            try { res.setHeader('X-ST-NS-Chat-Rev', finalizedRev); } catch { /* ignore */ }
+        }
+
         if (job) {
             job.clientSaved = true;
             job.needsClientFinalize = false;
@@ -2513,7 +2533,7 @@ function installStreamResume(router, helpers = {}) {
                     userHandle: job.userHandle || reqHandle,
                     persisted: true,
                 });
-                markAndBroadcastChatPersisted(job.userHandle || reqHandle, job.chatKey, job.jobId, 'client_finalized');
+                markAndBroadcastChatPersisted(job.userHandle || reqHandle, job.chatKey, job.jobId, 'client_finalized', chatFilePath);
             }
             if (!job.acked && job.mode === 'v2') {
                 await sendRelayAck(job);
