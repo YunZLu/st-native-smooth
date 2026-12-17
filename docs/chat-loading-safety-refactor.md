@@ -1108,3 +1108,23 @@
   - `edit-jump-test.mjs all 60` 9 个场景全部 PASS：中段头部在顶/在底/在 180px、尾楼/倒数第二/倒数第四头部在顶、首楼/3 楼、双击正文+点编辑；`delta` 均在一屏内（最大 664px 为把编辑框滚入视口的必要滚动），顶部楼层漂移 ≤1 楼。
   - 测试脚本修复：`edit-jump-test.mjs` 补上 `nFloors` 变量笔误、判定标准改为“编辑框可见 + 顶部楼层漂移 ≤2 + scrollTop 变化 ≤ 一屏+编辑框高度”、双击场景改为“双击正文 + 点编辑按钮”（ST 核心无双击正文编辑，`messageEdit` 非全局函数）。
 - 设置恢复：本地 ST `data/default-user/settings.json` 的 `custom_url / custom_model / v2RelayDomains` 已从测试用 8080 mock 恢复为原值（`https://yunzl.qzz.io/v1` / `pg-gemini-4-argon-low` / `yunzl.qzz.io`），其它测试未触及的字段保持现状。
+
+### 13.18 第十八批：断网期间中转站已完成却取不回（2026-12-18 凌晨）
+
+- 现象（用户反馈）：手机 Termux 后端存活、网页未刷新，生成中切飞行模式断网；断网期间中转站已生成完成、会话处于“待取回”；恢复网络后前端没有任何新消息（刷新网页、重启 Termux 也取不回）；当时用的是假流式模型，不确定真流式/工具调用是否同样中招。
+- 根因（服务端 `stream-resume.js` 的 `/v2` 泵，对所有流式模式通用，与假流式/真流式/工具调用无关）：
+  1. 断网后泵对中转站的 `POST /v2/chat/completions` 发头前失败（`!res.headersSent`、`status=0`）或 2xx 后流中途断开：旧代码把前者当作“发头前断连”最多重试 3 次（400/800/1200ms）后降级 `/v1`，`/v1` 同样断网失败 → `finalizeJob('error')` 把任务从账本/`pending-gen-jobs.json` 删除；后者在假流式/长思考期**一帧未到**时 `lastSeq=-1` 且无正文，旧条件 `lastSeq>=0||content||reasoning` 不成立 → 计为 POST 尝试，3 次后 `sendRelayAbort` + `finalizeJob('error')`，中转站会话被中止或永久滞留“待取回”。
+  2. 续传 GET 自身传输失败时只 `sleep(800)` 死循环且不写日志。
+  3. 转 `pending_client_finalize` 只走 400ms 防抖落盘，刚转定稿即被杀进程会丢任务。
+  4. `/gen-client-saved` 只把任务移出 pending 列表，未改 `status`/未清 `pending-raw`，`/gen-status` 仍把它当“待定稿”下发；后续页面打开/对账会再次定稿，造成重复楼层（本轮复测 `restart-tool-open` 时复现）。
+  5. 前端 `gen_raw_ready` 与 `finalizePendingRawJob` 未排除 `OWNER_STREAMING`，续传收尾瞬间与原生保存并行触发定稿 → 同一条回复写入两次。
+- 修复：
+  - 服务端：`runV2RelayPump` 传输层失败全部保持任务 `running` 并退避重试（`V2_TRANSPORT_RETRY_MAX_MS=5s`，日志前 3 次 + 每 5 次）；2xx 后流中断（含零帧）直接切 `/v2/stream/resume`（`offset=-1` 从头重放）；`/v1` 兜底网络失败回 `/v2` 继续重试；`streamFromUrlToJob` 新增 `idleTimeoutMs`（`V2_UPSTREAM_IDLE_TIMEOUT_MS=35s`，中转站心跳 10s）、`upRes` 提前 close 判定、响应头后 `req.on('error')` 标记 `headersSent=true`；`transitionJobToPendingClientFinalize` 立即同步落盘；`/gen-client-saved` 确认原生保存后彻底收尾（清 `needsClientFinalize`、`status=finalStatus|completed`、删 `pending-raw`、移出待定稿并登记保留期清理）。
+  - 前端：`gen_raw_ready` 与 `finalizePendingRawJob` 在 `OWNER_STREAMING`/`ownerStreamResuming` 时跳过定稿。
+- 本地验证（8080 mock + 新增可控断流 TCP 代理 `netcut-proxy.mjs` 8099→8080，`netdrop-test.mjs`）：
+  - `reply-keep slow-start`（断网 52s，页面不动）PASS；`reply-refresh`（恢复后立刻刷新）PASS；`reply-restart`（断网期间杀并重启 ST）PASS：均最终 `IDLE`、磁盘 7 行、505 字正文、pending 清空、中转站会话 ACK 删除。
+  - `tool-keep tool-call`（真流式工具调用 `actual_content`，断网 75s）PASS：日志 `POST 流中途断开 (aborted)，切换 /v2/stream/resume 从 seq=-1 续传` → 退避重试 → 恢复后 `completed seq=53`，正文解包 1685 字。
+  - `tool-fake-keep tool-call-fake-stream`（假流式工具调用，断网 80s，期间仅 1 帧 role）PASS：`从 seq=0 续传` → `completed seq=4`，正文 1685 字。
+  - `reply-keep slow-2min-fake-stream`（2 分钟假流式长回复，断网 130s）PASS：`completed seq=113`，正文 7277 字。
+  - 回归：`tool-8080-test.mjs reopen-live` PASS（OBSERVER 附着、7 行、完整正文）；`restart-tool-open` PASS（6 楼无重复，`gen-client-saved` 收尾 `acked:true`；修复前端重复定稿前该用例曾出现双楼）。
+- 说明：真机侧仍建议用户按原场景（假流式/真流式/工具调用 + 飞行模式断网）复测确认；mock 的 `actual_content` 走服务端输出通道解包，真实 function-tool 第二轮递归需真实上游覆盖。

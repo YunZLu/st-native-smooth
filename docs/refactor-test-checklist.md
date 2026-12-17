@@ -321,3 +321,18 @@ JSON.stringify(SillyTavern.getContext().chatId)  // 当前聊天
 - **M2 关闭开关**：同上场景酒馆原生报错正常弹出，便于排查。
 - **M3 不误伤**：非保存锁窗口（`__stNsSaveLockNoticeUntil` 过期）或无关报错（如 “API Error”）不受影响。
 - 自动化验证：`node .workbuddy-ai/pw/test-hide-save-toast.mjs`（headless Chrome，本地 127.0.0.1:8000）→ `onZh/onEn/onGroup=0`、`outsideWindow=1`、`unrelated=1`、`offZh/offEn=1`、`restoredSetting=true`、`afterRestoreZh=0`。
+
+---
+
+## N. 断网期间中转站完成待取回却取不回（§13.18），2026-12-18
+
+测试环境：本机 ST 127.0.0.1:8000 + 8080 mock 中转站 + 可控断流代理 `netcut-proxy.mjs`（监听 8099→转发 8080，控制口 8098 `/cut` 关闭监听并掐断在途 socket、`/restore` 恢复）；测试脚本 `node .workbuddy-ai/pw/netdrop-test.mjs <mode> <scenario> <cutAtMs> <downMs>`（页面 `custom_url=http://127.0.0.1:8099/v1`、`model=mock-model`、`v2RelayDomains=127.0.0.1`）。断流均发生在任务启动后 3s，断网期间中转站照常跑完并落盘“待取回”。
+
+- **N1 普通流式·页面不动（`reply-keep slow-start 3000 52000`）**：离线期 FSM 保持 `OWNER_STREAMING`，服务端日志 `POST 流中途断开 (aborted)，切换 /v2/stream/resume 从 seq=-1 续传` + `续传连接中断 (ECONNREFUSED 127.0.0.1:8099)` 退避 400/800/1600/5000…；恢复后 `任务结束 status=completed seq=51`，磁盘 7 行、505 字正文、`IDLE`、pending 清空、中转站会话 `acked` 删除。
+- **N2 普通流式·恢复后刷新（`reply-refresh slow-start 3000 52000`）**：刷新后 `LOADING → RECOVERING`，`/gen-pending-raw` 200 → `/gen-finalize-message` 409→200，磁盘含 `job=` 标记正文、`IDLE`。
+- **N3 普通流式·断网期间重启后端（`reply-restart slow-start 3000 52000`）**：重启后从 `pending-gen-jobs.json` 恢复 `running` 任务并继续重试续传；恢复后 `pending-raw` 200 → 原生保存 → `/gen-client-saved 200 {"ok":true,"acked":true}`，磁盘 7 行、505 字、`IDLE`、pending 清空。
+- **N4 真流式工具调用（`tool-keep tool-call 3000 75000`，`function_calling=true` + `actual_content`）**：`从 seq=-1 续传` → `completed seq=53`，服务端输出通道解包 `actual_content → 正文 1685 字`，磁盘 7 行、`IDLE`、`gen-client-saved 200`。
+- **N5 假流式工具调用（`tool-fake-keep tool-call-fake-stream 3000 80000`，60s 静默期内断网、仅收到 role 帧）**：`从 seq=0 续传` → `completed seq=4`，正文 1685 字、磁盘 7 行、`IDLE`。
+- **N6 假流式 2 分钟长回复（`reply-keep slow-2min-fake-stream 3000 130000`，119s 静默期内断网）**：`从 seq=0 续传` → `completed seq=113`，正文 7277 字、磁盘 7 行、`IDLE`、`acked` 删除。
+- **N7 回归**：`tool-8080-test.mjs reopen-live`（`slow-start`）PASS：OBSERVER 附着、磁盘 7 行、505 字、`IDLE`；`tool-8080-test.mjs restart-tool-open`（`tool-call`）PASS：杀后端重启后 6 楼无重复、正文 1685 字、`/gen-client-saved 200 acked:true`（未修前端 `OWNER_STREAMING` 定稿守卫前此用例会出现原生保存 + 定稿双楼）。
+- 备注：`tool-8080-test.mjs normal-tool` 的 `waitSettled(60s)` 短于 mock `tool-call` 总时长（约 66s），会提前结束并把任务留在待定稿，属脚本等待上限问题，不代表功能失败；测试后需 `node .workbuddy-ai/pw/reset-st.mjs` 清理测试聊天任务。

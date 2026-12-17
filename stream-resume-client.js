@@ -1025,6 +1025,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                 if (!cur || !sameChatKey(cur.rawChatKey, snap.chatKey)) return;
                 // 原流无缝续传期间由续传协程负责把帧补进酒馆流；宿主聊天仍在加载时交给加载完成后的对账处理
                 if (fsm.ownerStreamResuming || isHostChatLoading()) return;
+                // 本页正在 OWNER 流式生成：原生流会自己收尾并保存，若此时再定稿会把同一条回复重复插进聊天
+                if (fsm.state === 'OWNER_STREAMING') return;
                 if (fsm.state !== 'LOADING') {
                     finalizePendingRawJob(snap, fsm.chatEpoch, { isRecoverOwner: fsm.state === 'RECOVERING' });
                 }
@@ -1175,6 +1177,8 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         if (!jobId || finalizingJobIds.has(jobId)) return false;
         if (expectedEpoch !== fsm.chatEpoch) return false;
         if (hasJobInCurrentChat(jobId)) return false;
+        // 本页仍在 OWNER 流式/续传中：由原流原生收尾保存，禁止并行定稿造成重复楼层
+        if (fsm.state === 'OWNER_STREAMING' || fsm.ownerStreamResuming) return false;
 
         const ctx = getActiveChatContext();
         if (!ctx?.rawChatKey || !sameChatKey(ctx.rawChatKey, jobSnap.chatKey)) return false;

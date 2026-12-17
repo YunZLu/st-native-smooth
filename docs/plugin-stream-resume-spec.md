@@ -52,6 +52,14 @@
 ### 2.3 假流式、非流式（`stream: false`）与保底不断连
 - **假流式 / 抗截断（`stream: true`）**：走 `/v2` 帧层游标续传，完全兼容。
 - **关闭流式（`stream: false`）或中转站不支持 `/v2`**：自动走**酒馆后端单端保活**（独立 `AbortController` 不断开上游，确保浏览器刷新/切后台不中断生成，收完后由后端原子写盘）。
+- **网络中断（断网/切飞行模式/连接被掐）不丢任务（v2.5）**：`/v2` 泵遇到传输层失败时任务保持 `running` 并持续落盘，绝不降级丢弃：
+  - 发头前失败（`!res.headersSent`，非 500/502）→ 同 `sessionId` 幂等重发 `POST`，指数退避上限 5s，无限重试直到网络恢复；
+  - 已收到 2xx 响应头后流中途断开（含假流式/长思考期**一帧未到**，`lastSeq=-1`）→ 直接切 `GET /v2/stream/resume` 从 `lastSeq` 续传（`offset=-1` 从头重放），同样退避重试；
+  - 续传 GET 本身传输失败 → 退避重试（不再死循环 `sleep(800)` 且无日志）；`/v1` 兜底请求若因网络失败也保持任务存活回到 `/v2` 重试；
+  - 上游连接看门狗 `V2_UPSTREAM_IDLE_TIMEOUT_MS=35s`（中转站心跳 10s）：超过 35s 无任何数据（含心跳）主动断开并重连续传；`upRes` 提前 `close` 视为断流；`req.on('error')` 在响应头之后按 `headersSent=true/status=200` 处理以走续传而非重发 POST；
+  - 任务转 `pending_client_finalize` 时立即同步落盘（不走 400ms 防抖），防刚转定稿就被杀进程/重启 Termux 丢失；
+  - `/gen-client-saved` 确认原生保存后彻底收尾（`needsClientFinalize=false`、`status=finalStatus|completed`、清理 `pending-raw` 文件并移出待定稿列表），避免后续页面重开/对账把它当待定稿再次插入造成重复楼层；
+  - 前端 `gen_raw_ready` 与 `finalizePendingRawJob` 在 `OWNER_STREAMING` / `ownerStreamResuming` 期间直接跳过定稿，交给原流原生收尾保存，杜绝“原生保存 + 并行定稿”双写重复楼。
 
 ### 2.4 数据安全核心防护
 1. **严格过滤非主聊天请求**：`quiet`、`impersonate`、`jsonSchema`、`dryRun` 及未关联主聊天的第三方请求直接放行原生路径，不入账本、不写 `.jsonl`。
@@ -151,6 +159,7 @@
 | 刚定稿尾楼防覆盖（v2.4） | `/gen-finalize-message` 写入后，旧快照整份 `/api/chats/save`（携带最新 base） | 返回 `409 finalized_overwrite_guard`（`appendOnly:true`），磁盘不变；携带 `X-ST-NS-Tail-Delete: 1` 的合法删楼放行 `200` |
 | 待定稿 TTL 清理（v2.4） | 伪造 `finalizedAt` 超 7 天的 `pending_client_finalize` 任务与超期/新鲜 `pending-raw` 孤儿文件后重启 | 超期任务移出账本并删除原始响应，超期孤儿文件删除，新鲜孤儿文件保留 |
 | 加载期保存锁（v2.4） | 尾楼预览/全量同步中触发 `/api/chats/save` | 返回 `409 save_locked_tail_preview` / `save_locked_loading`，不再返回假成功 `200` |
+| 断网期间中转站完成（v2.5） | 8080 mock + 可控断流代理（8099→8080），生成开始 3s 后断网 75~130s，期间中转站完成 | 任务保持 `running` 并持续重试；恢复网络后自动 `resume` 拉回全部帧，正文完整落盘、`IDLE`、`pending-gen-jobs.json` 清空、中转站会话 `ACK` 删除（覆盖真流式工具调用 / 假流式工具调用 / 2 分钟假流式长回复；页面不刷新、刷新、重启后端三种形态） |
 
 ---
 
@@ -159,3 +168,11 @@
 - 新增 §2.5「写入权补充加固」四项：OWNER 点停 12s 兜底暂存、刚定稿尾楼 180s 防覆盖（规则 4）、待定稿/暂存原始响应 7 天 TTL 清理、加载期保存锁明确 409 失败语义；同步更新 §3.1 路由表、§3.3 字段（新增 `finalizedAt`）、§3.4 保存中间件协同、§4 前端第 6 条与 §5 测试矩阵。
 - 定位说明：v2.3 已覆盖 `epoch` 栅栏、在线 `/gen-client-saved` 确认、断连/重启恢复、`/gen-attach` 回放与 CAS 写盘；上述四项为 v2.3 **未明确设计**、由 §13.11 真机事故复盘与数据风险评审补充的实现缺口（其中“保存锁伪造 200 成功”是加载安全改造时的简化实现），并非推翻原架构。
 - 实现与真机验证详见 `chat-loading-safety-refactor.md` §13.12；回归脚本 `hardening-test.mjs` 11/11 通过。
+
+---
+
+## 7. v2.5 变更记录（2026-12-18）
+
+- 断网不丢任务：`runV2RelayPump` 传输层失败（发头前失败 / 2xx 后流中断含零帧 / 续传 GET 失败 / `/v1` 兜底网络失败）全部保持任务 `running` 并退避重试（上限 5s），不再降级后 `finalizeJob('error')` 删除任务；新增 35s 上游空闲看门狗、`upRes` 提前 close 检测、响应头后 `req.on('error')` 按 `headersSent=true` 处理。
+- `transitionJobToPendingClientFinalize` 立即同步落盘；`/gen-client-saved` 确认原生保存后彻底收尾（清 `needsClientFinalize`、`status=completed`、删 `pending-raw`、移出待定稿）；前端 `gen_raw_ready` / `finalizePendingRawJob` 在 `OWNER_STREAMING` / `ownerStreamResuming` 期间跳过定稿，防止重复楼层。
+- 验证：本机 8080 mock + 8099 可控断流代理，`netdrop-test.mjs` 三形态（`reply-keep` / `reply-refresh` / `reply-restart`）与 `tool-keep`（真流式工具调用）/ `tool-fake-keep`（假流式工具调用）/ `reply-keep`（`slow-2min-fake-stream` 2 分钟假流式）全部通过；`tool-8080-test.mjs` 的 `reopen-live` / `restart-tool-open` 回归通过。详见 `chat-loading-safety-refactor.md` §13.18 与 `refactor-test-checklist.md` §N。
