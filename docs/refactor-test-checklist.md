@@ -309,3 +309,15 @@ JSON.stringify(SillyTavern.getContext().chatId)  // 当前聊天
 - **L1 160 楼压力复现**：`node .workbuddy-ai/pw/debug-edit6.mjs`（点尾楼编辑，采样 2s + ResizeObserver 记录锁定楼层高度）→ `jumped= false`，全程无楼层被压到 20px、`scrollTop` 不塌陷（修复前 3/3 必现）。
 - **L2 编辑跳楼回归套件**：`node .workbuddy-ai/pw/edit-jump-test.mjs all 60` → 9/9 PASS：`mid-edit-header-at-top / at-bottom / at-180`、`tail-edit-last / second-last / fourth-last`、`top-edit-first / floor3`、`mid-dblclick-edit`；判定：编辑框可见 + 顶部楼层漂移 ≤2 + `scrollTop` 变化 ≤ max(900, 1.5×视口高)。
 - 真机提示：手机若仍有“编辑跳楼”复现，先确认加载的是新 `style.css`（sha256 `21404644…`，61,323B）。
+
+
+---
+
+## M. 保存被拦截期间屏蔽酒馆“聊天无法保存”报错开关（hideSaveLockedErrorToast），2026-12-17
+
+设置位置：酒馆伴侣 → 聊天渲染 → 「插件拦截保存期间，不显示酒馆“聊天无法保存”报错提示」（默认开启，写入 `extension_settings['st-native-smooth'].hideSaveLockedErrorToast`）。
+
+- **M1 默认开启**：尾楼缓存加载 / 后台同步 / 尾楼残片等保护窗口内，本扩展拦截 `/api/chats/save`（或群聊保存）返回 409 时，酒馆原生 toastr.error（中文标题“聊天无法保存 / 无法保存群聊”，英文“Chat could not be saved / Group chat could not be saved”）被屏蔽；本扩展自己的“酒馆伴侣 · 数据保护”黄色提示仍显示。
+- **M2 关闭开关**：同上场景酒馆原生报错正常弹出，便于排查。
+- **M3 不误伤**：非保存锁窗口（`__stNsSaveLockNoticeUntil` 过期）或无关报错（如 “API Error”）不受影响。
+- 自动化验证：`node .workbuddy-ai/pw/test-hide-save-toast.mjs`（headless Chrome，本地 127.0.0.1:8000）→ `onZh/onEn/onGroup=0`、`outsideWindow=1`、`unrelated=1`、`offZh/offEn=1`、`restoredSetting=true`、`afterRestoreZh=0`。

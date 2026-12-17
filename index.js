@@ -303,6 +303,8 @@ const DEFAULT_SETTINGS = {
     tieredRendering: true,
     previewRangeFetch: true,
     conflictDialog: true,
+    // 插件主动拦截保存期间（尾楼缓存/后台同步/尾楼残片等保护窗口）屏蔽酒馆原生“聊天无法保存”红色报错提示
+    hideSaveLockedErrorToast: true,
 };
 
 let settings = { ...DEFAULT_SETTINGS };
@@ -6763,7 +6765,7 @@ function installTailCacheInstantLoad() {
                 try {
                     globalThis.__stNsLastSaveLockAt = Date.now();
                     globalThis.__stNsLastSaveLockCode = lockCode;
-                    globalThis.__stNsSaveLockNoticeUntil = Date.now() + 1500;
+                    globalThis.__stNsSaveLockNoticeUntil = Date.now() + 3000;
                     if (Date.now() - (globalThis.__stNsLastSaveLockToastAt || 0) > 4000) {
                         globalThis.__stNsLastSaveLockToastAt = Date.now();
                         if (globalThis.toastr?.warning) {
@@ -7359,18 +7361,23 @@ function installTailCacheInstantLoad() {
     const isBlockedByChatLoading = () => Boolean(
         pendingFullLoad || (globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]')),
     );
-    // 加载期保存锁明确返回 409 时，酒馆 saveChat 会弹出通用“Check the server connection...”错误提示；
-    // 在极短窗口内过滤这条提示，避免与本扩展的明确提示重复
+    // 加载期保存锁明确返回 409 时，酒馆 saveChat / saveGroupChat 会弹出通用“Check the server connection...”错误提示
+    // （中文界面为标题“聊天无法保存 / 无法保存群聊”）；在极短窗口内过滤这条提示，避免与本扩展的明确提示重复。
+    // 由设置项 hideSaveLockedErrorToast 控制（默认开启）；本扩展自己的“酒馆伴侣 · 数据保护”黄色提示不受影响。
     try {
         const t = globalThis.toastr;
         if (t && typeof t.error === 'function' && !t.__stNsSaveLockErrorFilter) {
             const origToastError = t.error.bind(t);
             t.error = function (msg, ...rest) {
                 try {
-                    const text = String(msg || '');
-                    if (Date.now() < (globalThis.__stNsSaveLockNoticeUntil || 0)
-                        && /Chat could not be saved/i.test(text)) {
-                        return;
+                    if (settings.hideSaveLockedErrorToast !== false
+                        && Date.now() < (globalThis.__stNsSaveLockNoticeUntil || 0)) {
+                        // 酒馆 toastr.error(message, title, options)：标题在第二参数，中英文都需匹配
+                        const title = rest && rest.length > 0 ? String(rest[0] || '') : '';
+                        const text = `${String(msg || '')} ${title}`;
+                        if (/could not be saved|无法保存|Check the server connection and reload|检查服务器连接并刷新/i.test(text)) {
+                            return;
+                        }
                     }
                 } catch { /* ignore */ }
                 return origToastError(msg, ...rest);
@@ -8297,6 +8304,11 @@ function renderSettingsUi() {
                     <span>保存冲突时弹出确认框（新建副本聊天 / 刷新楼层 / 取消）</span>
                 </label>
                 <div class="st-ns-desc">数据安全层（内容哈希 CAS、写前快照、断崖/残片守卫）始终开启，不受上方总开关影响。</div>
+                <label class="checkbox_label">
+                    <input id="st_ns_hide_save_locked_toast" type="checkbox" ${settings.hideSaveLockedErrorToast !== false ? 'checked' : ''} />
+                    <span>插件拦截保存期间，不显示酒馆“聊天无法保存”报错提示</span>
+                </label>
+                <div class="st-ns-desc">尾楼缓存加载/后台同步/尾楼残片等保护窗口内，本扩展会主动拦截保存以防覆盖完整记录，酒馆因此弹出的“聊天无法保存（检查服务器连接并刷新页面以防止数据丢失）”红色报错将被屏蔽；本扩展自己的“酒馆伴侣 · 数据保护”黄色提示仍保留。</div>
                 <div class="st-ns-desc" id="st_ns_ext_compat_warn" style="display:none;color:var(--warning,#e0a030);"></div>
                 <div class="st-ns-row">
                     <button id="st_ns_cleanup_conflict_copies" type="button" class="menu_button">清理 7 天前的冲突副本</button>
@@ -10177,6 +10189,7 @@ function renderSettingsUi() {
     bindCheckbox('st_ns_auto_load_scroll', 'autoLoadOnScroll');
     bindCheckbox('st_ns_tiered_rendering', 'tieredRendering');
     bindCheckbox('st_ns_conflict_dialog', 'conflictDialog');
+    bindCheckbox('st_ns_hide_save_locked_toast', 'hideSaveLockedErrorToast');
 
     // 问题 23：检测已安装且已启用的“鸡尾酒+”——其快路径保存会重建请求并丢弃 X-ST-NS-Chat-Base 自定义头，
     // 安全层 CAS 在该路径上不生效（断崖/完整性守卫仍生效），在设置页提示用户关闭其聊天保存优化。
