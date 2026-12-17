@@ -27,6 +27,10 @@ const PENDING_RAW_ORPHAN_TTL_MS = 7 * 24 * 3600 * 1000;
 const PENDING_PRUNE_INTERVAL_MS = 6 * 3600 * 1000;
 // OWNER 在线点停后等待前端原生 saveChat 落盘的兜底时间：超时未落盘则转 pending_client_finalize 暂存原始响应
 const OWNER_STOP_FALLBACK_MS = 12000;
+// /v2 流式请求（中转站每 10s 发一次 : keep-alive 心跳）允许的最长静默时间：超过即判定连接失活并主动断开重连续传
+const V2_UPSTREAM_IDLE_TIMEOUT_MS = 35 * 1000;
+// /v2 传输层中断（断网/连接被掐/无心跳）后的重试退避上限：任务保持 running 并持久化，网络恢复后幂等重发或续传
+const V2_TRANSPORT_RETRY_MAX_MS = 5000;
 // 刚定稿楼层的防覆盖保护窗口（供 /api/chats/save 中间件识别旧视图整份覆盖）
 const RECENT_FINALIZED_TTL_MS = 180 * 1000;
 
@@ -1262,7 +1266,8 @@ function installStreamResume(router, helpers = {}) {
         job.persistedRemoved = false;
         job.updatedAt = Date.now();
         if (!Number(job.finalizedAt)) job.finalizedAt = job.updatedAt;
-        scheduleSavePendingJobs();
+        // 立即落盘待定稿任务（不走 400ms 防抖），避免刚转待定稿就被杀进程/重启 Termux 导致任务丢失
+        await flushPendingJobsToDisk();
         if (job.mode === 'v2') {
             await sendRelayAck(job);
         }
@@ -1358,15 +1363,34 @@ function installStreamResume(router, helpers = {}) {
         }, COMPLETED_RETENTION_MS);
     }
 
-    async function streamFromUrlToJob(job, targetUrl, method, headers, bodyBuf, pipeToBridgeRes) {
+    async function streamFromUrlToJob(job, targetUrl, method, headers, bodyBuf, pipeToBridgeRes, opts = {}) {
         const u = new URL(targetUrl);
         const mod = u.protocol === 'https:' ? https : http;
         const reqHeaders = { ...headers };
         if (bodyBuf && Buffer.isBuffer(bodyBuf) && bodyBuf.length > 0) {
             reqHeaders['content-length'] = String(bodyBuf.length);
         }
+        const idleTimeoutMs = Number(opts?.idleTimeoutMs) || 0;
 
         return new Promise((resolve) => {
+            let settled = false;
+            let idleTimer = null;
+            let lastActivityAt = Date.now();
+            const clearIdle = () => {
+                if (idleTimer) {
+                    clearInterval(idleTimer);
+                    idleTimer = null;
+                }
+            };
+            const settle = (result) => {
+                if (settled) return;
+                settled = true;
+                clearIdle();
+                resolve(result);
+            };
+            const touchActivity = () => { lastActivityAt = Date.now(); };
+            let responseStarted = false;
+
             const req = mod.request(
                 u,
                 {
@@ -1374,6 +1398,8 @@ function installStreamResume(router, helpers = {}) {
                     headers: reqHeaders,
                 },
                 (upRes) => {
+                    responseStarted = true;
+                    touchActivity();
                     const status = upRes.statusCode || 0;
                     const upHeaders = upRes.headers || {};
                     const xProtocol = String(upHeaders['x-stream-protocol'] || '').trim().toLowerCase();
@@ -1392,15 +1418,27 @@ function installStreamResume(router, helpers = {}) {
 
                     if (status < 200 || status >= 300) {
                         const errChunks = [];
-                        upRes.on('data', (c) => errChunks.push(c));
+                        upRes.on('data', (c) => { touchActivity(); errChunks.push(c); });
                         upRes.on('end', () => {
-                            resolve({
+                            touchActivity();
+                            settle({
                                 ok: false,
                                 headersSent: true,
                                 status,
                                 headers: upHeaders,
                                 bodyText: Buffer.concat(errChunks).toString('utf8'),
                                 xStatus,
+                            });
+                        });
+                        upRes.on('error', (err) => {
+                            try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
+                            settle({
+                                ok: false,
+                                headersSent: true,
+                                status,
+                                headers: upHeaders,
+                                bodyText: Buffer.concat(errChunks).toString('utf8'),
+                                error: err?.message || 'stream read error',
                             });
                         });
                         return;
@@ -1428,6 +1466,7 @@ function installStreamResume(router, helpers = {}) {
                     };
 
                     upRes.on('data', (chunk) => {
+                        touchActivity();
                         const str = upDecoder.write(chunk);
                         if (!rewriter) {
                             // 未启用输出通道解包：保持原样整块透传给桥接下游（包含 : keep-alive 注释帧，防止 SillyTavern 超时）
@@ -1460,6 +1499,7 @@ function installStreamResume(router, helpers = {}) {
                     });
 
                     upRes.on('end', () => {
+                        touchActivity();
                         sseBuffer += upDecoder.end();
                         if (sseBuffer.trim()) {
                             if (rewriter) {
@@ -1482,7 +1522,7 @@ function installStreamResume(router, helpers = {}) {
                         }
 
                         try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
-                        resolve({
+                        settle({
                             ok: true,
                             headersSent: true,
                             status,
@@ -1494,13 +1534,27 @@ function installStreamResume(router, helpers = {}) {
 
                     upRes.on('error', (err) => {
                         try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
-                        resolve({
+                        settle({
                             ok: false,
                             headersSent: true,
                             status,
                             headers: upHeaders,
                             error: err?.message || 'stream read error',
                         });
+                    });
+
+                    // 连接被对端/中间层直接关闭但未触发 error 时兜底判定为断流
+                    upRes.on('close', () => {
+                        if (!settled && !upRes.complete) {
+                            try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
+                            settle({
+                                ok: false,
+                                headersSent: true,
+                                status,
+                                headers: upHeaders,
+                                error: 'response closed prematurely',
+                            });
+                        }
                     });
                 },
             );
@@ -1511,13 +1565,27 @@ function installStreamResume(router, helpers = {}) {
 
             req.on('error', (err) => {
                 try { job._onUpstreamDrain?.(); } catch { /* ignore */ }
-                resolve({
+                settle({
                     ok: false,
-                    headersSent: false,
-                    status: 0,
+                    headersSent: responseStarted,
+                    status: responseStarted ? 200 : 0,
                     error: err?.message || 'request error',
                 });
             });
+
+            // 空闲看门狗：/v2 流式响应（含心跳）超过 idleTimeoutMs 没有任何数据，说明连接可能已被中间层静默黑洞，
+            // 主动断开让上层进入幂等重发/续传，避免任务永远挂在等待中
+            if (idleTimeoutMs > 0) {
+                const checkEvery = Math.min(5000, Math.max(1000, Math.floor(idleTimeoutMs / 3)));
+                idleTimer = setInterval(() => {
+                    if (settled) return;
+                    if (Date.now() - lastActivityAt >= idleTimeoutMs) {
+                        appendServerLog('warn', job, `上游 ${Math.round(idleTimeoutMs / 1000)}s 无任何数据（含心跳），判定连接失活并主动断开以重连续传`);
+                        try { req.destroy(new Error('upstream_idle_timeout')); } catch { /* ignore */ }
+                    }
+                }, checkEvery);
+                if (typeof idleTimer.unref === 'function') idleTimer.unref();
+            }
 
             if (bodyBuf && bodyBuf.length > 0) {
                 req.write(bodyBuf);
@@ -1526,11 +1594,66 @@ function installStreamResume(router, helpers = {}) {
         });
     }
 
+    function v2TransportBackoffMs(attempt) {
+        const n = Math.max(1, Number(attempt) || 1);
+        return Math.min(V2_TRANSPORT_RETRY_MAX_MS, 400 * Math.pow(2, Math.min(n - 1, 5)));
+    }
+
     async function runV2RelayPump(job, bridgeRes) {
         const target = job.relayTarget;
         let currentBridgeRes = bridgeRes;
         let postAttempts = 0;
+        let transportAttempts = 0;
         let needPost = !job.postSucceeded;
+
+        const closeBridge = () => {
+            if (currentBridgeRes && !currentBridgeRes.writableEnded) {
+                try { currentBridgeRes.end(); } catch { /* ignore */ }
+            }
+        };
+
+        // 兜底降级 /v1 单端保活。返回 'done'（已收尾）/ 'retry'（网络不可达且未向前端写出任何字节，任务保持保活继续重试）
+        const runV1Fallback = async (authHeaders, reasonText) => {
+            broadcastEvent('gen_notice', {
+                jobId: job.jobId,
+                chatKey: job.chatKey,
+                message: reasonText,
+            }, job.userHandle);
+            job.mode = 'v1';
+            appendServerLog('warn', job, reasonText);
+            const v1Res = await streamFromUrlToJob(
+                job,
+                target.v1Url,
+                'POST',
+                { 'content-type': 'application/json', ...authHeaders },
+                job.rawBodyBytes,
+                currentBridgeRes,
+            );
+            if (job.abortedByUser) {
+                closeBridge();
+                await finalizeJob(job, 'aborted');
+                return 'done';
+            }
+            if (!v1Res.ok && !v1Res.headersSent && !job.content && !job.reasoning) {
+                appendServerLog('warn', job, `/v1 兜底请求同样网络失败 (${v1Res.error || 'network error'})，任务继续保活等待网络恢复`);
+                job.mode = 'v2';
+                return 'retry';
+            }
+            if (!v1Res.ok && v1Res.headersSent && v1Res.status >= 400) {
+                if (currentBridgeRes && !currentBridgeRes.writableEnded) {
+                    if (!currentBridgeRes.headersSent) {
+                        currentBridgeRes.writeHead(v1Res.status, { 'content-type': 'application/json' });
+                    }
+                    currentBridgeRes.end(v1Res.bodyText || JSON.stringify({ error: { message: v1Res.error || `HTTP ${v1Res.status}` } }));
+                }
+                job.error = v1Res.bodyText || v1Res.error || `HTTP ${v1Res.status}`;
+                await finalizeJob(job, 'error');
+                return 'done';
+            }
+            closeBridge();
+            await finalizeJob(job, 'completed');
+            return 'done';
+        };
 
         while (job.status === 'running' && !job.abortedByUser) {
             const authHeaders = await resolveAuthHeadersForJob(job);
@@ -1551,6 +1674,7 @@ function installStreamResume(router, helpers = {}) {
                     postHeaders,
                     job.rawBodyBytes,
                     currentBridgeRes,
+                    { idleTimeoutMs: V2_UPSTREAM_IDLE_TIMEOUT_MS },
                 );
 
                 if (job.abortedByUser) break;
@@ -1565,25 +1689,40 @@ function installStreamResume(router, helpers = {}) {
                         capabilityCache.set(target.origin, { supported: false, status: res.status, ts: Date.now() });
                     }
                     // 降级回 /v1 单端保活
-                    job.mode = 'v1';
-                    appendServerLog('warn', job, `中转站返回 ${res.status}，自动降级为 /v1 单端保活`);
-                    await streamFromUrlToJob(
-                        job,
-                        target.v1Url,
-                        'POST',
-                        { 'content-type': 'application/json', ...authHeaders },
-                        job.rawBodyBytes,
-                        currentBridgeRes,
-                    );
-                    if (currentBridgeRes && !currentBridgeRes.writableEnded) {
-                        try { currentBridgeRes.end(); } catch { /* ignore */ }
-                    }
-                    await finalizeJob(job, job.abortedByUser ? 'aborted' : 'completed');
-                    return;
+                    const fb = await runV1Fallback(authHeaders, `中转站返回 ${res.status}，自动降级为 /v1 单端保活`);
+                    if (fb === 'done') return;
+                    transportAttempts += 1;
+                    await sleep(v2TransportBackoffMs(transportAttempts));
+                    continue;
                 }
 
-                // 2) 发头前断连 / 500 / 瞬时 502：指数退避原样重发 POST（最多 3 次）
-                if (!res.headersSent || res.status === 500 || res.status === 502) {
+                // 2) 响应头之前就失败（断网/连接被掐/请求未发出）：属于传输层瞬时故障，绝不降级、不丢弃任务。
+                //    任务保持 running 并已持久化在 pending-gen-jobs.json，指数退避后以同一 sessionId 幂等重发 POST；
+                //    中转站若已建好会话会直接重放/接回，不会重复生成；网络恢复后即可取回完整结果。
+                if (!res.headersSent && res.status !== 500 && res.status !== 502) {
+                    transportAttempts += 1;
+                    const delay = v2TransportBackoffMs(transportAttempts);
+                    if (transportAttempts <= 3 || transportAttempts % 5 === 0) {
+                        appendServerLog('warn', job, `POST 未收到响应头即失败 (${res.error || `status=${res.status}`})，${delay}ms 后第 ${transportAttempts} 次幂等重发（任务保持保活）`);
+                    }
+                    await sleep(delay);
+                    continue;
+                }
+
+                // 2a) 已收到 2xx 响应头但读取中途断流/空闲超时：中转站会话已建立，切换 /v2/stream/resume 从 lastSeq 续传。
+                //     含假流式/长思考阶段尚未收到任何内容帧 (lastSeq=-1) 的情况：offset=-1 即从头重放，不再当作失败中止。
+                if (res.headersSent && res.status >= 200 && res.status < 300 && !res.ok) {
+                    job.postSucceeded = true;
+                    needPost = false;
+                    transportAttempts = 0;
+                    postAttempts = 0;
+                    appendServerLog('warn', job, `POST 流中途断开 (${res.error || 'stream error'})，切换 /v2/stream/resume 从 seq=${job.lastSeq} 续传`);
+                    await sleep(300);
+                    continue;
+                }
+
+                // 2b) 发头前断连 / 500 / 瞬时 502：指数退避原样重发 POST（最多 3 次）
+                if (res.status === 500 || res.status === 502) {
                     postAttempts += 1;
                     const maxPostAttempts = res.status === 502 ? 2 : 3;
                     if (postAttempts <= maxPostAttempts) {
@@ -1594,27 +1733,13 @@ function installStreamResume(router, helpers = {}) {
                         await sleep(delayMs);
                         continue;
                     }
-                    // 重试耗尽后兜底降级 /v1 单端保活重试一次并通知前端
-                    broadcastEvent('gen_notice', {
-                        jobId: job.jobId,
-                        chatKey: job.chatKey,
-                        message: `中转站 /v2 连续 ${res.status || '断连'}，已自动降级回 /v1 保底完成本次请求`,
-                    }, job.userHandle);
-                    job.mode = 'v1';
-                    appendServerLog('warn', job, `中转站 /v2 连续 ${res.status || '断连'}，兜底降级为 /v1 单端保活`);
-                    await streamFromUrlToJob(
-                        job,
-                        target.v1Url,
-                        'POST',
-                        { 'content-type': 'application/json', ...authHeaders },
-                        job.rawBodyBytes,
-                        currentBridgeRes,
-                    );
-                    if (currentBridgeRes && !currentBridgeRes.writableEnded) {
-                        try { currentBridgeRes.end(); } catch { /* ignore */ }
-                    }
-                    await finalizeJob(job, job.abortedByUser ? 'aborted' : 'completed');
-                    return;
+                    // 重试耗尽后兜底降级 /v1 单端保活重试一次并通知前端；若 /v1 同样网络不可达则恢复保活重试，不丢弃任务
+                    const fb = await runV1Fallback(authHeaders, `中转站 /v2 连续 ${res.status || '断连'}，已自动降级回 /v1 保底完成本次请求`);
+                    if (fb === 'done') return;
+                    postAttempts = 0;
+                    transportAttempts += 1;
+                    await sleep(v2TransportBackoffMs(transportAttempts));
+                    continue;
                 }
 
                 // 3) 400 invalid_offset：重置 lastSeq = -1 按 restart 重发
@@ -1651,26 +1776,12 @@ function installStreamResume(router, helpers = {}) {
                         continue;
                     }
                     // 3 次后兜底降级 /v1 单端保活
-                    broadcastEvent('gen_notice', {
-                        jobId: job.jobId,
-                        chatKey: job.chatKey,
-                        message: '中转站 /v2 繁忙 (503)，已自动降级回 /v1 保底完成本次请求',
-                    }, job.userHandle);
-                    job.mode = 'v1';
-                    appendServerLog('warn', job, '中转站 503 重试 3 次仍忙，兜底降级为 /v1 单端保活');
-                    await streamFromUrlToJob(
-                        job,
-                        target.v1Url,
-                        'POST',
-                        { 'content-type': 'application/json', ...authHeaders },
-                        job.rawBodyBytes,
-                        currentBridgeRes,
-                    );
-                    if (currentBridgeRes && !currentBridgeRes.writableEnded) {
-                        try { currentBridgeRes.end(); } catch { /* ignore */ }
-                    }
-                    await finalizeJob(job, job.abortedByUser ? 'aborted' : 'completed');
-                    return;
+                    const fb = await runV1Fallback(authHeaders, '中转站 /v2 繁忙 (503)，已自动降级回 /v1 保底完成本次请求');
+                    if (fb === 'done') return;
+                    postAttempts = 0;
+                    transportAttempts += 1;
+                    await sleep(v2TransportBackoffMs(transportAttempts));
+                    continue;
                 }
 
                 // 6) 401 未授权（如密钥被删/失效）：立即 abort + 终止，不重试
@@ -1682,29 +1793,6 @@ function installStreamResume(router, helpers = {}) {
                         currentBridgeRes.end(res.bodyText || JSON.stringify({ error: { message: 'Unauthorized' } }));
                     }
                     job.error = res.bodyText || 'HTTP 401 Unauthorized';
-                    await sendRelayAbort(job);
-                    await finalizeJob(job, 'error');
-                    return;
-                }
-
-                // 6.5) 已收到 2xx 响应头但在流式读取途中发生网络断流（如 err=aborted / ECONNRESET）：
-                // 若已收到至少一帧则转为 /v2/stream/resume 断点续传；若首帧前断流则按 POST 重试
-                if (!res.ok && res.headersSent && (res.status === 0 || (res.status >= 200 && res.status < 300))) {
-                    if (job.lastSeq >= 0 || job.content || job.reasoning) {
-                        job.postSucceeded = true;
-                        needPost = false;
-                        appendServerLog('warn', job, `POST 流中途断开 (${res.error || 'stream error'})，切换 /v2/stream/resume 从 seq=${job.lastSeq} 续传`);
-                        await sleep(300);
-                        continue;
-                    }
-                    needPost = true;
-                    postAttempts += 1;
-                    if (postAttempts <= 3) {
-                        appendServerLog('warn', job, `POST 首帧前流中断 (${res.error || 'stream error'})，等待后第 ${postAttempts} 次重试`);
-                        await sleep(400 * postAttempts);
-                        continue;
-                    }
-                    job.error = res.error || 'Stream interrupted before first frame';
                     await sendRelayAbort(job);
                     await finalizeJob(job, 'error');
                     return;
@@ -1726,28 +1814,17 @@ function installStreamResume(router, helpers = {}) {
                 // POST 成功进入 SSE
                 job.postSucceeded = true;
                 needPost = false;
+                transportAttempts = 0;
+                postAttempts = 0;
 
                 if (res.isComplete) {
-                    if (currentBridgeRes && !currentBridgeRes.writableEnded) {
-                        try { currentBridgeRes.end(); } catch { /* ignore */ }
-                    }
+                    closeBridge();
                     const st = res.xStatus === 'aborted' ? 'aborted' : (res.xStatus === 'error' ? 'error' : 'completed');
                     await finalizeJob(job, st);
                     return;
                 }
 
-                // 未收到完整结束标记 → 断流
-                if (job.lastSeq < 0 && !job.content && !job.reasoning) {
-                    // P0-2: 首帧前断连，继续用同 sessionId 重发 POST (-1)
-                    needPost = true;
-                    postAttempts += 1;
-                    if (postAttempts > 3) {
-                        job.error = 'Failed before receiving first frame';
-                        await sendRelayAbort(job);
-                        await finalizeJob(job, 'error');
-                        return;
-                    }
-                }
+                // 未收到完整结束标记（如流提前正常 EOF）→ 交给下面的 /v2/stream/resume 续传循环
                 await sleep(300);
                 continue;
             }
@@ -1761,6 +1838,7 @@ function installStreamResume(router, helpers = {}) {
                 { ...authHeaders },
                 null,
                 currentBridgeRes,
+                { idleTimeoutMs: V2_UPSTREAM_IDLE_TIMEOUT_MS },
             );
 
             if (job.abortedByUser) break;
@@ -1782,17 +1860,13 @@ function installStreamResume(router, helpers = {}) {
             if (res.status === 410 || res.status === 409 || res.status === 401) {
                 job.error = res.bodyText || `HTTP ${res.status}`;
                 if (res.status === 401) await sendRelayAbort(job);
-                if (currentBridgeRes && !currentBridgeRes.writableEnded) {
-                    try { currentBridgeRes.end(); } catch { /* ignore */ }
-                }
+                closeBridge();
                 await finalizeJob(job, 'error');
                 return;
             }
 
             if (res.ok && res.isComplete) {
-                if (currentBridgeRes && !currentBridgeRes.writableEnded) {
-                    try { currentBridgeRes.end(); } catch { /* ignore */ }
-                }
+                closeBridge();
                 const st = job.abortedByUser
                     ? 'aborted'
                     : (res.xStatus === 'aborted' ? 'aborted' : (res.xStatus === 'error' ? 'error' : 'completed'));
@@ -1800,12 +1874,22 @@ function installStreamResume(router, helpers = {}) {
                 return;
             }
 
-            await sleep(800);
+            if (res.ok) {
+                // 流正常 EOF 但缺结束标记：短暂等待后继续从 lastSeq 续传
+                await sleep(300);
+                continue;
+            }
+
+            // 续传连接中断/空闲超时：指数退避重试（任务保持 running 并已持久化，网络恢复后继续取回）
+            transportAttempts += 1;
+            const delay = v2TransportBackoffMs(transportAttempts);
+            if (transportAttempts <= 3 || transportAttempts % 5 === 0) {
+                appendServerLog('warn', job, `续传连接中断 (${res.error || `status=${res.status}`})，${delay}ms 后第 ${transportAttempts} 次重试续传`);
+            }
+            await sleep(delay);
         }
 
-        if (currentBridgeRes && !currentBridgeRes.writableEnded) {
-            try { currentBridgeRes.end(); } catch { /* ignore */ }
-        }
+        closeBridge();
         await finalizeJob(job, job.abortedByUser ? 'aborted' : 'error');
     }
 
@@ -2617,6 +2701,13 @@ function installStreamResume(router, helpers = {}) {
             clearTimeout(job.clientSaveTimer);
             job.clientSaveTimer = null;
         }
+        // 前端已确认原生保存完成：任务必须彻底收尾，否则停留在 pending_client_finalize 会被
+        // /gen-status 继续当作「待定稿」下发，后续任何页面重开/对账都会再次把它插进聊天造成重复楼层
+        if (job.status === 'pending_client_finalize' || job.needsClientFinalize) {
+            job.needsClientFinalize = false;
+            job.status = job.finalStatus || 'completed';
+            await cleanupRawStoreFile(job);
+        }
         removeJobFromPendingAndPersist(job);
         if (job.chatKey) {
             const rec = recentEndedChatKeys.get(job.chatKey);
@@ -2625,6 +2716,13 @@ function installStreamResume(router, helpers = {}) {
             }
         }
         await sendRelayAck(job);
+        if (job.status !== 'running') {
+            setTimeout(() => {
+                if (jobs.get(job.jobId) === job && job.status !== 'running' && job.status !== 'pending_client_finalize') {
+                    jobs.delete(job.jobId);
+                }
+            }, COMPLETED_RETENTION_MS);
+        }
         return res.json({ ok: true, acked: Boolean(job.acked) });
     });
 
