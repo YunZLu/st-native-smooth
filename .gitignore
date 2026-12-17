@@ -8,3 +8,5 @@ server-plugin/smb-cache/
 server-plugin/css-snapshot.json
 server-plugin/smb-cache-config.json
 server-plugin/pending-gen-jobs.json
+server-plugin/pending-raw/
+server-plugin/chat-snapshots/

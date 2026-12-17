@@ -1,4 +1,4 @@
-# SillyTavern 插件断点续传与会话接管实施方案（v2.3）
+# SillyTavern 插件断点续传与会话接管实施方案（v2.4）
 
 > 本文档为前端扩展 [index.js](file:///data/data/com.termux/files/home/SillyTavern/public/scripts/extensions/third-party/st-native-smooth/index.js) 与服务端伴侣插件 [index.js](file:///data/data/com.termux/files/home/SillyTavern/plugins/st-native-smooth-server/index.js) 的最终工程实施方案，已与中转站 Agent（DeepSeek v4.1f）完成接口契约逐条核对与公网实测对齐（`https://yunzl.qzz.io`），并与 [relay-stream-resume-spec.md](file:///data/data/com.termux/files/home/SillyTavern/public/scripts/extensions/third-party/st-native-smooth/docs/relay-stream-resume-spec.md) 及 [open-stream-resume-protocol.md](file:///data/data/com.termux/files/home/SillyTavern/public/scripts/extensions/third-party/st-native-smooth/docs/open-stream-resume-protocol.md) 保持一致。
 
@@ -58,6 +58,21 @@
 2. **组合定位坐标**：`jobId`（`extra.st_ns_job_id`）+ `chatKey` + `genType`（`normal` / `swipe` / `continue` / `regenerate`）+ `baseChatLength`。
 3. **文件锁与原子写盘**：按 `chatFilePath` 建立异步互斥队列 `withChatFileLock()`，逐行校验 JSONL 合法性与第 0 行元数据头后 `.tmp -> rename` 原子替换。
 
+### 2.5 写入权补充加固（v2.4 新增，2026-12-16）
+> 以下四项为 v2.3 方案未覆盖、由真机故障复盘（§13.11 旁观停止丢正文）与风险评审补充的加固，不改变既有架构与协议。
+
+1. **OWNER 在线点停兜底（12s）**：`POST /gen-abort` 且 `allowSavePartial=false`（OWNER 点停）时，前端原生 `saveChat` 可能因页面崩溃、断网或保存锁未完成而丢失半截回复。后端在 `finalizeJob(..., 'aborted')` 后启动 12s 兜底定时器：
+   - 期间收到外部保存确认（`/api/chats/save` 中间件 `res.on('finish')` → `notifyExternalChatSaved`）或 `/gen-client-saved` 且已确认落盘 → 视为成功，取消定时器；
+   - 前端在 `GENERATION_ENDED` 后 120ms 发出的 `/gen-client-saved` 若尚未观察到原生保存完成，返回 `{ ok: true, deferredNativeSave: true }`，**不再提前清除兜底定时器**；
+   - 12s 到期仍无落盘确认 → `transitionJobToPendingClientFinalize(job, 'aborted')`，写入 `pending-gen-jobs.json` 并广播 `gen_raw_ready`，由前端下次打开/对账时走 `/gen-pending-raw` + `/gen-finalize-message` 精确落盘；
+   - 幂等兜底：`/gen-finalize-message` 增加“内容级幂等”——若 `job.abortedByUser` 且磁盘尾部已是同一内容（原生保存抢先落盘，`diskChatLength === baseChatLength + 1` 且尾部 assistant 正文匹配 `job.content` / `finalizedMes.mes`），直接返回 `alreadyPersisted: true`，绝不重复追加。
+2. **刚定稿尾楼防覆盖（180s 窗口）**：`/gen-finalize-message` 成功写盘后登记 `recentFinalizedByPath`（`resolvedPath → { jobId, ts }`，TTL 180s）。`/api/chats/save` 中间件新增规则 4：
+   - 磁盘尾部消息带 `extra.st_ns_job_id === recentFinalized.jobId`，而传入保存缺失该楼层且恰为磁盘前缀（旧页面/旧视图快照形态）→ 返回 `409 finalized_overwrite_guard`（附 `appendOnly: true`、`diskBase`、`diskMsgCount`）；
+   - 用户合法删楼放行：前端监听 `MESSAGE_DELETED` 后 30s 窗口内，保存请求携带 `X-ST-NS-Tail-Delete: 1`，规则 4 跳过；
+   - 前端收到 `finalized_overwrite_guard` 时提示并调用 `__stNsReloadCurrentChatFromServer()` 同步最新内容，不写盘。
+3. **待定稿任务 / 暂存原始响应 TTL 清理**：`pending_client_finalize` 任务与 `pending-raw/*` 保留上限 7 天（`PENDING_FINALIZE_TTL_MS` / `PENDING_RAW_ORPHAN_TTL_MS`）。启动恢复完成后立即清理一次，之后每 6 小时周期清理（`pendingPruneTimer.unref()`，`shutdown` 时清除）；超期待定稿任务删除原始响应文件并移出账本，`pending-raw` 中无主且 mtime 超期的 `.ndjson/.json` 一并删除并写日志。
+4. **加载期保存锁不再伪造成功**：前端扩展在 `pendingFullLoad / activeChatGetInFlight / 尾楼预览 / 仅尾楼缓存 / 尾楼残片` 锁定期拦截 `/api/chats/save` 时，明确返回 `409`（`code: save_locked_loading | save_locked_tail_preview | save_locked_tail_only | save_locked_tail_slice | save_locked_get_inflight`），不再返回伪造的 `200 {result:'ok'}`；仅续传状态机锁（`RECOVERING / OBSERVER_STREAMING`）因落盘由状态机接管，仍返回 `{result:'ok', deferred:'stream_fsm_lock'}` 以免干扰扩展在 `MESSAGE_RECEIVED` 中的顺带保存。同时短暂过滤酒馆 `saveChat` 抛出的通用网络错误提示，改为一次明确的“同步中未写入”提示。
+
 ---
 
 ## 3. 服务端伴侣插件详细设计（`st-native-smooth-server`）
@@ -69,10 +84,12 @@
 | `/gen-capabilities` | `GET` | 零配额探测指定中转站 `GET /v2/stream/capabilities` 并缓存结果 |
 | `/gen-proxy` | `POST` | 主聊天生成入口：互斥校验 → 分配 `jobId`/`sessionId`/`epoch=0` → 走 `/v2` 桥接或 `/v1` 单端保活 → 透传 SSE 并由桥接器记账 `lastSeq` 与累积内容 |
 | `/gen-attach` | `GET` (SSE) | 重连/多设备订阅：回放桥接器本地缓冲并无缝接上实时增量 chunk（不另开中转站订阅） |
-| `/gen-status` | `GET` | 按 `chatKey` 返回当前 `running` 任务（含 `epoch`、`lastSeq`）及近期后端已落盘任务 |
-| `/gen-events` | `GET` (SSE) | 全局事件广播：`snapshot`、`gen_started`、`gen_detached`、`gen_completed`、`gen_aborted`、`gen_error` |
-| `/gen-abort` | `POST` | 中止本地连接与重试循环，并调用中转站 `POST /v2/stream/abort`（幂等 `200`） |
-| `/gen-client-saved` | `POST` | 在线前端保存前/后校验 `epoch` 并确认落盘：未过期则清账本并发 `POST /v2/stream/ack`；过期则返回 `409 epoch_staled` |
+| `/gen-status` | `GET` | 按 `chatKey` 返回当前 `running` 任务（含 `epoch`、`lastSeq`）、`pendingFinalize` 待前端定稿任务及近期后端已落盘任务 |
+| `/gen-pending-raw` | `GET` | 按 `jobId` 拉取暂存的原始响应帧（`pending-raw/<jobId>.ndjson|json`），供前端重走原生解析/工具提取管线 |
+| `/gen-events` | `GET` (SSE) | 全局事件广播：`snapshot`、`gen_started`、`gen_detached`、`gen_completed`、`gen_aborted`、`gen_error`、`gen_raw_ready` |
+| `/gen-abort` | `POST` | 中止本地连接与重试循环，并调用中转站 `POST /v2/stream/abort`（幂等 `200`）；`allowSavePartial=false`（OWNER 点停）时启动 12s 原生保存兜底定时器（见 §2.5） |
+| `/gen-client-saved` | `POST` | 在线前端保存前/后校验 `epoch` 并确认落盘：未过期则清账本并发 `POST /v2/stream/ack`；过期则返回 `409 epoch_staled`；OWNER 点停尚未观察到原生保存完成时返回 `deferredNativeSave: true`（不清兜底定时器） |
+| `/gen-finalize-message` | `POST` | 前端处理完原始响应后的单条精确落盘：CAS（`X-ST-NS-Chat-Base`）→ 长度/签名校验 → 按 `jobId` 与内容级幂等去重 → 带 `extra.st_ns_job_id` 写入 → 登记刚定稿防覆盖 → 清理原始响应与账本 → 回传 `X-ST-NS-Chat-Base/Rev` |
 
 ### 3.2 协议状态码、结束判定与精准降级边界
 
@@ -96,8 +113,14 @@
 
 ### 3.3 `pending-gen-jobs.json` 抗重启设计
 
-- **存储字段**：`jobId`, `sessionId`, `epoch`, `protocol`（`openai` / `gemini`）, `relayOrigin`, `relayResumePath`, `relayAckPath`, `relayAbortPath`, `secretKey`, `secretId`, `userHandle`, `lastSeq`, `content`, `reasoning`, `chatKey`, `chatFilePath`, `genType`, `baseChatLength`, `model`, `charName`, `status`, `detached`, `createdAt`, `updatedAt`。
+- **存储字段**：`jobId`, `sessionId`, `epoch`, `protocol`（`openai` / `gemini`）, `relayOrigin`, `relayResumePath`, `relayAckPath`, `relayAbortPath`, `secretKey`, `secretId`, `userHandle`, `lastSeq`, `content`, `reasoning`, `chatKey`, `chatFilePath`, `genType`, `baseChatLength`, `model`, `charName`, `status`, `detached`, `createdAt`, `updatedAt`, `finalizedAt`（v2.4 新增，用于待定稿 TTL 判定）。
 - **安全取密与恢复**：绝不落盘明文 API Key；酒馆重启后读取 `userHandle + secretKey + secretId`，调用内置 `readSecret()` 实时取密，按 `protocol` 恢复向中转站调用 `GET /v2/stream/resume?session_id=...&offset=<lastSeq>`，拉回完整回复后原子写盘 `.jsonl` 并 `ACK`。
+- **待定稿任务恢复与 TTL（v2.4）**：`status = pending_client_finalize` 的任务恢复为 `detached: true, finalized: true`，保留在账本中等待前端定稿；`finalizedAt` 超过 7 天由 `pruneStalePendingFinalizeAndRaw()` 自动清理（删除 `pending-raw` 原始响应并移出账本），同时清理 `pending-raw/` 中无主且超期的暂存文件。
+
+### 3.4 保存中间件与流式定稿协同（v2.4）
+
+- `/api/chats/save` 与 `/api/chats/group/save` 中间件在原有规则 1a/1b/2/3 之外新增规则 4（刚定稿尾楼防覆盖，见 §2.5 第 2 条），并依赖 `streamResumeCtrl.getRecentFinalizedInfo(chatFilePath)` 读取 180s 内的刚定稿登记。
+- 规则 4 与规则 3（内容哈希 CAS）互补：CAS 防“旧 base 覆盖新磁盘”，规则 4 防“本页 base 已被后端同步为新值、但内存 `chat[]` 仍是旧快照”的覆盖（§13.11 事故根因）。
 
 ---
 
@@ -108,6 +131,7 @@
 3. **停止按钮同步**：点击 `#mes_stop` 时同步调 `/gen-abort`（确保中转站立即中止上游）；收到并发 `409` 时弹窗提示并自动切换停止按钮 + 挂载 `/gen-attach`。
 4. **刷新重连无缝过渡**：加载及 `CHAT_CHANGED` 时查 `/gen-status` 并订阅 `/gen-events`；`running` 任务挂 `/gen-attach` 用 `messageFormatting()` 防抖渲染 Markdown 与 `<think>` 折叠，结束后**就地绑定正式 `mesid`**，不删楼重建、不二次写盘。
 5. **透传测试头支持**：开发/联调模式下允许桥接器透传 `X-Mock-*` 请求头至中转站，便于自动化测试。
+6. **加载期保存锁明确失败语义（v2.4）**：`pendingFullLoad` / 尾楼预览 / 仅尾楼缓存 / 尾楼残片期间拦截 `/api/chats/save` 时返回 `409 save_locked_*` 并给出一次明确提示，不再伪造 `200 {result:'ok'}`；同时短暂过滤酒馆 `saveChat` 的通用网络错误 toast。`MESSAGE_DELETED` 后 30s 内保存自动附加 `X-ST-NS-Tail-Delete: 1`，放行规则 4 的合法删楼；收到 `409 finalized_overwrite_guard` 时自动重载当前聊天同步最新楼层。
 
 ---
 
@@ -123,3 +147,15 @@
 | 缓冲越界 `409` | `POST /v2/mock/session-control {"action":"truncate","first_seq":20}` | 停止无效重试并清理任务 |
 | 网页刷新续吐 & `epoch` 防双写 | 慢速 Mock 中刷新页面 | 自动变停止按钮、`/gen-attach` 实时续吐、`.jsonl` 仅写入 1 条 |
 | 酒馆重启跨时找回 | 慢速 Mock 中重启 ST Node 进程 | 启动后自动读 `pending-gen-jobs.json` 拉回完整回复并落盘、发 `ACK` |
+| OWNER 点停兜底（v2.4） | 慢速流中 `/gen-abort`（`allowSavePartial:false`）后不执行原生保存 | `/gen-client-saved` 返回 `deferredNativeSave: true`；12s 后任务转 `pending_client_finalize`，`/gen-pending-raw` + `/gen-finalize-message` 精确落盘半截正文 |
+| 刚定稿尾楼防覆盖（v2.4） | `/gen-finalize-message` 写入后，旧快照整份 `/api/chats/save`（携带最新 base） | 返回 `409 finalized_overwrite_guard`（`appendOnly:true`），磁盘不变；携带 `X-ST-NS-Tail-Delete: 1` 的合法删楼放行 `200` |
+| 待定稿 TTL 清理（v2.4） | 伪造 `finalizedAt` 超 7 天的 `pending_client_finalize` 任务与超期/新鲜 `pending-raw` 孤儿文件后重启 | 超期任务移出账本并删除原始响应，超期孤儿文件删除，新鲜孤儿文件保留 |
+| 加载期保存锁（v2.4） | 尾楼预览/全量同步中触发 `/api/chats/save` | 返回 `409 save_locked_tail_preview` / `save_locked_loading`，不再返回假成功 `200` |
+
+---
+
+## 6. v2.4 变更记录（2026-12-16）
+
+- 新增 §2.5「写入权补充加固」四项：OWNER 点停 12s 兜底暂存、刚定稿尾楼 180s 防覆盖（规则 4）、待定稿/暂存原始响应 7 天 TTL 清理、加载期保存锁明确 409 失败语义；同步更新 §3.1 路由表、§3.3 字段（新增 `finalizedAt`）、§3.4 保存中间件协同、§4 前端第 6 条与 §5 测试矩阵。
+- 定位说明：v2.3 已覆盖 `epoch` 栅栏、在线 `/gen-client-saved` 确认、断连/重启恢复、`/gen-attach` 回放与 CAS 写盘；上述四项为 v2.3 **未明确设计**、由 §13.11 真机事故复盘与数据风险评审补充的实现缺口（其中“保存锁伪造 200 成功”是加载安全改造时的简化实现），并非推翻原架构。
+- 实现与真机验证详见 `chat-loading-safety-refactor.md` §13.12；回归脚本 `hardening-test.mjs` 11/11 通过。

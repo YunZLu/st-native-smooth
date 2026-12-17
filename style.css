@@ -83,7 +83,7 @@ html[data-st-ns-ime="1"] #bg1 {
     }
 
     /* 编辑楼层（正文或思考区）或焦点在任意非主输入框/HTML 渲染页 iframe 内且键盘展开/即将展开时，零延迟收起底部主发送框 #form_sheld */
-    html[data-st-ns-ime="1"] #sheld:has(#chat .edit_textarea, #chat .reasoning_edit_textarea) #form_sheld,
+    html[data-st-ns-ime="1"][data-st-ns-editing="1"] #form_sheld,
     html[data-st-ns-ime="1"][data-st-ns-other-focus="1"] #form_sheld {
         display: none !important;
     }
@@ -112,8 +112,9 @@ html[data-st-ns-ime="1"] #bg1 {
     }
 }
 
-/* 编辑楼层期间禁用上方离屏消息的滚动锚点，防止 content-visibility 展开时把编辑框挤出视口 */
-html[data-st-ns-chat-cv="1"] #chat:has(.edit_textarea, .reasoning_edit_textarea) > .mes:not(:has(.edit_textarea, .reasoning_edit_textarea)) {
+/* 编辑楼层期间禁用上方离屏消息的滚动锚点，防止 content-visibility 展开时把编辑框挤出视口
+   （用 JS 维护的根标记 + 普通子选择器，彻底避免 :has() 失效重算） */
+html[data-st-ns-chat-cv="1"][data-st-ns-editing="1"] #chat > .mes {
     overflow-anchor: none !important;
 }
 
@@ -207,15 +208,30 @@ html[data-st-ns-chat-cv="1"] #chat {
 
 /* 仅保留最新一条消息始终热渲染；历史消息必须先被真实测量过（data-st-ns-cv="1"，写入真实 contain-intrinsic-size）
    才启用离屏虚拟化。绝不对未测量楼层使用 180px 占位高度，否则滚动时占位高度与真实高度来回切换会导致整页高度抖动、
-   尾楼被不断推走、楼层跳回顶部。 */
+   尾楼被不断推走、楼层跳回顶部。
+   注意：这里必须用 content-visibility: hidden（由 JS 的 IntersectionObserver 双向切换 data-st-ns-cv），
+   不能用 content-visibility: auto。实测（24k 节点、24 条 auto 虚拟化楼层）在输入框获得焦点/键盘展开时，
+   Chrome 会对 auto 楼层做邻近度重算并同步连锁触发 ~22 次 样式+布局（每次 ~100ms，整任务 2.3~3.4s），
+   直接把键盘展开/收起拖慢到 2~3 秒；换成 JS 管理的 hidden 后同一操作只剩 4 次布局（~80ms）。 */
 html[data-st-ns-chat-cv="1"] #chat > .mes[data-st-ns-cv="1"]:not(.last_mes) {
-    content-visibility: auto;
+    content-visibility: hidden;
     contain-intrinsic-size: 180px;
     /* 关键：#chat 是纵向 flex 容器，.mes 默认 flex-shrink:1。
        启用 content-visibility:auto 后浏览器对被跳过元素施加 size containment，自动最小高度退化为 0，
        flex 布局会把离屏楼层压扁到只剩内边距（实测 20px），滚入视口再撑开 → 整页高度抖动、尾楼被推走。
        固定 flex-shrink:0 后，被跳过楼层严格使用 contain-intrinsic-size 的真实测量高度。 */
     flex-shrink: 0;
+}
+
+/* 编辑楼层时编辑框（field-sizing: content）会把 #chat 内容瞬间撑高，纵向 flex 容器（#chat 是 column flex）
+   会挤压所有可收缩子项：占位（overflow:hidden，自动最小尺寸为 0）被压到 0，锁定楼层（content-visibility:hidden
+   的 size containment 让自动最小尺寸退化为 0）被压到只剩 padding（20px）。scrollHeight 瞬间塌陷（3 万 → 6 千），
+   浏览器随即把 scrollTop 夹到极小值，编辑框被留在下方、视口跳到很上面的楼层。
+   必须给所有楼层与占位显式固定 flex-shrink:0（!important 防止被其它样式覆盖），让溢出只产生滚动而不是挤压。 */
+html[data-st-ns-chat-cv="1"] #chat > .mes,
+html[data-st-ns-tiered="1"] #chat > .st-ns-floor-skel,
+html[data-st-ns-chat-cv="1"] #chat > .st-ns-floor-skel {
+    flex-shrink: 0 !important;
 }
 
 /* 注意：不可对 #chat > .acu-wrapper 启用 content-visibility: auto，
@@ -485,7 +501,7 @@ html[data-st-ns-dragging-pet="1"] #bg1 {
     animation-play-state: paused !important;
 }
 
-html[data-st-ns-panel-isolation="1"] body:has(#daoyuan-feature-orb[aria-expanded="false"]) #daoyuan-feature-hud {
+html[data-st-ns-panel-isolation="1"][data-st-ns-daoyuan-hud-hidden="1"] #daoyuan-feature-hud {
     content-visibility: hidden !important;
     pointer-events: none !important;
 }
@@ -546,6 +562,20 @@ html[data-st-ns-typing="1"][data-st-ns-typing-opt="1"] .acu-desk-pet-layer * {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+}
+
+/* CDN 缓存统计：文本独占一行，避免在窄面板里被右侧按钮挤成逐字竖排 */
+.st-ns-cdn-row {
+    flex-wrap: wrap;
+    row-gap: 6px;
+}
+
+#st_ns_cdn_stats {
+    flex: 1 1 100%;
+    min-width: 0;
+    line-height: 1.45;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
 }
 
 .st-ns-desc {
@@ -831,6 +861,28 @@ html[data-st-ns-syncing="1"] #send_but {
     border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 14%, transparent);
     color: var(--SmartThemeBodyColor, #e8e8e4);
     transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+/* 设置面板标签页里没有 .st-ns-card 包裹的行内按钮：SillyTavern 原生 .menu_button 是 width:min-content，
+   中文文本会被压成一字一行竖排；这里统一恢复横向按钮外观 */
+.st-ns-tab-pane > .st-ns-row > .menu_button {
+    width: 100% !important;
+    min-width: 0;
+    height: 32px !important;
+    min-height: 32px !important;
+    box-sizing: border-box !important;
+    margin: 0 !important;
+    padding: 0 10px !important;
+    font-size: 11.5px !important;
+    line-height: 1 !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1 1 auto;
+    border-radius: 7px;
 }
 
 .menu_button.st-ns-btn-compact {
@@ -1774,4 +1826,84 @@ html[data-st-ns-fsm-state="OBSERVER_STREAMING"][data-st-ns-observer-phase="waiti
 /* 数据库桌宠/提示开屏闸门：扩展全部加载且桌宠状态稳定前整层屏蔽，之后由脚本放开 */
 html[data-st-ns-acu-gate="1"] .acu-desk-pet-layer {
     display: none !important;
+}
+
+/* v0.7 预览期占位（Tier 0 / 1P，非 .mes，不带 mesid 属性） */
+#chat > .st-ns-floor-skel {
+    display: block;
+    box-sizing: border-box;
+    min-height: 84px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,0.08));
+    color: var(--SmartThemeBodyColor, #ccc);
+    opacity: 0.72;
+    font-size: 13px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    pointer-events: none;
+    user-select: none;
+}
+#chat > .st-ns-floor-skel[data-st-ns-tier="1p"] {
+    opacity: 0.9;
+    max-height: 220px;
+    -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+}
+
+/* v0.7 三层渐进渲染完整版：Tier 1 文字层 / 楼层 HUD / 脚本锚定 / 隐藏旧“显示更多”按钮 */
+html[data-st-ns-tiered="1"] #show_more_messages {
+    display: none !important;
+}
+#chat > .st-ns-floor-skel[data-st-ns-owner="tiered"] {
+    content-visibility: visible;
+    contain: none;
+}
+/* v0.7 占位离屏虚拟化（与 .mes 共用 index.js mesHeightIo 的双向切换）：
+   占位节点每个都带 200 字文本，1650+ 个全部参与布局/绘制时，手机上单帧布局+绘制要 3.5s+（升级一楼 = 卡 3 秒）；
+   离屏占位改为 content-visibility: hidden，只保留 IO 实测写入的 contain-intrinsic-size 高度；
+   可见/近视口（1200px 内）保持真实渲染。注意不能用 content-visibility: auto（键盘展开时会触发同步连锁布局，见上方注释）。 */
+html[data-st-ns-chat-cv="1"] #chat > .st-ns-floor-skel[data-st-ns-cv="1"] {
+    content-visibility: hidden !important;
+    contain: layout style !important;
+    flex-shrink: 0;
+}
+#chat > .st-ns-floor-skel[data-st-ns-tier="1"] {
+    opacity: 0.88;
+    max-height: 260px;
+    -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+}
+html[data-st-ns-anchor-manual="1"] #chat {
+    overflow-anchor: none !important;
+}
+.st-ns-floor-hud {
+    position: fixed;
+    right: 10px;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 132px);
+    z-index: 35;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.62);
+    color: #fff;
+    font-size: 12px;
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    cursor: pointer;
+    user-select: none;
+    touch-action: manipulation;
+    opacity: 0.9;
+}
+.st-ns-floor-hud:active {
+    opacity: 1;
+    transform: scale(0.97);
+}
+#bg1 > img.st-ns-bg-blur-fill.is-preblurred {
+    filter: brightness(0.62) saturate(1.15);
+    transform: scale(1.06);
+}
+#bg1 > img.st-ns-bg-blur-fill.is-preblurred.is-rotated {
+    transform: translate(-50%, -50%) rotate(90deg) scale(1.06);
 }

@@ -47,6 +47,10 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         persistFallbackTimer: null,
         reloading: false,
         authFailed: false,
+        // 发起端原流断连后由 fetch 包装器在原 ReadableStream 上无缝续传（不回退到预览气泡/前端定稿）
+        ownerStreamResuming: false,
+        // 强制结束挂起的宿主生成时，屏蔽随之而来的 GENERATION_STOPPED / GENERATION_ENDED 生命周期处理
+        suppressLifecycleUntil: 0,
     };
 
     let lastGenStart = { type: 'normal', dryRun: false, ts: 0, baseChatLength: 0, active: false };
@@ -57,7 +61,16 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
     const recentOwnEndedJobIds = new Set();
     const seenInChatJobIds = new Set();
     const reconciledMissedJobIds = new Set();
+    const finalizingJobIds = new Set();
     const recentSelfLaunchOrStopByChat = new Map();
+
+    function computeMesSignature(msg) {
+        if (!msg || typeof msg !== 'object') return '';
+        const role = msg.is_user ? 'U' : 'A';
+        const sendDate = String(msg.send_date || '');
+        const head = String(msg.mes || '').slice(0, 64);
+        return `${role}:${sendDate}:${head}`;
+    }
 
     function markOwnJobEnded(jobId) {
         if (!jobId) return;
@@ -388,6 +401,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         closeAttachedStream(true);
         clearTimers();
         setRecoverBanner(false);
+        fsm.ownerStreamResuming = false;
         fsm.chatEpoch += 1;
         fsm.state = 'LOADING';
         fsm.activeJobId = '';
@@ -408,6 +422,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         closeAttachedStream(true);
         clearTimers();
         setRecoverBanner(false);
+        fsm.ownerStreamResuming = false;
         const ctx = getActiveChatContext();
         fsm.state = 'IDLE';
         fsm.chatKey = ctx?.chatKey || '';
@@ -432,6 +447,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         closeAttachedStream(true);
         clearTimers();
         setRecoverBanner(false);
+        fsm.ownerStreamResuming = false;
         fsm.state = 'OWNER_STREAMING';
         fsm.chatKey = ctx.chatKey;
         fsm.rawChatKey = ctx.rawChatKey;
@@ -508,8 +524,23 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         attachToRunningJobStream(jobSnap, myEpoch, false);
     }
 
+    // 重载排队：重载期间到达的新重载请求（如 client_finalized_sync 恰好落在 409 重载 / chat_persisted 重载途中）
+    // 不能直接丢弃，否则本次重载拉取的仍是定稿前的旧聊天，定稿后的新楼层只写进了磁盘而内存里缺失（表现为「没有正文」）。
+    // 这里合并为一次后续重载，并让调用方等待后续重载完成后再继续（例如补发 CHARACTER_MESSAGE_RENDERED）。
+    let queuedSafeReload = null;
+
     async function triggerSafeReload(reason = '', emitRecovered = false) {
-        if (fsm.reloading) return;
+        if (fsm.reloading) {
+            if (!queuedSafeReload) {
+                let resolveFn = null;
+                const promise = new Promise((resolve) => { resolveFn = resolve; });
+                queuedSafeReload = { reason, emitRecovered: Boolean(emitRecovered), promise, resolve: resolveFn, epoch: fsm.chatEpoch };
+            } else {
+                queuedSafeReload.reason = reason || queuedSafeReload.reason;
+                queuedSafeReload.emitRecovered = queuedSafeReload.emitRecovered || Boolean(emitRecovered);
+            }
+            return queuedSafeReload.promise;
+        }
         const ctx = getActiveChatContext();
         if (!ctx) {
             enterIdle(false);
@@ -529,6 +560,16 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             if (myEpoch === fsm.chatEpoch) {
                 finishLoadingAndReconcile();
                 if (emitRecovered) emitRecoveredMessageEvents();
+            }
+            const queued = queuedSafeReload;
+            queuedSafeReload = null;
+            if (queued) {
+                try {
+                    if (queued.epoch === fsm.chatEpoch) {
+                        await triggerSafeReload(queued.reason, queued.emitRecovered);
+                    }
+                } catch { /* ignore */ }
+                try { queued.resolve(); } catch { /* ignore */ }
             }
         }
     }
@@ -764,6 +805,10 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             if (finalSnap?.status === 'error' && finalSnap?.error) {
                 notifyToast(`后台生成出错: ${finalSnap.error}`, 'error');
             }
+            if (finalSnap?.needsClientFinalize || finalSnap?.status === 'pending_client_finalize') {
+                finalizePendingRawJob(finalSnap, myEpoch, { isRecoverOwner: !!isRecoverOwner });
+                return;
+            }
             if (finalSnap?.savedByServer || finalSnap?.persisted) {
                 triggerSafeReload('attach_done_persisted', !!isRecoverOwner);
                 return;
@@ -877,7 +922,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
 
                 if (fsm.state === 'IDLE' && !isSelfLaunching) {
                     enterObserverStreaming(snap, fsm.chatEpoch);
-                } else if (fsm.state === 'RECOVERING' && fsm.activeJobId === snap.jobId) {
+                } else if (fsm.state === 'RECOVERING' && fsm.activeJobId === snap.jobId && !fsm.ownerStreamResuming) {
                     setRecoverBanner(false);
                     attachToRunningJobStream(snap, fsm.chatEpoch, true);
                 }
@@ -900,9 +945,44 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                 const cur = getActiveChatContext();
                 if (!cur || !sameChatKey(cur.rawChatKey, data.chatKey || data.rawChatKey)) return;
 
+                // 后端写盘广播携带最新内容哈希（v0.7）：立即同步到本页 base 表
+                if (data.baseHash) {
+                    try {
+                        const baseMap = globalThis.__stNsChatBaseMap instanceof Map
+                            ? globalThis.__stNsChatBaseMap
+                            : (globalThis.__stNsChatBaseMap = new Map());
+                        const rawKey = String(data.rawChatKey || '');
+                        if (rawKey.startsWith('char:')) {
+                            baseMap.set(rawKey, String(data.baseHash));
+                        } else if (rawKey.startsWith('group:')) {
+                            const sepIdx = rawKey.lastIndexOf(':');
+                            const fileName = sepIdx >= 0 ? rawKey.slice(sepIdx + 1) : '';
+                            if (fileName) baseMap.set('groupFile:' + fileName.replace(/\.jsonl$/i, ''), String(data.baseHash));
+                        }
+                    } catch { /* ignore */ }
+                }
+
+                // 后端写盘广播携带最新乐观锁版本号：立即同步到本页版本表，避免下一次原生保存带着旧版本被 409 拦截
+                if (data.rev) {
+                    try {
+                        const revMap = globalThis.__stNsChatRevMap instanceof Map
+                            ? globalThis.__stNsChatRevMap
+                            : (globalThis.__stNsChatRevMap = new Map());
+                        const rawKey = String(data.rawChatKey || '');
+                        if (rawKey.startsWith('char:')) {
+                            revMap.set(rawKey, String(data.rev));
+                        } else if (rawKey.startsWith('group:')) {
+                            const sepIdx = rawKey.lastIndexOf(':');
+                            const fileName = sepIdx >= 0 ? rawKey.slice(sepIdx + 1) : '';
+                            if (fileName) revMap.set('groupFile:' + fileName.replace(/\.jsonl$/i, ''), String(data.rev));
+                        }
+                    } catch { /* ignore */ }
+                }
+
                 if (fsm.state === 'OWNER_STREAMING' && data.jobId && data.jobId === fsm.activeJobId && data.source !== 'server') {
                     return;
                 }
+                if (fsm.ownerStreamResuming) return;
                 if (fsm.state === 'RECOVERING' || fsm.state === 'OBSERVER_STREAMING') {
                     triggerSafeReload(`chat_persisted:${data.source || ''}`);
                 } else if (fsm.state === 'IDLE' && data.jobId && !hasJobInCurrentChat(data.jobId)) {
@@ -938,12 +1018,393 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             } catch { /* ignore */ }
         });
 
+        globalEventSource.addEventListener('gen_raw_ready', (ev) => {
+            try {
+                const snap = JSON.parse(ev.data);
+                const cur = getActiveChatContext();
+                if (!cur || !sameChatKey(cur.rawChatKey, snap.chatKey)) return;
+                // 原流无缝续传期间由续传协程负责把帧补进酒馆流；宿主聊天仍在加载时交给加载完成后的对账处理
+                if (fsm.ownerStreamResuming || isHostChatLoading()) return;
+                if (fsm.state !== 'LOADING') {
+                    finalizePendingRawJob(snap, fsm.chatEpoch, { isRecoverOwner: fsm.state === 'RECOVERING' });
+                }
+            } catch { /* ignore */ }
+        });
+
         globalEventSource.addEventListener('gen_notice', (ev) => {
             try {
                 const data = JSON.parse(ev.data);
                 if (data?.message) notifyToast(data.message, 'warning');
             } catch { /* ignore */ }
         });
+    }
+
+    // ===================== 原始响应解析与单条精确落盘定稿 =====================
+
+    function mergeToolCallDeltaClient(toolCalls, deltaTool, fallbackIdx = 0) {
+        if (!deltaTool || typeof deltaTool !== 'object') return;
+        const idx = Number.isInteger(deltaTool.index) && deltaTool.index >= 0 ? deltaTool.index : fallbackIdx;
+        while (toolCalls.length <= idx) {
+            toolCalls.push({ id: '', type: 'function', function: { name: '', arguments: '' } });
+        }
+        const entry = toolCalls[idx];
+        if (typeof deltaTool.id === 'string' && deltaTool.id) entry.id = deltaTool.id;
+        if (typeof deltaTool.type === 'string' && deltaTool.type) entry.type = deltaTool.type;
+        if (deltaTool.function && typeof deltaTool.function === 'object') {
+            if (typeof deltaTool.function.name === 'string') entry.function.name += deltaTool.function.name;
+            if (typeof deltaTool.function.arguments === 'string') entry.function.arguments += deltaTool.function.arguments;
+        }
+    }
+
+    function parseRawResponseToDraft(rawPayload, jobSnap) {
+        let text = '';
+        let reasoning = '';
+        const toolCalls = [];
+        const images = [];
+
+        const consumeParsedObj = (obj) => {
+            if (!obj || typeof obj !== 'object') return;
+            if (Array.isArray(obj.candidates)) {
+                const parts = obj.candidates[0]?.content?.parts;
+                if (Array.isArray(parts)) {
+                    for (const part of parts) {
+                        if (part?.inlineData && !part.thought && part.inlineData.data) {
+                            images.push(`data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`);
+                        } else if (typeof part?.text === 'string') {
+                            if (part.thought) reasoning += part.text;
+                            else text += part.text;
+                        } else if (part?.functionCall && typeof part.functionCall === 'object') {
+                            const fc = part.functionCall;
+                            toolCalls.push({
+                                id: typeof fc.id === 'string' ? fc.id : '',
+                                type: 'function',
+                                function: {
+                                    name: String(fc.name || ''),
+                                    arguments: typeof fc.args === 'string' ? fc.args : JSON.stringify(fc.args ?? {}),
+                                },
+                            });
+                        }
+                    }
+                }
+            } else if (Array.isArray(obj.choices)) {
+                const choice = obj.choices[0];
+                const delta = choice?.delta;
+                if (delta) {
+                    if (typeof delta.content === 'string') text += delta.content;
+                    else if (Array.isArray(delta.content)) {
+                        for (const p of delta.content) {
+                            if (typeof p?.text === 'string') text += p.text;
+                        }
+                    }
+                    if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
+                    else if (typeof delta.reasoning === 'string') reasoning += delta.reasoning;
+                    else if (typeof delta.thinking === 'string') reasoning += delta.thinking;
+                    if (Array.isArray(delta.tool_calls)) {
+                        for (let i = 0; i < delta.tool_calls.length; i++) {
+                            mergeToolCallDeltaClient(toolCalls, delta.tool_calls[i], i);
+                        }
+                    }
+                } else if (choice?.message && typeof choice.message === 'object') {
+                    if (typeof choice.message.content === 'string') text += choice.message.content;
+                    if (typeof choice.message.reasoning_content === 'string') reasoning += choice.message.reasoning_content;
+                    else if (typeof choice.message.reasoning === 'string') reasoning += choice.message.reasoning;
+                    if (Array.isArray(choice.message.tool_calls)) {
+                        for (let i = 0; i < choice.message.tool_calls.length; i++) {
+                            mergeToolCallDeltaClient(toolCalls, choice.message.tool_calls[i], i);
+                        }
+                    }
+                }
+            }
+        };
+
+        if (rawPayload?.isStream) {
+            const frames = Array.isArray(rawPayload.rawFrames) ? rawPayload.rawFrames : [];
+            for (const f of frames) {
+                const rawText = String(f?.raw || '');
+                const dataLines = [];
+                for (const line of rawText.split(/\r?\n/)) {
+                    if (line.startsWith('data:')) {
+                        dataLines.push(line.slice(5).trimStart());
+                    }
+                }
+                const dataStr = dataLines.join('\n').trim();
+                if (!dataStr || dataStr === '[DONE]') continue;
+                try {
+                    consumeParsedObj(JSON.parse(dataStr));
+                } catch { /* ignore non-JSON frame */ }
+            }
+        } else if (typeof rawPayload?.rawBody === 'string' && rawPayload.rawBody.trim()) {
+            try {
+                consumeParsedObj(JSON.parse(rawPayload.rawBody));
+            } catch { /* ignore */ }
+        }
+
+        // 输出通道伪工具兜底解包：若原始帧未经过服务端解包（如旧版本暂存的原始响应），
+        // actual_content 工具调用参数里的正文就是本轮真正正文，不应落成空正文 + 伪工具调用
+        if (!text && toolCalls.length > 0) {
+            const remaining = [];
+            for (const tc of toolCalls) {
+                const rawName = String(tc?.function?.name || '').trim().toLowerCase();
+                const bare = rawName.replace(/^.*[.:/]/, '').replace(/^.*__/, '');
+                if (bare === 'actual_content') {
+                    let argsObj = null;
+                    try { argsObj = JSON.parse(String(tc?.function?.arguments || '')); } catch { argsObj = null; }
+                    const extracted = argsObj && typeof argsObj === 'object'
+                        ? (typeof argsObj.content === 'string' ? argsObj.content
+                            : (typeof argsObj.actual_content === 'string' ? argsObj.actual_content : null))
+                        : null;
+                    if (typeof extracted === 'string' && extracted.length > 0) {
+                        text = extracted;
+                        continue;
+                    }
+                }
+                remaining.push(tc);
+            }
+            if (text) toolCalls.splice(0, toolCalls.length, ...remaining);
+        }
+
+        if (!text && !reasoning && toolCalls.length === 0) {
+            text = String(jobSnap?.content || '');
+            reasoning = String(jobSnap?.reasoning || '');
+        }
+        return { text, reasoning, toolCalls, images };
+    }
+
+    async function finalizePendingRawJob(jobSnap, expectedEpoch = fsm.chatEpoch, opts = {}) {
+        const jobId = String(jobSnap?.jobId || '').trim();
+        if (!jobId || finalizingJobIds.has(jobId)) return false;
+        if (expectedEpoch !== fsm.chatEpoch) return false;
+        if (hasJobInCurrentChat(jobId)) return false;
+
+        const ctx = getActiveChatContext();
+        if (!ctx?.rawChatKey || !sameChatKey(ctx.rawChatKey, jobSnap.chatKey)) return false;
+
+        finalizingJobIds.add(jobId);
+        let restoreLiveChatOnFailure = null;
+        try {
+            const rawResp = await fetch(`${API_BASE}/gen-pending-raw?jobId=${encodeURIComponent(jobId)}`, {
+                credentials: 'same-origin',
+            });
+            if (!rawResp.ok) {
+                return false;
+            }
+            const rawPayload = await rawResp.json();
+            if (expectedEpoch !== fsm.chatEpoch) return false;
+
+            const draft = parseRawResponseToDraft(rawPayload, jobSnap);
+            const genType = String(jobSnap.genType || 'normal');
+            const nowStr = new Date().toISOString();
+            const liveChat = Array.isArray(chat) ? chat : [];
+            const lastIdx = liveChat.length - 1;
+            const lastMsg = lastIdx >= 0 ? liveChat[lastIdx] : null;
+
+            let targetIdx = liveChat.length;
+            let workingMsg;
+            if (genType === 'continue' && lastMsg && !lastMsg.is_user) {
+                targetIdx = lastIdx;
+                workingMsg = {
+                    ...structuredClone(lastMsg),
+                    mes: `${String(lastMsg.mes || '')}${draft.text}`,
+                    extra: {
+                        ...(lastMsg.extra && typeof lastMsg.extra === 'object' ? structuredClone(lastMsg.extra) : {}),
+                        st_ns_job_id: jobId,
+                        ...(draft.reasoning ? { reasoning: `${String(lastMsg.extra?.reasoning || '')}${draft.reasoning}` } : {}),
+                        ...(draft.toolCalls.length > 0 ? { tool_calls: draft.toolCalls } : {}),
+                    },
+                };
+            } else if (genType === 'swipe' && lastMsg && !lastMsg.is_user) {
+                targetIdx = lastIdx;
+                const swipes = Array.isArray(lastMsg.swipes) ? [...lastMsg.swipes] : [String(lastMsg.mes || '')];
+                swipes.push(draft.text);
+                const newSwipeId = swipes.length - 1;
+                const swipeInfo = Array.isArray(lastMsg.swipe_info) ? structuredClone(lastMsg.swipe_info) : [];
+                if (draft.reasoning) {
+                    swipeInfo[newSwipeId] = { ...(swipeInfo[newSwipeId] || {}), extra: { reasoning: draft.reasoning } };
+                }
+                workingMsg = {
+                    ...structuredClone(lastMsg),
+                    mes: draft.text,
+                    swipes,
+                    swipe_id: newSwipeId,
+                    swipe_info: swipeInfo,
+                    extra: {
+                        ...(lastMsg.extra && typeof lastMsg.extra === 'object' ? structuredClone(lastMsg.extra) : {}),
+                        st_ns_job_id: jobId,
+                        ...(draft.reasoning ? { reasoning: draft.reasoning } : {}),
+                        ...(draft.toolCalls.length > 0 ? { tool_calls: draft.toolCalls } : {}),
+                    },
+                };
+            } else {
+                if (genType === 'regenerate' && lastMsg && !lastMsg.is_user) {
+                    targetIdx = lastIdx;
+                }
+                workingMsg = {
+                    name: jobSnap.charName || ctx.charName || 'Assistant',
+                    is_user: false,
+                    is_system: false,
+                    send_date: nowStr,
+                    mes: draft.text,
+                    extra: {
+                        api: 'custom',
+                        ...(jobSnap.model ? { model: jobSnap.model } : {}),
+                        st_ns_job_id: jobId,
+                        ...(draft.reasoning ? { reasoning: draft.reasoning } : {}),
+                        ...(draft.toolCalls.length > 0 ? { tool_calls: draft.toolCalls } : {}),
+                    },
+                    swipes: [draft.text],
+                    swipe_id: 0,
+                };
+            }
+
+            // 暂放入内存 chat[] 跑完酒馆前端 MESSAGE_RECEIVED 扩展/工具提取管线，再取出定稿对象。
+            // 定稿写入期间必须让 chat[] 与磁盘定稿保持一致（不回填旧快照）：MESSAGE_RECEIVED 会触发部分扩展的
+            // 防抖保存，若此时 chat[] 已还原为缺楼层的旧数据，而 /gen-finalize-message 成功后 CAS base 已更新为
+            // 定稿后文件哈希，该保存会通过 CAS 校验并把刚写盘的定稿整份覆盖回旧楼层（丢失已接收内容）。
+            const hadPrevAtTarget = targetIdx < liveChat.length;
+            const prevSnapshot = hadPrevAtTarget ? structuredClone(liveChat[targetIdx]) : null;
+            liveChat[targetIdx] = workingMsg;
+            try {
+                await eventSource.emit(event_types.MESSAGE_RECEIVED, targetIdx, genType);
+            } catch (err) {
+                console.warn('[st-native-smooth/fsm] MESSAGE_RECEIVED 预处理异常:', err);
+            }
+            const finalizedMes = structuredClone(liveChat[targetIdx]);
+            liveChat[targetIdx] = finalizedMes;
+            let reloadedDuringFinalize = false;
+            restoreLiveChatOnFailure = () => {
+                if (reloadedDuringFinalize) return;
+                if (hadPrevAtTarget) liveChat[targetIdx] = prevSnapshot;
+                else if (liveChat.length > targetIdx) liveChat.length = targetIdx;
+            };
+
+            const getFinalizeBase = () => {
+                try {
+                    const baseMap = globalThis.__stNsChatBaseMap instanceof Map ? globalThis.__stNsChatBaseMap : null;
+                    if (!baseMap) return '';
+                    const rawKey = String(ctx.rawChatKey || '');
+                    if (rawKey.startsWith('char:')) return baseMap.get(rawKey) || '';
+                    if (rawKey.startsWith('group:')) {
+                        const sepIdx = rawKey.lastIndexOf(':');
+                        const fileName = sepIdx >= 0 ? rawKey.slice(sepIdx + 1) : '';
+                        return fileName ? (baseMap.get('groupFile:' + fileName.replace(/\.jsonl$/i, '')) || '') : '';
+                    }
+                } catch { /* ignore */ }
+                return '';
+            };
+            const applyFinalizeHeaders = (resp) => {
+                try {
+                    const hBase = resp.headers.get('X-ST-NS-Chat-Base') || '';
+                    const hRev = resp.headers.get('X-ST-NS-Chat-Rev') || '';
+                    const rawKey = String(ctx.rawChatKey || '');
+                    if (hBase) {
+                        const baseMap = globalThis.__stNsChatBaseMap instanceof Map ? globalThis.__stNsChatBaseMap : (globalThis.__stNsChatBaseMap = new Map());
+                        if (rawKey.startsWith('char:')) baseMap.set(rawKey, hBase);
+                        else if (rawKey.startsWith('group:')) {
+                            const sepIdx = rawKey.lastIndexOf(':');
+                            const fileName = sepIdx >= 0 ? rawKey.slice(sepIdx + 1) : '';
+                            if (fileName) baseMap.set('groupFile:' + fileName.replace(/\.jsonl$/i, ''), hBase);
+                        }
+                    }
+                    if (hRev) {
+                        const revMap = globalThis.__stNsChatRevMap instanceof Map ? globalThis.__stNsChatRevMap : (globalThis.__stNsChatRevMap = new Map());
+                        if (rawKey.startsWith('char:')) revMap.set(rawKey, hRev);
+                        else if (rawKey.startsWith('group:')) {
+                            const sepIdx = rawKey.lastIndexOf(':');
+                            const fileName = sepIdx >= 0 ? rawKey.slice(sepIdx + 1) : '';
+                            if (fileName) revMap.set('groupFile:' + fileName.replace(/\.jsonl$/i, ''), hRev);
+                        }
+                    }
+                } catch { /* ignore */ }
+            };
+            const submitFinalize = async (forceAfterReload = false) => {
+                const baseHash = getFinalizeBase();
+                const headers = { ...getRequestHeaders(), 'Content-Type': 'application/json', 'X-ST-NS-Client': '2' };
+                if (baseHash) headers['X-ST-NS-Chat-Base'] = baseHash;
+                return fetch(`${API_BASE}/gen-finalize-message`, {
+                    method: 'POST',
+                    headers,
+                    credentials: 'same-origin',
+                    body: JSON.stringify({
+                        jobId,
+                        chatKey: ctx.rawChatKey,
+                        epoch: Number(jobSnap.epoch) || 0,
+                        genType,
+                        baseChatLength: Number(jobSnap.baseChatLength) || 0,
+                        lastMesSignature: String(jobSnap.lastMesSignature || ''),
+                        finalizedMes,
+                        forceAfterReload,
+                        baseHash,
+                        meta: {
+                            avatar: ctx.avatar,
+                            groupId: ctx.groupId,
+                            fileName: ctx.fileName,
+                        },
+                    }),
+                });
+            };
+
+            let finResp = await submitFinalize(Boolean(opts.forceAfterReload));
+            if (finResp.status === 409) {
+                const conflictData = await finResp.json().catch(() => null);
+                if (conflictData?.code === 'conflict_chat_modified' || conflictData?.code === 'stale_base' || conflictData?.error === 'stale_base') {
+                    notifyToast('检测到聊天记录已被其他端更新，正在同步最新楼层后落盘', 'warning');
+                    reloadedDuringFinalize = true;
+                    // 与其它重载串行：若已有重载在途先等它结束，期间置 fsm.reloading 让新的 triggerSafeReload 排队，
+                    // 避免两次全量重载交错拉取（一次拿到定稿前旧聊天）导致内存楼层与磁盘不一致。
+                    const waitReloadIdle = async () => {
+                        const t0 = Date.now();
+                        while (fsm.reloading && Date.now() - t0 < 4000) await sleepMs(50);
+                    };
+                    await waitReloadIdle();
+                    const prevReloading = fsm.reloading;
+                    fsm.reloading = true;
+                    try {
+                        if (typeof globalThis.__stNsReloadCurrentChatFromServer === 'function') {
+                            await globalThis.__stNsReloadCurrentChatFromServer(() => expectedEpoch === fsm.chatEpoch);
+                        }
+                    } finally {
+                        fsm.reloading = prevReloading;
+                    }
+                    if (!fsm.reloading && queuedSafeReload) {
+                        const q = queuedSafeReload;
+                        queuedSafeReload = null;
+                        try {
+                            if (q.epoch === fsm.chatEpoch) await triggerSafeReload(q.reason, q.emitRecovered);
+                        } catch { /* ignore */ }
+                        try { q.resolve(); } catch { /* ignore */ }
+                    }
+                    if (genType === 'normal') {
+                        finResp = await submitFinalize(true);
+                    }
+                }
+            }
+
+            if (finResp.ok) {
+                applyFinalizeHeaders(finResp);
+                seenInChatJobIds.add(jobId);
+                closeAttachedStream(true);
+                setRecoverBanner(false);
+                await triggerSafeReload('client_finalized_sync', false);
+                try {
+                    const reloadedChat = globalThis.SillyTavern?.getContext?.()?.chat;
+                    if (Array.isArray(reloadedChat) && reloadedChat.length > 0) {
+                        const idx = reloadedChat.length - 1;
+                        reloadedChat[idx].__stNsRecoveredEmitted = true;
+                        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, idx, genType);
+                        await eventSource.emit(event_types.GENERATION_ENDED, reloadedChat.length);
+                    }
+                } catch { /* ignore */ }
+                return true;
+            }
+            try { restoreLiveChatOnFailure?.(); } catch { /* ignore */ }
+            return false;
+        } catch (err) {
+            console.warn('[st-native-smooth/fsm] finalizePendingRawJob 失败:', err);
+            try { restoreLiveChatOnFailure?.(); } catch { /* ignore */ }
+            return false;
+        } finally {
+            finalizingJobIds.delete(jobId);
+        }
     }
 
     // ===================== 与服务端对账（核心自愈入口） =====================
@@ -1020,16 +1481,36 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             if (data?.userHandle) fsm.userHandle = String(data.userHandle);
 
             const runningList = Array.isArray(data.running) ? data.running : [];
+            const pendingFinalizeList = Array.isArray(data.pendingFinalize) ? data.pendingFinalize : [];
             const completedList = Array.isArray(data.completed) ? data.completed : [];
 
-            // 1) RECOVERING 态对账：决定原位接管 / 重载收口 / 任务丢失退出防死锁
+            const pendingForChat = pendingFinalizeList.find((j) => (
+                !hasJobInCurrentChat(j.jobId)
+                && !seenInChatJobIds.has(j.jobId)
+                && !finalizingJobIds.has(j.jobId)
+            )) || null;
+
+            // 1) RECOVERING 态对账：决定原位接管 / 原始响应定稿 / 重载收口 / 任务丢失退出防死锁
             if (fsm.state === 'RECOVERING') {
+                if (fsm.ownerStreamResuming) {
+                    // 发起端原流无缝续传进行中：只同步服务端 epoch，不挂预览气泡、不抢跑前端定稿
+                    const curResuming = runningList.find((j) => j.jobId === fsm.activeJobId)
+                        || pendingFinalizeList.find((j) => j.jobId === fsm.activeJobId);
+                    if (curResuming) fsm.activeJobEpoch = Number(curResuming.epoch) || fsm.activeJobEpoch;
+                    return;
+                }
                 const targetRunning = runningList.find((j) => j.jobId === fsm.activeJobId) || runningList[0] || null;
                 if (targetRunning && !abortedJobIds.has(targetRunning.jobId)) {
                     setRecoverBanner(false);
                     fsm.activeJobId = targetRunning.jobId;
                     fsm.activeJobEpoch = Number(targetRunning.epoch) || fsm.activeJobEpoch;
                     attachToRunningJobStream(targetRunning, expectedEpoch, true);
+                    return;
+                }
+                const targetPending = pendingFinalizeList.find((j) => j.jobId === fsm.activeJobId) || pendingForChat;
+                if (targetPending) {
+                    setRecoverBanner(false);
+                    await finalizePendingRawJob(targetPending, expectedEpoch, { isRecoverOwner: true });
                     return;
                 }
                 const targetDone = completedList.find((j) => j.jobId === fsm.activeJobId)
@@ -1056,6 +1537,11 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                     attachToRunningJobStream(curJob, expectedEpoch, true);
                     return;
                 }
+                if (pendingForChat && pendingForChat.jobId === fsm.activeJobId) {
+                    enterRecovering('reconcile_owner_pending_finalize');
+                    await finalizePendingRawJob(pendingForChat, expectedEpoch, { isRecoverOwner: true });
+                    return;
+                }
                 const doneJob = completedList.find((j) => j.jobId === fsm.activeJobId);
                 if (doneJob && doneJob.savedByServer && !hasJobInCurrentChat(doneJob.jobId) && !seenInChatJobIds.has(doneJob.jobId) && !reconciledMissedJobIds.has(doneJob.jobId)) {
                     reconciledMissedJobIds.add(doneJob.jobId);
@@ -1067,6 +1553,10 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             // 3) IDLE / OBSERVER_STREAMING 对账
             if (runningList.length > 0 && !abortedJobIds.has(runningList[0].jobId)) {
                 enterObserverStreaming(runningList[0], expectedEpoch);
+                return;
+            }
+            if (pendingForChat) {
+                await finalizePendingRawJob(pendingForChat, expectedEpoch, { isRecoverOwner: false });
                 return;
             }
             const missedSaved = completedList.find((j) => (
@@ -1155,6 +1645,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
             dryRun: false,
             ts: Date.now(),
             baseChatLength: Array.isArray(chat) ? chat.length : 0,
+            lastMesSignature: Array.isArray(chat) && chat.length > 0 ? computeMesSignature(chat[chat.length - 1]) : '',
             active: true,
         };
     });
@@ -1167,6 +1658,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
     }
 
     eventSource.on(event_types.GENERATION_STOPPED, () => {
+        if (Date.now() < fsm.suppressLifecycleUntil) return;
         const ctx = getActiveChatContext();
         if (ctx?.rawChatKey) markSelfChatActivity(ctx.rawChatKey);
         if (fsm.state === 'OWNER_STREAMING') {
@@ -1182,6 +1674,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
     });
 
     eventSource.on(event_types.GENERATION_ENDED, () => {
+        if (Date.now() < fsm.suppressLifecycleUntil) return;
         lastGenStart.active = false;
         lastPromptReady = null;
         pendingProxyLaunch = null;
@@ -1357,6 +1850,112 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         }
     }, true);
 
+    // ===================== 发起端原流无缝续传（后端被杀/重启后仍在原 ReadableStream 上继续喂帧） =====================
+    // 目的：不把截断流当成正常结束交给酒馆（否则酒馆会拿半截 tool_calls 去执行工具、或把半截正文当完整回复保存），
+    // 而是进入 RECOVERING 后持续轮询服务端已恢复任务的原始响应帧，把缺失帧按序补进原流，最后补 [DONE]，
+    // 让酒馆的 StreamingProcessor / 工具调用递归 / 原生保存流程像从未断线一样继续跑完。
+    function sleepMs(ms) {
+        return new Promise((r) => setTimeout(r, ms));
+    }
+
+    async function resumeOwnerStreamIntoController(controller, resumeState, jobId, deliveredUpTo, capturedEpoch, encoder) {
+        fsm.ownerStreamResuming = true;
+        if (!fsm.activeJobId || fsm.activeJobId === 'pending') fsm.activeJobId = jobId;
+        if (!fsm.lockedSaveChatKey) {
+            const ctx0 = getActiveChatContext();
+            if (ctx0?.rawChatKey) fsm.lockedSaveChatKey = ctx0.rawChatKey;
+        }
+        let jobSnap = null;
+        let missPolls = 0;
+        let lastDeliveredSeq = Number.isFinite(deliveredUpTo) ? deliveredUpTo : -1;
+        while (!resumeState.cancelled && fsm.chatEpoch === capturedEpoch && fsm.ownerStreamResuming) {
+            let rawOk = false;
+            try {
+                const rawResp = await fetch(`${API_BASE}/gen-pending-raw?jobId=${encodeURIComponent(jobId)}`, {
+                    credentials: 'same-origin',
+                });
+                if (rawResp.ok) {
+                    rawOk = true;
+                    missPolls = 0;
+                    const payload = await rawResp.json();
+                    if (payload?.job) jobSnap = payload.job;
+                    const frames = Array.isArray(payload?.rawFrames) ? payload.rawFrames : [];
+                    for (const f of frames) {
+                        const seqNum = Number(f?.seq);
+                        const seq = Number.isFinite(seqNum) ? seqNum : null;
+                        if (seq !== null && seq <= lastDeliveredSeq) continue;
+                        const rawText = String(f?.raw || '');
+                        if (!rawText) continue;
+                        try {
+                            controller.enqueue(encoder.encode(rawText.endsWith('\n\n') ? rawText : `${rawText}\n\n`));
+                        } catch {
+                            return;
+                        }
+                        if (seq !== null && seq > lastDeliveredSeq) lastDeliveredSeq = seq;
+                    }
+                    const status = String(jobSnap?.status || payload?.job?.status || '');
+                    if (status && status !== 'running') break;
+                }
+            } catch { /* 后端尚未重启完成，继续等待 */ }
+
+            if (!rawOk) {
+                missPolls += 1;
+                // 连续多次取不到原始帧时确认任务是否真的丢失（后端已启动但查无此任务）
+                if (missPolls >= 3 && missPolls % 4 === 0) {
+                    try {
+                        const ctxNow = getActiveChatContext();
+                        const stResp = await fetch(`${API_BASE}/gen-status?chatKey=${encodeURIComponent(ctxNow?.rawChatKey || '')}`, {
+                            credentials: 'same-origin',
+                        });
+                        if (stResp.ok) {
+                            const stData = await stResp.json();
+                            const all = [
+                                ...(Array.isArray(stData.running) ? stData.running : []),
+                                ...(Array.isArray(stData.pendingFinalize) ? stData.pendingFinalize : []),
+                                ...(Array.isArray(stData.completed) ? stData.completed : []),
+                            ];
+                            if (!all.some((j) => j?.jobId === jobId)) {
+                                console.warn('[st-native-smooth/fsm] 原流续传未找回任务，结束挂起生成并回退对账:', jobId);
+                                fsm.ownerStreamResuming = false;
+                                fsm.suppressLifecycleUntil = Date.now() + 1500;
+                                try { globalThis.SillyTavern?.getContext?.()?.stopGeneration?.(); } catch { /* ignore */ }
+                                try { controller.close(); } catch { /* ignore */ }
+                                setTimeout(() => {
+                                    if (fsm.chatEpoch === capturedEpoch) reconcileWithServer(fsm.chatEpoch);
+                                }, 80);
+                                return;
+                            }
+                        }
+                    } catch { /* ignore */ }
+                }
+            }
+            await sleepMs(rawOk ? 360 : 600);
+        }
+
+        if (resumeState.cancelled || fsm.chatEpoch !== capturedEpoch) {
+            try { controller.close(); } catch { /* ignore */ }
+            return;
+        }
+        // 任务已结束/待前端定稿：恢复 OWNER_STREAMING 语义（epoch 对齐服务端），让酒馆原生流程保存并触发 GENERATION_ENDED 收尾
+        const ctx = getActiveChatContext();
+        if (ctx) {
+            enterOwnerStreaming(
+                jobId,
+                Number(jobSnap?.epoch) || fsm.activeJobEpoch || 0,
+                ctx,
+                jobSnap?.genType || fsm.activeGenType || 'normal',
+                Number(jobSnap?.baseChatLength) || fsm.baseChatLength || 0,
+            );
+            fsm.sawCleanStreamEnd = true;
+        }
+        fsm.ownerStreamResuming = false;
+        setRecoverBanner(false);
+        try {
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            controller.close();
+        } catch { /* ignore */ }
+    }
+
     // ===================== 3. 劫持 /api/backends/chat-completions/generate =====================
 
     const origFetch = window.fetch.bind(window);
@@ -1371,7 +1970,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
         }
         if (true) {
             const settings = getSettings();
-            const isKeepAlive = Boolean(settings?.keepAliveGen || settings?.v2StreamResume);
+            const isKeepAlive = settings?.enabled !== false && Boolean(settings?.keepAliveGen || settings?.v2StreamResume);
             if (isKeepAlive && !lastGenStart.dryRun && typeof init?.body === 'string') {
                 let parsedBody = null;
                 try { parsedBody = JSON.parse(init.body); } catch { /* ignore */ }
@@ -1389,10 +1988,19 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                         || (mainStreamEnabled && parsedBody?.stream === false)
                         || !promptReadyValid;
 
+                    // 工具调用多轮递归：上一轮主聊任务已干净收尾（[DONE]/finish_reason）后，酒馆会再次发
+                    // /api/backends/chat-completions/generate 发起下一轮；此时 FSM 仍停在 OWNER_STREAMING
+                    // （GENERATION_ENDED 要等整条工具链结束才触发），必须把递归轮也识别为主聊任务并托管。
+                    const prevRoundEndedClean = fsm.state === 'OWNER_STREAMING'
+                        && Boolean(fsm.sawCleanStreamEnd)
+                        && Boolean(fsm.activeJobId)
+                        && fsm.activeJobId !== 'pending'
+                        && !fsm.ownerStreamResuming;
+
                     const isMainChatJob = Boolean(
                         isRecentStart
                         && !skipMainType
-                        && fsm.state === 'IDLE'
+                        && (fsm.state === 'IDLE' || prevRoundEndedClean)
                         && !isBackgroundSubRequest
                         && ctx?.rawChatKey
                     );
@@ -1405,6 +2013,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                         const enableV2 = shouldEnableV2ForUrl(targetUrl, settings);
                         const genType = lastGenStart.type || 'normal';
                         const baseLen = Number(lastGenStart.baseChatLength) || 0;
+                        const lastSig = String(lastGenStart.lastMesSignature || '');
                         const isStreamReq = parsedBody.stream !== false;
                         const proxyBody = JSON.stringify({
                             payload: parsedBody,
@@ -1416,6 +2025,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                                 charName: ctx.charName,
                                 genType,
                                 baseChatLength: baseLen,
+                                lastMesSignature: lastSig,
                                 enableV2,
                             },
                         });
@@ -1423,6 +2033,18 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                         const launchCtx = { chatKey: ctx.rawChatKey, ts: Date.now(), aborted: false };
                         pendingProxyLaunch = launchCtx;
                         markSelfChatActivity(ctx.rawChatKey);
+                        if (prevRoundEndedClean) {
+                            // 上一轮（如工具调用轮）已结束：本地标记收尾并通知后端前端已接管，再开启新一轮托管
+                            const prevJobId = fsm.activeJobId;
+                            const prevJobEpoch = fsm.activeJobEpoch;
+                            markOwnJobEnded(prevJobId);
+                            fetch(`${API_BASE}/gen-client-saved`, {
+                                method: 'POST',
+                                headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                                credentials: 'same-origin',
+                                body: JSON.stringify({ jobId: prevJobId, epoch: prevJobEpoch }),
+                            }).catch(() => {});
+                        }
                         // 发包前立即进入 OWNER_STREAMING('pending')，封死等首字响应头期间点停止/断网竞态
                         enterOwnerStreaming('pending', 0, ctx, genType, baseLen);
                         fsm.sawCleanStreamEnd = false;
@@ -1501,24 +2123,53 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                                 fsm.sawCleanStreamEnd = false;
                             }
 
-                            // 监听流式读取通道：若后端进程被杀/网络异常断流（且非用户主动停止），0ms 立即转入 RECOVERING 锁定保存防污染硬盘
+                            // 监听流式读取通道：若后端进程被杀/网络异常断流（且非用户主动停止），0ms 立即转入 RECOVERING 锁定保存防污染硬盘；
+                            // 并在原 ReadableStream 上无缝续传服务端恢复出的原始帧（避免酒馆把截断流当作正常结束去保存/执行残缺工具调用）
                             if (isStreamReq && resp.body && typeof resp.body.getReader === 'function') {
                                 const origReader = resp.body.getReader();
                                 const decoder = new TextDecoder();
+                                const encoder = new TextEncoder();
                                 let sawDoneMarker = false;
                                 let tailText = '';
+                                let forwardedSeq = -1;
+                                let forwardedEvents = 0;
+                                let sawAnyId = false;
+                                let sseProbeBuf = '';
+                                const resumeState = { cancelled: false };
                                 const capturedEpoch = fsm.chatEpoch;
+                                const trackForwarded = (chunkStr) => {
+                                    sseProbeBuf = (sseProbeBuf + chunkStr).slice(-16384);
+                                    let sepIdx;
+                                    while ((sepIdx = sseProbeBuf.search(/\r?\n\r?\n/)) !== -1) {
+                                        const evText = sseProbeBuf.slice(0, sepIdx);
+                                        const sepLen = sseProbeBuf[sepIdx] === '\r' ? 4 : 2;
+                                        sseProbeBuf = sseProbeBuf.slice(sepIdx + sepLen);
+                                        const idMatch = /(?:^|\n)id:\s*(\d+)/.exec(evText);
+                                        if (idMatch) {
+                                            sawAnyId = true;
+                                            const n = Number(idMatch[1]);
+                                            if (Number.isFinite(n) && n > forwardedSeq) forwardedSeq = n;
+                                        } else if (/(?:^|\n)data:\s*/.test(evText)) {
+                                            forwardedEvents += 1;
+                                        }
+                                    }
+                                };
+                                const getDeliveredUpTo = () => (sawAnyId ? forwardedSeq : (forwardedEvents - 1));
                                 const wrappedStream = new ReadableStream({
                                     async pull(controller) {
                                         try {
                                             const { done, value } = await origReader.read();
                                             if (done) {
                                                 if (!sawDoneMarker
+                                                    && !resumeState.cancelled
                                                     && !abortedJobIds.has(jobId)
                                                     && fsm.state === 'OWNER_STREAMING'
                                                     && fsm.activeJobId === jobId
                                                     && fsm.chatEpoch === capturedEpoch) {
                                                     enterRecovering('stream_eof_without_done');
+                                                    fsm.ownerStreamResuming = true;
+                                                    await resumeOwnerStreamIntoController(controller, resumeState, jobId, getDeliveredUpTo(), capturedEpoch, encoder);
+                                                    return;
                                                 }
                                                 controller.close();
                                                 return;
@@ -1526,6 +2177,7 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                                             if (value) {
                                                 const chunkStr = decoder.decode(value, { stream: true });
                                                 tailText = (tailText + chunkStr).slice(-320);
+                                                trackForwarded(chunkStr);
                                                 if (tailText.includes('[DONE]') || /"finish_reason"\s*:\s*"[^"]+"/.test(tailText)) {
                                                     sawDoneMarker = true;
                                                     if (fsm.activeJobId === jobId) fsm.sawCleanStreamEnd = true;
@@ -1536,15 +2188,25 @@ export function installStreamResumeClient(getSettings, hooks = {}) {
                                             const isUserAbort = abortedJobIds.has(jobId) || (streamErr?.name === 'AbortError' && abortedJobIds.has(jobId));
                                             if (!isUserAbort
                                                 && !sawDoneMarker
+                                                && !resumeState.cancelled
                                                 && fsm.state === 'OWNER_STREAMING'
                                                 && fsm.activeJobId === jobId
                                                 && fsm.chatEpoch === capturedEpoch) {
                                                 enterRecovering(`stream_read_error:${streamErr?.message || ''}`);
+                                                fsm.ownerStreamResuming = true;
+                                                try {
+                                                    await resumeOwnerStreamIntoController(controller, resumeState, jobId, getDeliveredUpTo(), capturedEpoch, encoder);
+                                                } catch (resumeErr) {
+                                                    console.warn('[st-native-smooth/fsm] 原流续传异常:', resumeErr);
+                                                    try { controller.close(); } catch { /* ignore */ }
+                                                }
+                                                return;
                                             }
                                             controller.error(streamErr);
                                         }
                                     },
                                     cancel(reason) {
+                                        resumeState.cancelled = true;
                                         if (!sawDoneMarker
                                             && !abortedJobIds.has(jobId)
                                             && !launchCtx.aborted

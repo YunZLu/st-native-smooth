@@ -1,13 +1,15 @@
 import { extension_settings } from '../../../extensions.js';
 import { eventSource, event_types } from '../../../events.js';
 import { power_user } from '../../../power-user.js';
-import { saveSettingsDebounced, showMoreMessages, chat, chat_metadata, characters, this_chid, printMessages, getCurrentChatId, getRequestHeaders, selectCharacterById, openCharacterChat } from '../../../../script.js';
+import { saveSettingsDebounced, showMoreMessages, chat, chat_metadata, characters, this_chid, printMessages, getCurrentChatId, getRequestHeaders, selectCharacterById, openCharacterChat, updateMessageElement, refreshSwipeButtons } from '../../../../script.js';
 import { selected_group, openGroupById } from '../../../group-chats.js';
 import { background_settings } from '../../../backgrounds.js';
 import { getActiveLoaderHandles } from '../../../action-loader.js';
 import { installStreamResumeClient } from './stream-resume-client.js';
 
 const EXTENSION_NAME = 'st-native-smooth';
+const ST_NS_PLUGIN_BUILD = '0.7.0';
+const ST_NS_CACHE_SCHEMA = 'v2';
 const TAIL_CACHE_DB = 'st_native_smooth_cache';
 const TAIL_CACHE_STORE = 'chat_tails';
 const CDN_CACHE_STORE = 'cdn_resources';
@@ -35,6 +37,7 @@ const VIDEO_RESUME_PATH_LS_KEY = withUserScope('st_ns_video_resume_path_v1');
 const VIDEO_RESUME_POSTER_META_LS_KEY = withUserScope('st_ns_video_poster_meta_v1');
 const VIDEO_RESUME_NAME_LS_KEY = withUserScope('st_ns_video_resume_name_v1');
 const VIDEO_PROGRESS_MAP_LS_KEY = withUserScope('st_ns_video_progress_map_v1');
+const EFFECTIVE_BG_LS_KEY = withUserScope('st_ns_effective_bg_v1');
 const DISABLE_EARLY_PREVIEW_LS_KEY = withUserScope('st_ns_disable_early_preview_v1');
 try { document.documentElement.dataset.stNsAcuGate = '1'; } catch { /* ignore */ }
 const HIDE_ACU_PET_LS_KEY = withUserScope('st_ns_hide_acu_desk_pet_v1');
@@ -105,8 +108,23 @@ function setConsoleListenEnabled(enabled) {
 }
 
 // 模块解析即同步锁死首帧静图，杜绝刷新瞬间先闪现酒馆主题原生壁纸
+// v0.7：统一读取 effectiveBg 快照（6.6.3），与后端 EARLY_BOOT_SCRIPT / 末尾 installAnimatedBgOptimizer 共用同一判定
 try {
-    if (localStorage.getItem(PLAYLIST_ACTIVE_LS_KEY) === '1') {
+    let eb = null;
+    try {
+        const rawEb = localStorage.getItem(EFFECTIVE_BG_LS_KEY);
+        if (rawEb) eb = JSON.parse(rawEb);
+    } catch { /* ignore */ }
+    if (eb && typeof eb === 'object') {
+        if (eb.enabled !== false && eb.mode && eb.mode !== 'native') {
+            const resumePath = localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || '';
+            const posterOk = !eb.posterPath || !resumePath || eb.posterPath === resumePath;
+            if (posterOk) {
+                document.documentElement.dataset.stNsPlaylistBoot = '1';
+                document.documentElement.style.setProperty('--st-ns-playlist-poster', eb.posterRef ? `url("${eb.posterRef}")` : 'none');
+            }
+        }
+    } else if (localStorage.getItem(PLAYLIST_ACTIVE_LS_KEY) === '1') {
         const bootPoster = localStorage.getItem(PLAYLIST_POSTER_LS_KEY) || '';
         const bootPosterPath = localStorage.getItem(PLAYLIST_POSTER_PATH_LS_KEY) || '';
         const resumePath = localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || '';
@@ -169,8 +187,8 @@ function saveLastTailLocal(key, value) {
         }
     } catch { /* ignore */ }
 }
-const CSS_SNAPSHOT_KEY = withUserScope('st_native_smooth_css_snapshot_v1');
-const CSS_SNAPSHOT_IDB_KEY = '__css_snapshot_v1__';
+const CSS_SNAPSHOT_KEY = withUserScope(`st_native_smooth_css_snapshot_v2_${ST_NS_PLUGIN_BUILD}`);
+const CSS_SNAPSHOT_IDB_KEY = `__css_snapshot_v2_${ST_NS_PLUGIN_BUILD}__`;
 const CSS_SNAPSHOT_MAX_BYTES = 1024 * 1024; // 同步快照上限 1MB，完整缓存现代化界面全部主骨架与菜单抽屉样式
 const CSS_SNAPSHOT_IDB_MAX_BYTES = 1536 * 1024;
 const CDN_CACHE_MAX_BYTES = 8 * 1024 * 1024; // 单文件最大缓存 8MB
@@ -279,10 +297,656 @@ const DEFAULT_SETTINGS = {
     v2StreamResume: false,
     v2ExplicitOnly: false,
     v2RelayDomains: '',
+    // v0.7 安全改造相关（安全层：base 注入 + CAS + 写前快照不受 enabled 影响）
+    previewLayerEnabled: true,
+    casRequireBase: true,
+    tieredRendering: true,
+    previewRangeFetch: true,
+    conflictDialog: true,
 };
 
 let settings = { ...DEFAULT_SETTINGS };
 let cleanupFns = [];
+
+// ===================== v0.7 聊天内容哈希 CAS / 冲突处理 =====================
+const ST_NS_CLIENT_VERSION = '2';
+
+function stNsBaseMap() {
+    return globalThis.__stNsChatBaseMap instanceof Map ? globalThis.__stNsChatBaseMap : (globalThis.__stNsChatBaseMap = new Map());
+}
+function stNsSetChatBase(key, hash) {
+    if (!key || !hash) return;
+    stNsBaseMap().set(key, String(hash));
+}
+function stNsGetChatBase(key) {
+    return key ? (stNsBaseMap().get(key) || '') : '';
+}
+function stNsDeleteChatBase(key) {
+    if (key) stNsBaseMap().delete(key);
+}
+function stNsFormatConflictStamp(d = new Date()) {
+    const p = (n, l = 2) => String(n).padStart(l, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+let stNsConflictDialogOpen = false;
+
+// ===================== 尾楼秒开定位钉（Tail Pin） =====================
+// 背景：用户关闭了酒馆“生成时自动滚到底部”（power_user.auto_scroll_chat_to_bottom=false）时，
+// 酒馆 scrollChatToBottom() 直接 return，不会滚动。尾楼秒开流程中：
+//   1) stNsPreviewStart 把历史占位插到 #chat 顶部；
+//   2) 酒馆 printMessages 把尾楼 .mes 追加到占位之后（但不会滚动）；
+//   3) 后台全量到达后 loadFullChatInBackground 会 chatEl.innerHTML='' + printMessages() 重绘，scrollTop 归 0；
+//   4) 随后占位铺设/文字预取用锚点补偿“忠实”保留当前视口——如果当前恰好在顶部，就会一直停在 #0/#1..#10 占位附近。
+// 之前只有服务端内联脚本的启动钉（仅刷新且命中 DOM 快照时安装、20s 过期、任意点击即释放），切换聊天和慢速加载都覆盖不到。
+// 这里在前端统一维护一把“钉在尾楼底部”的锁：秒开/预览/全量重绘/占位铺设期间每帧检查，只要没到底就贴回底部；
+// 用户真正上滑（touchmove/wheel/滚动条拖动/翻页键）、进入编辑/键盘/生成/发送，或流程稳定 1.2s 后自动释放。
+const stNsTailPin = {
+    active: false,
+    until: 0,
+    settleAt: 0,
+    raf: 0,
+    bound: false,
+    chatEl: null,
+    releasedReason: '',
+};
+const stNsIsTailLoadBusy = () => {
+    try {
+        if (globalThis.__stNsPreviewActive) return true;
+        if (globalThis.__stNsChatSyncing) return true;
+        if (globalThis.__stNsPendingFullLoad?.()) return true;
+        if (document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]')) return true;
+    } catch { /* ignore */ }
+    return false;
+};
+function stNsTailPinIsActive() {
+    if (!stNsTailPin.active) return false;
+    if (Date.now() > stNsTailPin.until) { stNsTailPinRelease('timeout'); return false; }
+    const chatEl = (stNsTailPin.chatEl && stNsTailPin.chatEl.isConnected) ? stNsTailPin.chatEl : document.getElementById('chat');
+    if (!chatEl) return false;
+    stNsTailPin.chatEl = chatEl;
+    const ds = document.documentElement?.dataset || {};
+    if (ds.stNsEditing === '1' || ds.stNsOtherFocus === '1' || ds.stNsKbOpen === '1') return false;
+    if (document.body?.classList?.contains('st-ns-sending') || document.body?.classList?.contains('st-ns-swiping')) return false;
+    if (globalThis.__stNsGenerating) return false;
+    return true;
+}
+function stNsTailPinSnapNow() {
+    if (!stNsTailPinIsActive()) return false;
+    const chatEl = stNsTailPin.chatEl;
+    if (!chatEl) return false;
+    const max = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+    if (Math.abs((chatEl.scrollTop || 0) - max) > 1) {
+        chatEl.scrollTop = max;
+        return true;
+    }
+    return false;
+}
+function stNsTailPinTick() {
+    stNsTailPin.raf = 0;
+    if (!stNsTailPin.active) return;
+    if (!stNsTailPinIsActive()) { stNsTailPinRelease('inactive'); return; }
+    stNsTailPinSnapNow();
+    // 预览/全量/同步都结束且连续 1.2s 没有新的高度变化后自动释放：此时视口已稳定在底部，
+    // 后续占位升级/预载的锚点捕获会命中 atBottom=true，继续保持在底部，不需要长期劫持滚动。
+    const now = performance.now();
+    if (stNsIsTailLoadBusy()) {
+        stNsTailPin.settleAt = 0;
+    } else if (!stNsTailPin.settleAt) {
+        stNsTailPin.settleAt = now;
+    } else if (now - stNsTailPin.settleAt > 1200) {
+        stNsTailPinRelease('settled');
+        return;
+    }
+    stNsTailPin.raf = requestAnimationFrame(stNsTailPinTick);
+}
+function stNsTailPinBind() {
+    if (stNsTailPin.bound) return;
+    const chatEl = document.getElementById('chat');
+    if (!chatEl) return;
+    stNsTailPin.bound = true;
+    const releaseByUser = (reason) => {
+        if (!stNsTailPin.active) return;
+        stNsTailPin.releasedReason = reason;
+        try { globalThis.__stNsUserBootScrolled = true; } catch { /* ignore */ }
+        stNsTailPinRelease(reason);
+    };
+    chatEl.addEventListener('touchmove', () => releaseByUser('user_touchmove'), { passive: true, capture: true });
+    chatEl.addEventListener('wheel', () => releaseByUser('user_wheel'), { passive: true, capture: true });
+    chatEl.addEventListener('pointerdown', (ev) => {
+        // 仅右侧滚动条拖动视为用户接管滚动；点在消息上的普通点击/长按不释放，避免误伤自动贴底
+        if (ev && typeof ev.offsetX === 'number' && chatEl.clientWidth > 0 && ev.offsetX >= chatEl.clientWidth - 24) {
+            releaseByUser('user_scrollbar');
+        }
+    }, { passive: true, capture: true });
+    document.addEventListener('keydown', (ev) => {
+        if (!stNsTailPin.active) return;
+        if (ev.key === 'ArrowUp' || ev.key === 'PageUp' || ev.key === 'Home') releaseByUser('user_key');
+    }, { capture: true, passive: true });
+}
+function stNsTailPinStart(reason = 'tail_load', maxMs = 180000) {
+    try {
+        stNsTailPinBind();
+        const chatEl = document.getElementById('chat');
+        if (!chatEl) return;
+        stNsTailPin.chatEl = chatEl;
+        stNsTailPin.active = true;
+        stNsTailPin.until = Date.now() + maxMs;
+        stNsTailPin.settleAt = 0;
+        stNsTailPin.releasedReason = '';
+        stNsTailPinSnapNow();
+        if (!stNsTailPin.raf) stNsTailPin.raf = requestAnimationFrame(stNsTailPinTick);
+    } catch { /* ignore */ }
+}
+function stNsTailPinRelease(reason = '') {
+    if (reason) stNsTailPin.releasedReason = reason;
+    stNsTailPin.active = false;
+    stNsTailPin.settleAt = 0;
+    if (stNsTailPin.raf) {
+        cancelAnimationFrame(stNsTailPin.raf);
+        stNsTailPin.raf = 0;
+    }
+}
+globalThis.__stNsTailPinActive = stNsTailPinIsActive;
+globalThis.__stNsTailPinStart = stNsTailPinStart;
+globalThis.__stNsTailPinRelease = stNsTailPinRelease;
+globalThis.__stNsTailPinSnapNow = stNsTailPinSnapNow;
+globalThis.__stNsTailPinDebug = () => ({
+    active: stNsTailPin.active,
+    reason: stNsTailPin.releasedReason,
+    distBottom: (() => {
+        const c = document.getElementById('chat');
+        return c ? Math.round(c.scrollHeight - c.scrollTop - c.clientHeight) : null;
+    })(),
+    untilIn: Math.max(0, stNsTailPin.until - Date.now()),
+});
+
+// ===================== v0.7 预览期占位 + /chat-range 按段取历史（Tier 0 / 1P） =====================
+const stNsPreview = {
+    active: false, total: 0, tailLen: 0, avatar: '', file: '', base: '',
+    ranges: new Map(), pending: new Set(), scrollBound: false, observer: null,
+    prefetchTimer: 0, scrollRaf: 0, recheckTimer: 0,
+};
+
+function stNsPreviewText(raw, maxLen = 2000) {
+    let text = String(raw || '');
+    // 问题 20：预览期图片不渲染，用占位文字保留“这里有一张图”的语义
+    text = text
+        .replace(/<img\b[^>]*>/gi, ' [图片] ')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, ' [图片] ');
+    return text.slice(0, maxLen);
+}
+// 预览取段对齐：按 20 楼一段，返回包含该楼层的段起点。
+// 注意不能用 floor((floor-10)/20)*20：那会把 20 的整数倍楼层（如 500）算进上一段 480-499，
+// 导致用户停在 #500 时请求回来的段里根本没有可见楼层，文字预览迟迟不出现。
+function stNsPreviewSegmentStart(firstFloor) {
+    return Math.max(0, Math.floor(Math.max(0, Number(firstFloor) || 0) / 20) * 20);
+}
+function stNsPreviewPlaceholders() {
+    return Array.from(document.querySelectorAll('#chat > .st-ns-floor-skel'));
+}
+function stNsPreviewCleanup() {
+    stNsPreview.active = false;
+    globalThis.__stNsPreviewActive = false;
+    stNsPreview.ranges.clear();
+    stNsPreview.pending.clear();
+    if (stNsPreview.prefetchTimer) {
+        clearTimeout(stNsPreview.prefetchTimer);
+        stNsPreview.prefetchTimer = 0;
+    }
+    if (stNsPreview.recheckTimer) {
+        clearTimeout(stNsPreview.recheckTimer);
+        stNsPreview.recheckTimer = 0;
+    }
+    if (stNsPreview.scrollRaf) {
+        cancelAnimationFrame(stNsPreview.scrollRaf);
+        stNsPreview.scrollRaf = 0;
+    }
+    document.querySelectorAll('#chat > .st-ns-floor-skel').forEach((el) => el.remove());
+    // 占位移除会让 scrollHeight 骤降、scrollTop 被浏览器钳制；若正处于尾楼定位钉期间立即贴回底部
+    try { if (globalThis.__stNsTailPinActive?.()) globalThis.__stNsTailPinSnapNow?.(); } catch { /* ignore */ }
+}
+// 找到视口内第一个预览占位（按楼层顺序，含已升级 1P 的节点），作为取段与预取的基准
+function stNsPreviewFirstVisibleFloor() {
+    const chatEl = document.getElementById('chat');
+    if (!chatEl) return null;
+    const skels = chatEl.querySelectorAll(':scope > .st-ns-floor-skel');
+    if (!skels.length) return null;
+    const topEdge = chatEl.getBoundingClientRect().top;
+    // 占位按楼层号有序：二分查找首个 bottom >= topEdge 的节点，避免快速滚动时逐楼测矩形
+    let lo = 0;
+    let hi = skels.length - 1;
+    let first = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const r = skels[mid].getBoundingClientRect();
+        if (r.bottom >= topEdge) {
+            first = mid;
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if (first < 0) return null;
+    const n = Number(skels[first].dataset.stNsMesid);
+    return Number.isFinite(n) ? n : null;
+}
+function stNsPreviewStart(info) {
+    try {
+        if (!settings.enabled || !settings.previewRangeFetch) { stNsPreviewCleanup(); return; }
+        const chatEl = document.getElementById('chat');
+        if (!chatEl) return;
+        stNsPreviewCleanup();
+        try { globalThis.__stNsTieredTeardown?.(); } catch { /* ignore */ }
+        const total = Number(info?.total) || 0;
+        const tailLen = Number(info?.tailLen) || 0;
+        const missing = total - tailLen;
+        if (missing <= 0) return;
+        stNsPreview.active = true;
+        globalThis.__stNsPreviewActive = true;
+        stNsPreview.total = total;
+        stNsPreview.tailLen = tailLen;
+        stNsPreview.avatar = info?.avatar || '';
+        stNsPreview.file = info?.file || '';
+        stNsPreview.base = info?.base || '';
+        const frag = document.createDocumentFragment();
+        const startFloor = 0;
+        const endFloor = Math.min(total - tailLen, total);
+        for (let i = startFloor; i < endFloor; i++) {
+            const el = document.createElement('div');
+            el.className = 'st-ns-floor-skel';
+            el.dataset.stNsMesid = String(i);
+            el.dataset.stNsTier = '0';
+            el.textContent = `#${i}`;
+            frag.appendChild(el);
+        }
+        const firstMes = chatEl.querySelector(':scope > .mes:not([data-st-ns-chat-preview="1"])');
+        const moreBtn = document.getElementById('show_more_messages');
+        const refNode = (moreBtn && moreBtn.parentElement === chatEl) ? (moreBtn.nextSibling || null) : firstMes;
+        if (refNode) chatEl.insertBefore(frag, refNode);
+        else chatEl.insertBefore(frag, chatEl.firstChild);
+        stNsPreviewBindScroll();
+        stNsPreviewBindObserver();
+        // 秒开一开始就把视图钉在尾楼：不依赖酒馆的“自动滚到底部”设置（用户关闭该设置时酒馆不会滚动），
+        // 也不依赖 CHAT_CHANGED 的 2s 临时贴底，直到全量重绘 + 占位铺设稳定后再释放。
+        stNsTailPinStart('preview');
+        // 尾楼稳定后预取“尾楼所在段 + 上方 20 楼一段”（20 楼对齐）：用户一上滑就有 Tier 1P 文字。
+        // 不再因 CHAT_CHANGED 同步门控直接放弃；同步期间 /chat-range 只是轻量读取与占位文字替换，不会与同步抢主线程。
+        if (stNsPreview.prefetchTimer) clearTimeout(stNsPreview.prefetchTimer);
+        const prefetchKeyOf = (s) => `${s}-${Math.min(stNsPreview.total - 1, s + 19)}`;
+        const prefetchReady = (s) => s < 0 || stNsPreview.ranges.has(prefetchKeyOf(s)) || stNsPreview.pending.has(prefetchKeyOf(s));
+        const prefetchSeq = (attempt) => {
+            stNsPreview.prefetchTimer = window.setTimeout(() => {
+                stNsPreview.prefetchTimer = 0;
+                if (!stNsPreview.active) return;
+                const missingCount = stNsPreview.total - stNsPreview.tailLen;
+                if (missingCount <= 0) return;
+                const segStart = stNsPreviewSegmentStart(missingCount - 1);
+                const preStart = segStart - 20;
+                stNsPreviewRequestRange(segStart, { preload: false });
+                if (preStart >= 0) stNsPreviewRequestRange(preStart, { preload: true });
+                // 并发位被占/请求在途时短间隔重试，确保尾楼段和上方 20 楼一定被预取到
+                if ((!prefetchReady(segStart) || !prefetchReady(preStart)) && attempt < 25) prefetchSeq(attempt + 1);
+            }, attempt === 0 ? 300 : 400);
+        };
+        prefetchSeq(0);
+    } catch { /* ignore */ }
+}
+function stNsPreviewBindScroll() {
+    if (stNsPreview.scrollBound) return;
+    stNsPreview.scrollBound = true;
+    const onScroll = () => {
+        if (!stNsPreview.active) return;
+        if (stNsPreview.scrollRaf) return;
+        // rAF 合帧：滚动事件很密，每帧最多算一次可见楼与取段
+        stNsPreview.scrollRaf = requestAnimationFrame(() => {
+            stNsPreview.scrollRaf = 0;
+            if (!stNsPreview.active) return;
+            // 旧实现在这里判断 scrollTop > 900 就直接返回：从底部（scrollTop 数万像素）上滑时永远不会取段，
+            // 只能看到启动预取的那一段文字；这里改为完全按“视口内第一个占位楼”取段 + 向上预取一段。
+            const firstVisible = stNsPreviewFirstVisibleFloor();
+            if (firstVisible === null) return;
+            stNsPreviewEnsureAround(firstVisible);
+        });
+    };
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+}
+// 确保视口所在段已请求，并在其就绪/在途时向上多预取一段（最多提前 1 段，避免把整部聊天拉进内存）
+function stNsPreviewEnsureAround(firstFloor) {
+    if (!stNsPreview.active) return;
+    const total = stNsPreview.total;
+    const segStart = stNsPreviewSegmentStart(firstFloor);
+    const keyOf = (s) => `${s}-${Math.min(total - 1, s + 19)}`;
+    const isReady = (s) => s >= 0 && (stNsPreview.ranges.has(keyOf(s)) || stNsPreview.pending.has(keyOf(s)));
+    if (!isReady(segStart)) {
+        stNsPreviewRequestRange(segStart, { preload: false });
+        // 并发已满/正在同步时本次可能没发出：稍后重查一次，保证用户停下后视野段一定会被请求
+        stNsPreviewScheduleRecheck();
+        return;
+    }
+    if (segStart > 0 && !isReady(segStart - 20)) {
+        // 预取并发位可能被启动时的尾部预取占满：没发出去就稍后重查，避免“上滑预加载”被静默丢掉
+        if (!stNsPreviewRequestRange(segStart - 20, { preload: true })) stNsPreviewScheduleRecheck();
+    }
+}
+function stNsPreviewScheduleRecheck() {
+    if (!stNsPreview.active || stNsPreview.recheckTimer) return;
+    stNsPreview.recheckTimer = window.setTimeout(() => {
+        stNsPreview.recheckTimer = 0;
+        if (!stNsPreview.active) return;
+        const f = stNsPreviewFirstVisibleFloor();
+        if (f !== null) stNsPreviewEnsureAround(f);
+    }, 180);
+}
+function stNsPreviewRequestRange(firstFloor, opts) {
+    const start = stNsPreviewSegmentStart(firstFloor);
+    const end = Math.min(stNsPreview.total - 1, start + 19);
+    if (end < start) return false;
+    const key = `${start}-${end}`;
+    if (stNsPreview.ranges.has(key) || stNsPreview.pending.has(key)) return false;
+    const isPreload = Boolean(opts && opts.preload);
+    // 可见段请求优先（上限 3），预取段让位（上限 2）
+    if (stNsPreview.pending.size >= (isPreload ? 2 : 3)) return false;
+    stNsPreview.pending.add(key);
+    stNsPreviewFetchRange(start, end, key);
+    return true;
+}
+async function stNsPreviewFetchRange(start, end, key) {
+    try {
+        const rawFetch = globalThis.__stNsOrigFetch || globalThis.fetch;
+        const res = await rawFetch('/api/plugins/st-native-smooth-server/chat-range', {
+            method: 'POST',
+            cache: 'no-store',
+            headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ avatar_url: stNsPreview.avatar, file_name: stNsPreview.file, start, end, slim: 1 }),
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!data || !stNsPreview.active) return;
+        const respBase = data.baseHash || res.headers.get('X-ST-NS-Chat-Base') || '';
+        // base 不一致：预览内容已过期，丢弃该段（全量到达后以真 .mes 为准）
+        if (stNsPreview.base && respBase && respBase !== stNsPreview.base) return;
+        const msgs = Array.isArray(data.messages) ? data.messages : [];
+        stNsPreview.ranges.set(key, msgs);
+        const baseFloor = Number.isFinite(Number(data.start)) ? Number(data.start) : start;
+        const chatEl = document.getElementById('chat');
+        if (!chatEl) return;
+        // 整段 20 楼从 #N 变成 2000 字文字后高度会暴涨（上方楼层撑开会把视口顶飞），统一走锚点补偿
+        const apply = () => {
+            for (let i = 0; i < msgs.length; i++) {
+                const floor = baseFloor + i;
+                const el = chatEl.querySelector(`:scope > .st-ns-floor-skel[data-st-ns-mesid="${floor}"]`);
+                if (!el || el.dataset.stNsTier !== '0') continue;
+                const m = msgs[i] || {};
+                const name = String(m.name || (m.is_user ? 'You' : 'AI'));
+                const text = stNsPreviewText(m.mes, 2000);
+                el.dataset.stNsTier = '1p';
+                el.textContent = `#${floor} ${name}: ${text}`;
+                // 离屏锁定的占位被填入 2000 字预览后高度会变（84px → 最多 220px）：解锁让其真实布局，
+                // 离开 1200px 余量后由 mesHeightIo 按新高度重新锁定
+                if (el.dataset.stNsCv === '1') delete el.dataset.stNsCv;
+            }
+        };
+        if (globalThis.__stNsAnchor?.withAnchor) {
+            try { globalThis.__stNsAnchor.withAnchor(apply); } catch { apply(); }
+        } else {
+            apply();
+        }
+    } catch { /* 旧后端或网络失败：静默降级为占位 */ } finally {
+        stNsPreview.pending.delete(key);
+        if (stNsPreview.active) stNsPreviewScheduleRecheck();
+    }
+}
+function stNsPreviewBindObserver() {
+    if (stNsPreview.observer) return;
+    const chatEl = document.getElementById('chat');
+    if (!chatEl) return;
+    stNsPreview.observer = new MutationObserver((mutations) => {
+        if (!stNsPreview.active) return;
+        for (const m of mutations) {
+            for (const node of m.addedNodes) {
+                if (node.nodeType !== 1) continue;
+                if (node.matches?.('.mes[mesid]')) {
+                    let id = node.getAttribute('mesid');
+                    // 尾楼秒开期间酒馆只拿到 5 条尾楼残片，printMessages 会把它们按 0..4 编号渲染（实际是第 total-tailLen 楼起）；
+                    // 旧逻辑直接按这个临时编号删除同号占位，会把中段（如 #3/#4）的占位误删留下楼层断档。
+                    // 这里把尾楼真 .mes 校正为真实楼层号，再去重占位。
+                    const missing = stNsPreview.total - stNsPreview.tailLen;
+                    const numericId = Number(id);
+                    if (stNsPreview.total > 0 && missing > 0 && Number.isFinite(numericId) && numericId < missing
+                        && globalThis.__stNsPendingFullLoad?.()) {
+                        const realNodes = Array.from(chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"])'));
+                        const idx = Math.max(0, realNodes.indexOf(node));
+                        const newId = Math.min(stNsPreview.total - 1, missing + idx);
+                        node.setAttribute('mesid', String(newId));
+                        if (node.dataset) node.dataset.mesid = String(newId);
+                        const idDisplay = node.querySelector('.mesIDDisplay');
+                        if (idDisplay) idDisplay.textContent = `#${newId}`;
+                        id = String(newId);
+                    }
+                    chatEl.querySelectorAll(`:scope > .st-ns-floor-skel[data-st-ns-mesid="${id}"]`).forEach((el) => el.remove());
+                }
+            }
+        }
+        if (!chatEl.querySelector(':scope > .st-ns-floor-skel')) {
+            stNsPreview.active = false;
+            globalThis.__stNsPreviewActive = false;
+        }
+    });
+    stNsPreview.observer.observe(chatEl, { childList: true });
+}
+globalThis.__stNsPreviewStart = stNsPreviewStart;
+globalThis.__stNsPreviewEnd = stNsPreviewCleanup;
+
+// R3/R5/R6 兼容桥：删楼重编号/扩展更新占位楼层/CHAT_CHANGED 重活让路
+function installChatCompatBridge() {
+    if (globalThis.__stNsCompatBridgeInstalled) return;
+    globalThis.__stNsCompatBridgeInstalled = true;
+    const safeOn = (evt, fn) => { try { if (evt) eventSource.on(evt, fn); } catch { /* ignore */ } };
+    safeOn(event_types.MESSAGE_DELETED, () => {
+        try { if (stNsPreviewPlaceholders().length) stNsPreviewCleanup(); } catch { /* ignore */ }
+    });
+    // 扩展批量重渲染（如删楼后前端助手逐楼 emit CHARACTER_MESSAGE_RENDERED）时，绝不能把每个占位都升级成完整 .mes：
+    // 653 楼 × 单楼 updateMessageElement（64MB 聊天约 0.8s/楼）会把主线程卡死数分钟并导致渲染进程崩溃。
+    // 只在单次事件（非风暴）且楼层位于视口附近时升级；其余仅原地刷新占位文字，滚动到附近后由 tiered 模块按需升级。
+    let extUpdateBurstAt = 0;
+    let extUpdateBurstCount = 0;
+    const onExtUpdate = (mesid) => {
+        try {
+            const idx = Number(mesid);
+            if (!Number.isFinite(idx)) return;
+            const now = performance.now();
+            if (now - extUpdateBurstAt > 500) { extUpdateBurstAt = now; extUpdateBurstCount = 0; }
+            extUpdateBurstCount++;
+            const isBurst = extUpdateBurstCount > 3;
+            const tieredEl = document.querySelector(`#chat > .st-ns-floor-skel[data-st-ns-owner="tiered"][data-st-ns-mesid="${idx}"]`);
+            if (tieredEl) {
+                // R3 / 问题 24：扩展更新占位楼层后，视口附近的立即按 chat[idx] 升级为真 .mes（受 __stNsChatSyncing 门控）
+                if (!isBurst && globalThis.__stNsTieredUpgradeFloorIfNear?.(idx)) return;
+                // 离屏 / 事件风暴期间只原地刷新占位文字，不再逐楼升级
+                if (globalThis.__stNsTieredRefreshFloor?.(idx)) return;
+            }
+            const el = document.querySelector(`#chat > .st-ns-floor-skel[data-st-ns-mesid="${idx}"]`);
+            if (!el) return;
+            stNsPreviewRequestRange(idx);
+        } catch { /* ignore */ }
+    };
+    safeOn(event_types.MESSAGE_UPDATED, onExtUpdate);
+    safeOn(event_types.CHARACTER_MESSAGE_RENDERED, onExtUpdate);
+    safeOn(event_types.USER_MESSAGE_RENDERED, onExtUpdate);
+    // 数据库撤销楼层/删楼后按 chat[] 校正占位编号与 HUD
+    safeOn(event_types.MESSAGE_DELETED, () => {
+        try { globalThis.__stNsTieredResync?.('message_deleted'); } catch { /* ignore */ }
+    });
+    // CHAT_CHANGED 重活期间暂停 Tier 2，结束后空闲恢复
+    safeOn(event_types.CHAT_CHANGED, () => {
+        try { globalThis.__stNsChatSettled = false; } catch { /* ignore */ }
+        window.setTimeout(() => {
+            try {
+                if (!globalThis.__stNsChatSyncing && !pendingFullLoad && !globalThis.__stNsPreviewActive) {
+                    globalThis.__stNsChatSettled = true;
+                }
+            } catch { /* ignore */ }
+        }, 400);
+    });
+    // 首屏聊天 settle 标记：无尾楼预览/无后台全量加载时立即视为已稳定（供 P7 启动静图切换使用）
+    window.setTimeout(() => {
+        try {
+            if (!pendingFullLoad && !globalThis.__stNsPreviewActive) globalThis.__stNsChatSettled = true;
+        } catch { /* ignore */ }
+    }, 1200);
+}
+
+async function stNsCreateConflictCopy(saveBody) {
+    try {
+        if (!saveBody || !saveBody.avatar_url || !saveBody.file_name || !Array.isArray(saveBody.chat)) return false;
+        const origFile = String(saveBody.file_name).replace(/\.jsonl$/i, '');
+        const stamp = stNsFormatConflictStamp();
+        const header0 = saveBody.chat[0] && typeof saveBody.chat[0] === 'object' ? saveBody.chat[0] : {};
+        const rawFetch = globalThis.__stNsOrigFetch || globalThis.fetch;
+        for (let n = 1; n <= 50; n++) {
+            const copyName = `${origFile} - 冲突副本 #${n} - ${stamp}`;
+            const newHeader = {
+                ...header0,
+                chat_metadata: {
+                    ...(header0.chat_metadata && typeof header0.chat_metadata === 'object' ? header0.chat_metadata : {}),
+                    integrity: (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `stns-${Date.now()}-${Math.random().toString(16).slice(2)}`),
+                    main_chat: origFile,
+                },
+            };
+            const body = {
+                ch_name: saveBody.ch_name,
+                file_name: copyName,
+                avatar_url: saveBody.avatar_url,
+                chat: [newHeader, ...saveBody.chat.slice(1)],
+                force: false,
+            };
+            const res = await rawFetch('/api/chats/save', {
+                method: 'POST',
+                cache: 'no-cache',
+                headers: { ...getRequestHeaders(), 'Content-Type': 'application/json', 'X-ST-NS-Client': ST_NS_CLIENT_VERSION, 'X-ST-NS-Chat-Base': '' },
+                body: JSON.stringify(body),
+            });
+            if (res.ok) {
+                const data = await res.json().catch(() => null);
+                const newKey = `char:${String(saveBody.avatar_url)}:${copyName}`;
+                if (data?.baseHash) stNsSetChatBase(newKey, data.baseHash);
+                const newRev = res.headers.get('X-ST-NS-Chat-Rev');
+                if (newRev) {
+                    const revMap = globalThis.__stNsChatRevMap instanceof Map ? globalThis.__stNsChatRevMap : (globalThis.__stNsChatRevMap = new Map());
+                    revMap.set(newKey, newRev);
+                }
+                if (globalThis.toastr?.success) globalThis.toastr.success(`已创建副本：${copyName}`, '酒馆伴侣', { timeOut: 4000 });
+                try { await openCharacterChat(copyName); } catch { /* ignore */ }
+                return true;
+            }
+            if (res.status === 409) {
+                const err = await res.json().catch(() => null);
+                if (err?.error === 'file_exists') continue;
+            }
+            if (globalThis.toastr?.error) globalThis.toastr.error('创建冲突副本失败，请检查后端日志', '酒馆伴侣');
+            return false;
+        }
+        return false;
+    } catch (err) {
+        console.warn('[st-native-smooth] 创建冲突副本异常:', err);
+        return false;
+    }
+}
+
+function stNsHandleStaleBaseConflict(errBody, chatKey, saveBody) {
+    try {
+        // 本地版本只是磁盘版本的严格前缀（其他设备只在尾部追加了新消息）：静默重载并轻提示，不弹窗
+        if (errBody?.appendOnly) {
+            if (globalThis.toastr?.info) globalThis.toastr.info('已合并其他设备的新消息', '酒馆伴侣', { timeOut: 2500, preventDuplicates: true });
+            Promise.resolve(globalThis.__stNsReloadCurrentChatFromServer?.()).catch(() => {});
+            return;
+        }
+        if (stNsConflictDialogOpen) return;
+        const diskMsgs = Number(errBody?.diskMsgCount);
+        const localMsgs = Array.isArray(saveBody?.chat) ? Math.max(0, saveBody.chat.length - 1) : 0;
+        // 空聊天（两边都是 0 楼，仅 header 归一化差异）不弹冲突框：直接忽略本次保存，磁盘与页面都不变
+        if (localMsgs === 0 && diskMsgs === 0) return;
+        if (settings.conflictDialog === false) {
+            if (globalThis.toastr?.warning) globalThis.toastr.warning('聊天记录已在其他页面或后端更新，请刷新或重进聊天同步最新内容。', '酒馆伴侣 · 数据保护', { timeOut: 7000 });
+            return;
+        }
+        stNsConflictDialogOpen = true;
+        if (!document.getElementById('st_ns_conflict_style')) {
+            const styleEl = document.createElement('style');
+            styleEl.id = 'st_ns_conflict_style';
+            styleEl.textContent = `
+#st_ns_conflict_modal{position:fixed;inset:0;z-index:2147483647;box-sizing:border-box;width:min(440px,calc(100vw - 24px));max-width:calc(100vw - 24px);height:auto;max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));margin:auto;padding:0;border:0;border-radius:14px;background:transparent;color:inherit;overflow:visible;}
+#st_ns_conflict_modal::backdrop{background:rgba(0,0,0,.5);}
+#st_ns_conflict_modal .st-ns-conflict-box{box-sizing:border-box;width:100%;max-height:inherit;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;background:var(--SmartThemeBlurTintColor,#1e1e2e);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);color:var(--SmartThemeBodyColor,#eee);border:1px solid var(--SmartThemeBorderColor,#555);border-radius:14px;padding:16px 18px;box-shadow:inset 0 0 0 100vmax rgba(18,18,22,.55),0 12px 40px rgba(0,0,0,.45);font-size:14px;line-height:1.55;}
+@media (max-width:600px){#st_ns_conflict_modal{inset:auto 0 0 0;top:auto;bottom:0;margin:0 auto calc(12px + env(safe-area-inset-bottom,0px));}}
+`;
+            (document.head || document.documentElement).appendChild(styleEl);
+        }
+        const useDialog = typeof HTMLDialogElement !== 'undefined' && typeof HTMLDialogElement.prototype.showModal === 'function';
+        const overlay = document.createElement(useDialog ? 'dialog' : 'div');
+        overlay.id = useDialog ? 'st_ns_conflict_modal' : 'st_ns_conflict_fallback';
+        if (useDialog) {
+            overlay.setAttribute('aria-modal', 'true');
+            overlay.setAttribute('aria-labelledby', 'st_ns_conflict_title');
+        } else {
+            overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;overflow-y:auto;';
+        }
+        const box = document.createElement('div');
+        box.className = 'st-ns-conflict-box';
+        box.style.cssText = useDialog ? '' : 'max-width:440px;width:100%;max-height:calc(100vh - 32px);overflow-y:auto;box-sizing:border-box;background:var(--SmartThemeBlurTintColor,#1e1e2e);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);color:var(--SmartThemeBodyColor,#eee);border:1px solid var(--SmartThemeBorderColor,#555);border-radius:12px;padding:16px 18px;box-shadow:inset 0 0 0 100vmax rgba(18,18,22,.55),0 12px 40px rgba(0,0,0,.45);font-size:14px;line-height:1.55;';
+        const title = document.createElement('div');
+        title.id = 'st_ns_conflict_title';
+        title.textContent = '检测到聊天记录冲突';
+        title.style.cssText = 'font-weight:700;font-size:16px;margin-bottom:8px;';
+        const desc = document.createElement('div');
+        desc.textContent = `磁盘上的聊天已被其他页面或设备修改（磁盘 ${Number.isFinite(diskMsgs) ? diskMsgs : '?'} 楼，本页待保存 ${localMsgs} 楼）。原聊天文件不会被覆盖，请选择处理方式：`;
+        desc.style.cssText = 'margin-bottom:12px;opacity:.92;';
+        const mkBtn = (id, text, primary) => {
+            const b = document.createElement('button');
+            b.id = id; b.type = 'button'; b.textContent = text;
+            b.style.cssText = `display:block;width:100%;margin:6px 0;padding:9px 12px;border-radius:8px;cursor:pointer;border:1px solid var(--SmartThemeBorderColor,#555);background:${primary ? 'var(--SmartThemeQuoteColor,#3b82f6)' : 'transparent'};color:${primary ? '#fff' : 'inherit'};font-size:14px;`;
+            return b;
+        };
+        const close = () => {
+            stNsConflictDialogOpen = false;
+            try { if (useDialog && overlay.open) overlay.close(); } catch { /* ignore */ }
+            overlay.remove();
+        };
+        const btnCopy = mkBtn('st_ns_conflict_copy', '新建副本聊天（保存本页版本到新文件并切换）', true);
+        const btnRefresh = mkBtn('st_ns_conflict_refresh', '刷新楼层（放弃本页未保存修改，载入磁盘最新内容）', false);
+        const btnCancel = mkBtn('st_ns_conflict_cancel', '取消（留在当前页，不保存）', false);
+        btnCopy.addEventListener('click', async () => {
+            btnCopy.disabled = true;
+            btnCopy.textContent = '正在创建副本...';
+            const ok = await stNsCreateConflictCopy(saveBody);
+            if (ok) {
+                close();
+            } else {
+                btnCopy.disabled = false;
+                btnCopy.textContent = '新建副本聊天（保存本页版本到新文件并切换）';
+            }
+        });
+        btnRefresh.addEventListener('click', async () => {
+            close();
+            try { await globalThis.__stNsReloadCurrentChatFromServer?.(); } catch { /* ignore */ }
+            if (globalThis.toastr?.info) globalThis.toastr.info('已载入磁盘最新聊天记录', '酒馆伴侣', { timeOut: 2500 });
+        });
+        btnCancel.addEventListener('click', close);
+        box.append(title, desc, btnCopy, btnRefresh, btnCancel);
+        overlay.appendChild(box);
+        overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+        if (useDialog) {
+            overlay.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
+        }
+        document.body.appendChild(overlay);
+        if (useDialog) {
+            try { overlay.showModal(); } catch { /* ignore */ }
+        }
+    } catch (err) {
+        console.warn('[st-native-smooth] 冲突处理异常:', err);
+    }
+}
 
 /**
  * 读取并合并扩展配置
@@ -619,23 +1283,163 @@ function installImeGuard() {
 
     const KB_OPEN_THRESHOLD = 100;
     const OTHER_PENDING_MS = 550;
-    const LAST_KB_HEIGHT_KEY = 'st_ns_last_kb_h_v1';
-    const readSavedKbHeight = () => {
+    // 键盘预抬升的“校准值”单独存一个 key：不读写旧的 st_ns_last_kb_h_v1（其他页面/旧版代码可能还在用它），
+    // 也不碰聊天、尾楼等任何其他缓存；每个界面上下文只占一条，最多保留最近 4 个上下文。
+    const KB_CAL_KEY = 'st_ns_kb_cal_v1';
+    const KB_CAL_VERSION = 2;
+    // 预抬升比稳态目标略高一点：Chrome 自动平移 visualViewport 时自身会多留约 20px，
+    // 预抬升略高于目标值可让稳态抬升（目标 - vvTop）保持非负，最终位置仍严格等于目标值。
+    const KB_CAL_PRELIFT_MARGIN = 24;
+    // 无底边栏上下文（快捷方式/全屏）额外保留的固定间隔：与 Chrome 标签页（有底边栏）实测的自然间隔一致，
+    // 让快捷方式不再紧贴键盘。Chrome 标签页（bottomBar > 0）的 20px 间隔来自 Chrome 自动平移 visualViewport
+    // 的余量，不能再叠加，否则会与 Chrome 的平移互相追逐导致页面抖动、输入框多次调整位置。
+    const KB_CAL_GAP = 20;
+    // 校准值按“键盘关闭时的 innerHeight”（界面上下文）分键保存，每条为 [closedWinH, target, bottomBar]：
+    // - bottomBar：该上下文键盘展开时“被 Chrome 重复扣掉”的底部工具栏高度（快捷方式/无底栏为 0）；
+    // - target：输入框相对自然位置需要向上平移的距离 = 自然底边 - 键盘可见高度 - bottomBar，使输入框底边正好贴住键盘顶边。
+    // 某上下文第一次打开键盘时不做抬升，等键盘高度/vvTop 稳定后用 100lvh 探针实测一次并写入校准值；
+    // 之后该上下文每次打开键盘都直接用“抬升 = target - 当前 vvTop”，一次校准后无需二次校准。
+    // 换到另一种页面高度（如 Chrome 标签 640 与快捷方式 752）时各自独立校准，互不影响。
+    const readSavedKbCal = () => {
         try {
-            const val = parseInt(localStorage.getItem(LAST_KB_HEIGHT_KEY) || '0', 10);
-            return Number.isFinite(val) && val >= 180 && val <= 520 ? val : 0;
+            const raw = localStorage.getItem(KB_CAL_KEY) || '';
+            if (!raw.startsWith('{')) return [];
+            const o = JSON.parse(raw);
+            if (o?.v !== KB_CAL_VERSION) return [];
+            const list = Array.isArray(o.entries) ? o.entries : [];
+            const out = [];
+            for (const item of list) {
+                const w = Math.round(Number(Array.isArray(item) ? item[0] : NaN));
+                const t = Math.round(Number(Array.isArray(item) ? item[1] : NaN));
+                const b = Math.round(Number(Array.isArray(item) ? item[2] : NaN));
+                if (Number.isFinite(w) && w > 0 && Number.isFinite(t) && t >= 40 && t <= w * 0.75 && Number.isFinite(b) && b >= 0 && b <= 120) out.push([w, t, b]);
+            }
+            return out.slice(0, 4);
+        } catch {
+            return [];
+        }
+    };
+    const getCachedKbCal = (closedWinH) => {
+        const w = Math.round(Number(closedWinH) || 0);
+        if (w <= 0) return null;
+        for (const [ew, t, b] of kbCalByWinH) {
+            if (Math.abs(ew - w) <= 8) return { target: t, bottomBar: b };
+        }
+        return null;
+    };
+    const saveKbCal = (target, bottomBar, closedWinH) => {
+        const w = Math.round(Number(closedWinH) || 0);
+        const t = Math.round(Number(target) || 0);
+        const b = Math.round(Number(bottomBar) || 0);
+        if (w <= 0 || !(t >= 40) || t > w * 0.75 || !(b >= 0) || b > 120) return;
+        const idx = kbCalByWinH.findIndex(([ew]) => Math.abs(ew - w) <= 8);
+        if (idx >= 0 && Math.abs(kbCalByWinH[idx][1] - t) < 6 && Math.abs(kbCalByWinH[idx][2] - b) < 4) return;
+        const next = kbCalByWinH.filter(([ew]) => Math.abs(ew - w) > 8);
+        next.unshift([w, t, b]);
+        kbCalByWinH = next.slice(0, 4);
+        try { localStorage.setItem(KB_CAL_KEY, JSON.stringify({ v: KB_CAL_VERSION, entries: kbCalByWinH })); } catch { /* ignore */ }
+    };
+    let kbCalByWinH = readSavedKbCal();
+    // 仅在校准那一帧用一次 100lvh 探针测该上下文的底部工具栏高度（之后不再调用）
+    let lvhProbeEl = null;
+    const measureLvhOpenBottomBar = (winH) => {
+        if (!(winH > 0)) return 0;
+        try {
+            if (!lvhProbeEl || !lvhProbeEl.isConnected) {
+                lvhProbeEl = document.createElement('div');
+                lvhProbeEl.setAttribute('aria-hidden', 'true');
+                lvhProbeEl.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:100lvh;visibility:hidden;pointer-events:none;';
+                (document.body || document.documentElement).appendChild(lvhProbeEl);
+            }
+            // Chrome 对视口单位变化不会让已有元素失效重排：先摘出布局树再放回，强制按当前视口解析 100lvh
+            lvhProbeEl.style.display = 'none';
+            void lvhProbeEl.offsetHeight;
+            lvhProbeEl.style.display = '';
+            const h = lvhProbeEl.getBoundingClientRect().height;
+            const raw = h - winH;
+            if (!(raw > 0)) return 0;
+            // 底部工具栏正常 40~72px；明显偏大说明 100lvh 还没跟上键盘展开，按减半兜底
+            return Math.round(raw > 88 ? raw / 2 : raw);
         } catch {
             return 0;
         }
     };
-    const saveKbHeight = (px) => {
-        if (!Number.isFinite(px) || px < 180 || px > 520) return;
-        if (Math.abs(px - cachedKbHeight) < 8 && cachedKbHeight > 0) return;
-        cachedKbHeight = px;
-        try { localStorage.setItem(LAST_KB_HEIGHT_KEY, String(px)); } catch { /* ignore */ }
-    };
-    let cachedKbHeight = readSavedKbHeight();
+    // 最近一次“键盘稳定关闭状态”下的 window.innerHeight（同一浏览器界面上下文里应保持不变）
+    let lastClosedWinH = 0;
+    let kbCalTimer = 0;
+    let lastCalKey = '';
     let lastImeLiftPx = -1;
+    // Chrome 标签页（有底边栏）展开键盘后会把 visualViewport 向下平移（vv.offsetTop > 0），
+    // 导致整页内容跟着键盘上移/下移；这里用 body 的反向 translate3d 抵消这段平移，让页面视觉上纹丝不动，
+    // 只由 #form_sheld 的 --st-ns-ime-lift 抬升输入框（与无底栏的快捷方式表现一致）。
+    let lastBodyPanY = -1;
+    let bodyPanRaf = 0;
+    // VirtualKeyboard API 的 overlaysContent 模式：键盘只覆盖内容、不缩放/不平移 visualViewport，
+    // 由本扩展按 vk.boundingRect.top（键盘顶边在布局视口里的准确 y）直接抬升输入框；
+    // 同时锁住 #sheld 高度，避免 Chrome 隐藏底栏时 innerHeight 640→696 让聊天区变高。
+    let vkOverlayOn = false;
+    // 键盘展开时（overlaysContent）把 #sheld 高度锁回“键盘关闭时的布局高度”：关闭时 #sheld 底边 ≈ 关闭键盘的 innerHeight
+    const computeSheldLockH = (sheldEl) => {
+        if (!sheldEl) return 0;
+        const baseWin = lastClosedWinH || Math.round(window.innerHeight || 0);
+        const top = sheldEl.getBoundingClientRect().top - (lastBodyPanY > 0 ? lastBodyPanY : 0);
+        const h = baseWin - top;
+        return h > 100 ? Math.round(h * 100) / 100 : 0;
+    };
+    const getVkOverlayRect = () => {
+        if (!vkOverlayOn) return null;
+        try {
+            const vk = navigator.virtualKeyboard;
+            const r = vk && vk.boundingRect;
+            if (!r) return null;
+            return { h: Math.round(r.height || 0), top: Math.round(r.top || 0) };
+        } catch {
+            return null;
+        }
+    };
+    const setBodyPanComp = (px) => {
+        const next = Math.max(0, Math.round(px || 0));
+        if (next === lastBodyPanY) return;
+        lastBodyPanY = next;
+        const bodyEl = document.body;
+        if (!bodyEl) return;
+        if (next > 0) {
+            bodyEl.style.transform = `translate3d(0, ${next}px, 0)`;
+        } else {
+            bodyEl.style.removeProperty('transform');
+        }
+    };
+    const stopBodyPanLoop = () => {
+        if (bodyPanRaf) {
+            cancelAnimationFrame(bodyPanRaf);
+            bodyPanRaf = 0;
+        }
+    };
+    // 键盘展开/收起动画期间每帧跟随 vv.offsetTop 更新反向平移（只读 offsetTop + 写 GPU transform，不触发重排）
+    const bodyPanLoop = () => {
+        bodyPanRaf = 0;
+        if (!settings.enabled || !settings.imeGuard) {
+            setBodyPanComp(0);
+            return;
+        }
+        const curW = window.innerWidth || 0;
+        if (!(curW > 0 && curW <= 1000)) {
+            setBodyPanComp(0);
+            return;
+        }
+        const vv = window.visualViewport;
+        const scale = vv ? (vv.scale || 1) : 1;
+        const top = vv && scale <= 1.01 ? Math.round(vv.offsetTop || 0) : 0;
+        setBodyPanComp(top);
+        const winH = Math.round(window.innerHeight || 0);
+        const vh = vv ? Math.round(vv.height) : winH;
+        if (top > 0 || wasKbOpen || (winH > 0 && vh < winH - 60)) {
+            bodyPanRaf = requestAnimationFrame(bodyPanLoop);
+        }
+    };
+    const startBodyPanLoop = () => {
+        if (!bodyPanRaf) bodyPanRaf = requestAnimationFrame(bodyPanLoop);
+    };
     let lastKbPadPx = -1;
     let minKbVvHeight = 0;
     let preLiftFallbackTimer = 0;
@@ -665,14 +1469,23 @@ function installImeGuard() {
 
     const triggerPreLift = () => {
         const curW = window.innerWidth || 0;
-        if (curW <= 0 || curW > 1000 || cachedKbHeight <= 0) return;
+        if (curW <= 0 || curW > 1000) return;
         if (wasKbOpen || isKeyboardCurrentlyOpen()) return;
+        // 只有当前界面上下文（关闭键盘时的 innerHeight）与缓存测量时一致，才用缓存做预抬升；
+        // 带底边栏的 Chrome 标签与无底边栏的快捷方式 innerHeight 不同，跨上下文复用会把输入框抬得过高/过低
+        // 预抬升只在键盘关闭状态下触发，此时 window.innerHeight 就是当前上下文，优先用它（lastClosedWinH 可能滞后）
+        const ctxWinH = Math.round(window.innerHeight || 0) || lastClosedWinH;
+        const cal = getCachedKbCal(ctxWinH);
+        if (!cal) return;
+        const preLiftMargin = vkOverlayOn ? 0 : KB_CAL_PRELIFT_MARGIN;
+        const preLiftH = Math.round(cal.target + KB_CAL_GAP + preLiftMargin);
+        if (!(preLiftH >= 80) || preLiftH > ctxWinH * 0.8) return;
         const now = Date.now();
         // 仅允许真实用户点击主输入框（650ms 内）触发预抬升，拦截启动/切聊天/发消息等 JS 自动 .focus()
         if (!lastMainTextareaPointerTouch || (now - lastMainTextareaPointerAt) > 650) return;
         kbClosingUntil = 0;
         preLiftActiveUntil = now + 400;
-        setImeLift(cachedKbHeight);
+        setImeLift(preLiftH);
         clearTimeout(preLiftFallbackTimer);
         preLiftFallbackTimer = window.setTimeout(() => {
             preLiftActiveUntil = 0;
@@ -713,6 +1526,7 @@ function installImeGuard() {
         Math.round(window.innerHeight || 0),
     ) || 0;
     let wasKbOpen = false;
+    let kbClosedAt = 0;
     let otherKbDismissed = false;
     let wasMainChatNearBottom = false;
     let lastVisualHeightOverride = 0;
@@ -895,6 +1709,10 @@ function installImeGuard() {
     };
 
     const isKeyboardCurrentlyOpen = () => {
+        if (vkOverlayOn) {
+            const vr = getVkOverlayRect();
+            if (vr && vr.h > KB_OPEN_THRESHOLD) return true;
+        }
         const vv = window.visualViewport;
         const winH = Math.round(window.innerHeight || 0);
         const vvH = Math.round(vv ? vv.height : winH);
@@ -962,6 +1780,7 @@ function installImeGuard() {
 
     const releaseMainTextareaLock = () => {
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
+        textarea.style.removeProperty('--st-ns-textarea-max-h');
         if (isComposing || textarea.style.minHeight) {
             isComposing = false;
             textarea.style.minHeight = '';
@@ -978,15 +1797,40 @@ function installImeGuard() {
         }
     };
 
+    let cachedFormSheldEl = null;
+    const getFormSheldEl = () => (cachedFormSheldEl && cachedFormSheldEl.isConnected ? cachedFormSheldEl : (cachedFormSheldEl = document.getElementById('form_sheld')));
+    // 输入框在“未抬升”状态下的布局底边：offsetTop/offsetHeight 不受 translate3d 抬升与过渡动画影响；
+    // #form_sheld 是 position:absolute; bottom:30px，不贴布局视口底边，校准目标必须用它而不是 winH
+    const getFormNaturalBottom = (fallbackWinH) => {
+        const el = getFormSheldEl();
+        if (el) {
+            const h = el.offsetHeight;
+            if (h > 0) {
+                const op = el.offsetParent;
+                // body 被反向平移抵消 vvTop 时，offsetParent 的 getBoundingClientRect 会带上这段平移，需要扣掉
+                const baseTop = op ? op.getBoundingClientRect().top - (lastBodyPanY > 0 ? lastBodyPanY : 0) : 0;
+                return baseTop + el.offsetTop + h;
+            }
+        }
+        return fallbackWinH > 0 ? fallbackWinH : 0;
+    };
+
     const setImeLift = (px) => {
         const next = Math.max(0, Math.round(px || 0));
         if (next === lastImeLiftPx) return;
         lastImeLiftPx = next;
         setRootFlag('stNsImeLifting', next > 0);
-        const doc = document.documentElement;
-        // 始终写入行内变量：即使旧样式快照/SSR 中残留了 :root 的 --st-ns-ime-lift，
-        // 行内 0px 也能覆盖它，避免收起键盘后输入框仍停在缓存抬升位置
-        doc.style.setProperty('--st-ns-ime-lift', `${next}px`);
+        // 关键：只把抬升变量写在 #form_sheld 自身（CSS 规则同元素解析），不要写 <html>。
+        // 写 <html> 的自定义属性会让整页（2 万+ 节点、大量 :has() 规则）重新计算样式，手机上一次就是 700ms~1s。
+        const formEl = getFormSheldEl();
+        if (formEl) {
+            formEl.style.setProperty('--st-ns-ime-lift', `${next}px`);
+        } else {
+            document.documentElement.style.setProperty('--st-ns-ime-lift', `${next}px`);
+        }
+        if (document.documentElement.style.getPropertyValue('--st-ns-ime-lift')) {
+            document.documentElement.style.removeProperty('--st-ns-ime-lift');
+        }
     };
 
     let baseChatPadBottomPx = null;
@@ -1006,6 +1850,88 @@ function installImeGuard() {
             chatEl.style.paddingBottom = '';
             baseChatPadBottomPx = null;
         }
+    };
+
+    // ===== 编辑楼层（正文/思考区 textarea）键盘避让 =====
+    // 编辑框位于 #chat 内部而非底部 #form_sheld；键盘展开（overlaysContent 或 resizes-visual）时
+    // 给 #chat 补底部可滚动留白、限制编辑框最大高度并把它滚到键盘上方，否则尾楼编辑框会被键盘遮住且拉不上来。
+    let trackedEditTa = null;
+    let currentEditKbPadPx = 0;
+    let lastEditKbTopLayout = 0;
+
+    const getActiveEditTextarea = () => {
+        const ae = document.activeElement;
+        if (!ae || ae.nodeType !== 1) return null;
+        if (!ae.matches?.('textarea.edit_textarea, textarea.reasoning_edit_textarea')) return null;
+        if (!ae.closest?.('#chat')) return null;
+        return ae;
+    };
+
+    const clearEditKeyboardOverrides = (ta) => {
+        const targets = new Set();
+        if (trackedEditTa) targets.add(trackedEditTa);
+        if (ta) targets.add(ta);
+        for (const el of targets) {
+            try { el.style.removeProperty('max-height'); } catch { /* ignore */ }
+        }
+        trackedEditTa = null;
+        currentEditKbPadPx = 0;
+        lastEditKbTopLayout = 0;
+    };
+
+    const computeKbTopLayout = (winH, currentH, vvTop, vkRect, vkOpen) => {
+        const ctxWinH = lastClosedWinH || winH;
+        const cal = getCachedKbCal(ctxWinH);
+        if (vkOpen && vkRect && vkRect.top > 0) {
+            const barOffset = (lastClosedWinH > 0 && winH <= lastClosedWinH)
+                ? (cal ? cal.bottomBar : measureLvhOpenBottomBar(winH || baselineHeight)) : 0;
+            return Math.round(vkRect.top + barOffset);
+        }
+        const bar = cal ? cal.bottomBar : 0;
+        return Math.round(currentH + vvTop + bar);
+    };
+
+    const revealEditAboveKb = (ta, kbTopLayout) => {
+        const chatEl = getChatEl();
+        if (!chatEl || !ta || !ta.isConnected) return;
+        const chatRect = chatEl.getBoundingClientRect();
+        if (!(chatRect.height > 40)) return;
+        const safeTop = chatRect.top + 8;
+        const safeBottom = Math.max(safeTop + 80, Math.min(chatRect.bottom, kbTopLayout) - 10);
+        const taRect = ta.getBoundingClientRect();
+        if (taRect.height > safeBottom - safeTop) {
+            if (taRect.top < safeTop || taRect.top > safeBottom - 80) chatEl.scrollTop += taRect.top - safeTop;
+            return;
+        }
+        if (taRect.bottom > safeBottom) {
+            chatEl.scrollTop += taRect.bottom - safeBottom;
+        } else if (taRect.top < safeTop) {
+            chatEl.scrollTop += taRect.top - safeTop;
+        }
+    };
+
+    const applyEditKeyboardAvoidance = (ta, kbTopLayout) => {
+        const chatEl = getChatEl();
+        if (!chatEl || !ta || !ta.isConnected) return;
+        if (trackedEditTa && trackedEditTa !== ta) {
+            try { trackedEditTa.style.removeProperty('max-height'); } catch { /* ignore */ }
+        }
+        trackedEditTa = ta;
+        lastEditKbTopLayout = Math.round(kbTopLayout || 0);
+        const chatRect = chatEl.getBoundingClientRect();
+        if (!(chatRect.height > 40)) return;
+        const safeTop = chatRect.top + 8;
+        const safeBottom = Math.max(safeTop + 80, Math.min(chatRect.bottom, lastEditKbTopLayout) - 10);
+        const visibleH = Math.max(100, safeBottom - safeTop);
+        // 编辑框限高：为编辑操作条（底部克隆按钮/边距）预留空间，整框落在键盘上方
+        const maxH = Math.max(110, Math.min(Math.round(visibleH - 48), Math.round(visibleH * 0.78)));
+        const maxHStr = `${maxH}px`;
+        if (ta.style.maxHeight !== maxHStr) ta.style.maxHeight = maxHStr;
+        // #chat 底部补足被键盘遮挡的留白，保证尾楼也能滚到键盘上方（不被键盘遮住且可继续上滑）
+        const padPx = Math.max(0, Math.round(chatRect.bottom - safeBottom) + 28);
+        currentEditKbPadPx = padPx;
+        setKbChatPad(padPx);
+        revealEditAboveKb(ta, lastEditKbTopLayout);
     };
 
     const clearVisualSheldOverrides = (sheldEl) => {
@@ -1029,7 +1955,13 @@ function installImeGuard() {
             cancelAnimationFrame(docHeightRaf);
             docHeightRaf = 0;
         }
-        if (!settings.enabled || !settings.imeGuard) return;
+        if (!settings.enabled || !settings.imeGuard) {
+            clearEditKeyboardOverrides();
+            stopBodyPanLoop();
+            setBodyPanComp(0);
+            setKbChatPad(0);
+            return;
+        }
 
         const doc = document.documentElement;
         const curW = window.innerWidth || 0;
@@ -1069,18 +2001,33 @@ function installImeGuard() {
         }
 
         const visualBottomGap = Math.max(0, Math.round(winH - (currentH + vvTop)));
+        // overlaysContent 模式：键盘顶边由 VirtualKeyboard API 直接给出（布局视口坐标），visualViewport 不变
+        const vkRect = getVkOverlayRect();
+        const vkOpen = !!(vkRect && vkRect.h > KB_OPEN_THRESHOLD && vkRect.top > 0);
+        const vkTopPx = vkOpen ? vkRect.top : 0;
         // 若 visualViewport 已贴合视口底边（gap <= 24px），说明软键盘必定已收起，顺便校准被地址栏伸缩污染的 baselineHeight
         if (visualBottomGap <= 24 && currentH > 0 && winH > 0 && Math.abs(currentH - winH) <= 24) {
             baselineHeight = Math.max(currentH, winH);
         }
         const refH = Math.max(baselineHeight, winH);
-        const isKbOpenNow = currentH > 0 && visualBottomGap > 24 && (
+        // 注意：Chrome 展开键盘后会自动把 visualViewport 向下平移（vvTop 最大可达 winH - currentH），
+        // 此时 visualBottomGap = winH - (currentH + vvTop) 会变成 0，不能再要求 gap > 24 才算键盘展开，
+        // 否则会被误判成“键盘刚收起”而触发 blur，表现为点输入框后输入法弹出又立刻自动收起。
+        const isKbOpenNow = vkOpen || (currentH > 0 && (
             visualBottomGap > 90
             || (refH > 0 && currentH < refH - KB_OPEN_THRESHOLD)
-        );
+        ));
         const kbJustOpened = isKbOpenNow && !wasKbOpen;
         const kbJustClosed = !isKbOpenNow && wasKbOpen;
         wasKbOpen = isKbOpenNow;
+        // 记录“键盘稳定关闭状态”的 innerHeight 作为预抬升缓存的界面上下文指纹：
+        // 键盘收起后 Chrome 底边栏可能延迟恢复，故只在键盘关闭满 500ms 后才采样，避免采到过渡帧的高度
+        if (!isKbOpenNow && winH > 0 && (Date.now() - kbClosedAt) > 500) {
+            // overlaysContent 键盘展开瞬间 Chrome 会隐藏底栏使 innerHeight 变大（如 640→696），不能把它当成新的关闭上下文
+            const vkBusy = vkOverlayOn && lastClosedWinH > 0 && winH > lastClosedWinH
+                && ((vkRect && vkRect.h > 0) || document.activeElement === textarea);
+            if (!vkBusy) lastClosedWinH = winH;
+        }
 
         if (kbJustOpened) {
             otherKbDismissed = false;
@@ -1091,6 +2038,7 @@ function installImeGuard() {
             }
         } else if (kbJustClosed) {
             // 软键盘收起瞬间：立即释放隐藏锁，并在主输入框仍保留假焦点时主动 blur，避免下次点击不触发 focusin
+            kbClosedAt = Date.now();
             clearOtherInputPending();
             iframeKeyboardOpen = false;
             otherKbDismissed = true;
@@ -1104,7 +2052,15 @@ function installImeGuard() {
         setRootFlag('stNsKbOpen', isKbOpenNow);
 
         // 彻底解除任何旧的行内 #sheld 高度覆盖，保证网页主体在键盘升降期间 0 重排
-        clearVisualSheldOverrides(getSheldEl());
+        const sheldElNow = getSheldEl();
+        clearVisualSheldOverrides(sheldElNow);
+        if (sheldElNow && isKbOpenNow && vkOpen && isMobileWidth) {
+            const lockH = computeSheldLockH(sheldElNow);
+            if (lockH > 0) {
+                sheldElNow.style.setProperty('height', `${lockH}px`, 'important');
+                sheldElNow.style.setProperty('max-height', `${lockH}px`, 'important');
+            }
+        }
 
         if (doc.style.getPropertyValue('--st-ns-vv-h')) {
             doc.style.removeProperty('--st-ns-vv-h');
@@ -1112,6 +2068,9 @@ function installImeGuard() {
 
         if (isMobileWidth && isKbOpenNow && currentH > 0) {
             clearPreLiftState();
+            // 抵消 Chrome 键盘展开后的 visualViewport 平移：页面（聊天、顶栏、弹窗）保持不动
+            setBodyPanComp(vvTop);
+            startBodyPanLoop();
             if (!minKbVvHeight || currentH < minKbVvHeight) {
                 minKbVvHeight = currentH;
             }
@@ -1120,24 +2079,102 @@ function installImeGuard() {
             if (minKbVvHeight > 0 && currentH > minKbVvHeight + 16) {
                 kbClosingUntil = nowTs + 320;
             }
-            // 计算底部相对当前 visualViewport 底边的实际上升距离（自动抵消浏览器可能带来的 vvTop 偏移）
-            const liftPx = kbStartingToClose ? 0 : Math.max(0, Math.round(winH - (currentH + vvTop)));
-            if (!kbStartingToClose && liftPx >= 150 && liftPx <= (winH || refH) * 0.72) {
-                saveKbHeight(liftPx);
-            }
-            if (liftPx > 0 && (isMainFocused || document.activeElement === textarea)) {
-                setImeLift(liftPx);
+            // 按上下文校准的抬升：已校准则用“目标 - 当前 vvTop + 固定间隔”，输入框底边距键盘顶边 KB_CAL_GAP（两种界面一致）；
+            // 未校准则本次不抬升，等键盘高度/vvTop 稳定后实测一次并写入该上下文的校准值（一次校准，之后直接复用）
+            const calCtxWinH = lastClosedWinH || winH;
+            const cal = getCachedKbCal(calCtxWinH);
+            let liftPx = 0;
+            if (kbStartingToClose) {
+                clearTimeout(kbCalTimer);
+                kbCalTimer = 0;
+                lastCalKey = '';
+            } else if (vkOpen && vkTopPx > 0) {
+                // overlaysContent：键盘不改变/不平移页面，这里按真实键盘顶边抬升输入框：
+                // 底部工具栏可见时（当前 innerHeight 仍等于关闭键盘的上下文高度）vk.boundingRect 的底边含被键盘遮住的底栏，
+                // 需补回该上下文的 bottomBar；底栏隐藏时（innerHeight 变大）vkTop 已等于真实键盘顶边。
+                const formNaturalBottom = getFormNaturalBottom(winH || refH);
+                const barOffset = (lastClosedWinH > 0 && winH <= lastClosedWinH)
+                    ? (cal ? cal.bottomBar : measureLvhOpenBottomBar(winH || refH)) : 0;
+                const realKbTop = vkTopPx + barOffset;
+                if (cal) {
+                    liftPx = Math.max(0, Math.round(formNaturalBottom - realKbTop + KB_CAL_GAP));
+                    if (liftPx > (winH || refH) * 0.75) liftPx = 0;
+                    clearTimeout(kbCalTimer);
+                    kbCalTimer = 0;
+                } else {
+                    // 该上下文首次（未校准）：本次不抬升，稳定 360ms 后按真实键盘顶边保存校准值
+                    const calKey = `${vkTopPx}:${winH}`;
+                    if (calKey !== lastCalKey) {
+                        lastCalKey = calKey;
+                        clearTimeout(kbCalTimer);
+                        kbCalTimer = window.setTimeout(() => {
+                            kbCalTimer = 0;
+                            if (!wasKbOpen) return;
+                            const curWinH = Math.round(window.innerHeight || 0);
+                            const off = (lastClosedWinH > 0 && curWinH <= lastClosedWinH)
+                                ? measureLvhOpenBottomBar(winH || refH) : 0;
+                            const fb = getFormNaturalBottom(winH || refH);
+                            const target = Math.round(fb - (vkTopPx + off));
+                            saveKbCal(target, off, calCtxWinH);
+                        }, 360);
+                    }
+                }
+            } else if (cal) {
+                const formNaturalBottom = getFormNaturalBottom(winH || refH);
+                const target = formNaturalBottom - currentH - cal.bottomBar;
+                liftPx = Math.max(0, Math.round(target + KB_CAL_GAP));
+                if (liftPx > (winH || refH) * 0.75) liftPx = 0;
+                clearTimeout(kbCalTimer);
+                kbCalTimer = 0;
             } else {
+                // 首次（未校准）：保持不抬升；等键盘高度与 vvTop 稳定 360ms 后测量底部工具栏并保存校准值
+                const calKey = `${currentH}:${vvTop}`;
+                if (calKey !== lastCalKey) {
+                    lastCalKey = calKey;
+                    clearTimeout(kbCalTimer);
+                    kbCalTimer = window.setTimeout(() => {
+                        kbCalTimer = 0;
+                        if (!wasKbOpen) return;
+                        const bottomBar = measureLvhOpenBottomBar(winH || refH);
+                        const formNaturalBottom = getFormNaturalBottom(winH || refH);
+                        const target = Math.round(formNaturalBottom - currentH - bottomBar);
+                        saveKbCal(target, bottomBar, calCtxWinH);
+                    }, 360);
+                }
+            }
+            const activeEditTa = getActiveEditTextarea();
+            if (activeEditTa) {
+                // 编辑楼层：键盘避让走 #chat 内部滚动 + 底部留白，不抬升底部主输入框
+                const kbTopLayout = computeKbTopLayout(winH || refH, currentH, vvTop, vkRect, vkOpen);
+                applyEditKeyboardAvoidance(activeEditTa, kbTopLayout);
                 setImeLift(0);
-                if (kbStartingToClose) setKbChatPad(0);
+            } else {
+                if (trackedEditTa) clearEditKeyboardOverrides();
+                if (liftPx > 0 && (isMainFocused || document.activeElement === textarea)) {
+                    setImeLift(liftPx);
+                } else {
+                    setImeLift(0);
+                    if (kbStartingToClose) setKbChatPad(0);
+                }
             }
             lastVvHeight = currentH;
             if (isMobileWidth && (window.scrollY || window.scrollX || doc.scrollTop)) {
                 try { window.scrollTo(0, 0); } catch { /* ignore */ }
             }
         } else {
+            clearEditKeyboardOverrides();
             minKbVvHeight = 0;
             kbClosingUntil = 0;
+            clearTimeout(kbCalTimer);
+            kbCalTimer = 0;
+            lastCalKey = '';
+            if (isMobileWidth && vvTop > 0) {
+                setBodyPanComp(vvTop);
+                startBodyPanLoop();
+            } else {
+                stopBodyPanLoop();
+                setBodyPanComp(0);
+            }
             if (kbJustClosed || !isMainFocused || Date.now() >= preLiftActiveUntil) {
                 clearPreLiftState();
                 setImeLift(0);
@@ -1151,12 +2188,15 @@ function installImeGuard() {
             }
         }
 
-        // 仅当焦点在酒馆主输入框时锁定最大高度避免 dvh 抖动
+        // 仅当焦点在酒馆主输入框时锁定最大高度避免 dvh 抖动（写在 textarea 自身，避免整页重算）
         if (isMainFocused && currentH > 0) {
             const maxH = Math.max(84, Math.min(220, Math.round(currentH * 0.34)));
             const nextMaxH = `${maxH}px`;
-            if (doc.style.getPropertyValue('--st-ns-textarea-max-h') !== nextMaxH) {
-                doc.style.setProperty('--st-ns-textarea-max-h', nextMaxH);
+            if (textarea.style.getPropertyValue('--st-ns-textarea-max-h') !== nextMaxH) {
+                textarea.style.setProperty('--st-ns-textarea-max-h', nextMaxH);
+            }
+            if (doc.style.getPropertyValue('--st-ns-textarea-max-h')) {
+                doc.style.removeProperty('--st-ns-textarea-max-h');
             }
         }
 
@@ -1167,8 +2207,12 @@ function installImeGuard() {
                 commitDocHeight(winH || currentH);
                 setKbChatPad(0);
             } else if (isMobileWidth) {
-                const padLift = Math.max(0, lastImeLiftPx);
-                setKbChatPad(padLift > 0 ? padLift : 0);
+                if (getActiveEditTextarea()) {
+                    setKbChatPad(currentEditKbPadPx);
+                } else {
+                    const padLift = Math.max(0, lastImeLiftPx);
+                    setKbChatPad(padLift > 0 ? padLift : 0);
+                }
             }
         }, 200);
     };
@@ -1304,6 +2348,9 @@ function installImeGuard() {
         if (isNonMainTextInput(target)) {
             iframeKeyboardOpen = false;
             beginOtherInputPending(false);
+            if (target.matches?.('textarea.edit_textarea, textarea.reasoning_edit_textarea') && target.closest?.('#chat')) {
+                scheduleViewportSync();
+            }
             return;
         }
         if (isVisibleNonMainIframe(target)) {
@@ -1366,10 +2413,64 @@ function installImeGuard() {
         }, 260);
     };
 
+    // 编辑楼层输入时（field-sizing 撑高/内容变化）重新确保编辑框仍完整落在键盘上方
+    const onDocEditInput = (ev) => {
+        if (!settings.enabled || !settings.imeGuard) return;
+        const t = ev.target;
+        if (!t || t.nodeType !== 1) return;
+        if (!t.matches?.('textarea.edit_textarea, textarea.reasoning_edit_textarea')) return;
+        if (!t.closest?.('#chat')) return;
+        if (!wasKbOpen || !lastEditKbTopLayout) return;
+        requestAnimationFrame(() => {
+            if (!settings.enabled || !settings.imeGuard || !wasKbOpen || !t.isConnected) return;
+            if (document.activeElement !== t) return;
+            revealEditAboveKb(t, lastEditKbTopLayout);
+        });
+    };
+
+    const onVirtualKeyboardGeometry = () => {
+        if (!settings.enabled || !settings.imeGuard) return;
+        markImeAnimating(180);
+        // overlaysContent 模式下键盘出现/收起/候选栏变化不会触发 visualViewport 事件，geometrychange 是唯一信号：
+        // 先立刻锁住 #sheld 高度（避免 Chrome 隐藏底栏导致 innerHeight 640→696 时聊天区瞬间变高），再同步抬升
+        try {
+            const vr = getVkOverlayRect();
+            const sheld = getSheldEl();
+            if (vr && vr.h > KB_OPEN_THRESHOLD && sheld) {
+                const lockH = computeSheldLockH(sheld);
+                if (lockH > 0) {
+                    sheld.style.setProperty('height', `${lockH}px`, 'important');
+                    sheld.style.setProperty('max-height', `${lockH}px`, 'important');
+                }
+            }
+        } catch { /* ignore */ }
+        scheduleViewportSync();
+        clearTimeout(vvSettleSyncTimer);
+        vvSettleSyncTimer = window.setTimeout(() => {
+            vvSettleSyncTimer = 0;
+            if (settings.enabled && settings.imeGuard) syncViewportMetrics();
+        }, 180);
+    };
+
     const onVisualViewportChange = () => {
         if (!settings.enabled || !settings.imeGuard) return;
         markImeAnimating(180);
-        syncViewportMetrics();
+        // 键盘动画期间每帧可能触发多次 resize/scroll：先立即更新反向平移（避免页面跟着 vvTop 抖动），其余合并到下一帧同步
+        {
+            const vvNow = window.visualViewport;
+            const curWNow = window.innerWidth || 0;
+            const topNow = vvNow && curWNow > 0 && curWNow <= 1000 && (vvNow.scale || 1) <= 1.01
+                ? Math.round(vvNow.offsetTop || 0) : 0;
+            if (topNow > 0) {
+                setBodyPanComp(topNow);
+                startBodyPanLoop();
+            } else if (lastBodyPanY > 0) {
+                // 键盘收起时 Chrome 会把 vvTop 归零：必须同一时刻撤掉 body 反向平移，否则页面会向下闪一帧
+                setBodyPanComp(0);
+            }
+        }
+        // 键盘动画期间每帧可能触发多次 resize/scroll：合并到下一帧只同步一次，避免重复读写样式/布局
+        scheduleViewportSync();
         // 兜底复核：防止部分安卓浏览器在键盘收起动画末帧延迟更新 visualViewport.height 导致输入框未归位
         clearTimeout(vvSettleSyncTimer);
         vvSettleSyncTimer = window.setTimeout(() => {
@@ -1400,6 +2501,7 @@ function installImeGuard() {
     textarea.addEventListener('input', onInput, { passive: true });
     document.addEventListener('focusin', onDocFocusIn, { capture: true, passive: true });
     document.addEventListener('focusout', onDocFocusOut, { capture: true, passive: true });
+    document.addEventListener('input', onDocEditInput, { capture: true, passive: true });
     window.addEventListener('focus', scheduleFocusReconcile, { passive: true });
     window.addEventListener('blur', onWindowBlur, { passive: true });
 
@@ -1408,6 +2510,18 @@ function installImeGuard() {
         window.visualViewport.addEventListener('scroll', onVisualViewportChange, { passive: true });
     }
     window.addEventListener('resize', onVisualViewportChange, { passive: true });
+
+    // 启用 VirtualKeyboard overlaysContent：键盘只覆盖不改变视口/不平移页面，由本扩展直接按键盘顶边抬升输入框
+    try {
+        const vk = navigator.virtualKeyboard;
+        if ((window.innerWidth || 0) <= 1000 && vk && 'overlaysContent' in vk) {
+            vk.overlaysContent = true;
+            vkOverlayOn = true;
+            vk.addEventListener('geometrychange', onVirtualKeyboardGeometry);
+        }
+    } catch {
+        vkOverlayOn = false;
+    }
 
     // 初始化一次稳定高度变量与 resizes-visual 分离模式
     syncViewportMetaMode((window.innerWidth || 0) <= 1000);
@@ -1418,8 +2532,19 @@ function installImeGuard() {
         clearTimeout(vvSettleSyncTimer);
         vvSettleSyncTimer = 0;
         syncViewportMetaMode(false);
+        try {
+            const vk = navigator.virtualKeyboard;
+            if (vk && vkOverlayOn) {
+                vk.removeEventListener('geometrychange', onVirtualKeyboardGeometry);
+                vk.overlaysContent = false;
+            }
+        } catch { /* ignore */ }
+        vkOverlayOn = false;
+        clearEditKeyboardOverrides();
         setImeLift(0);
         setKbChatPad(0);
+        stopBodyPanLoop();
+        setBodyPanComp(0);
         eventSource.removeListener('message_iframe_render_ended', onIframeRendered);
         eventSource.removeListener(event_types.APP_READY, onIframeRendered);
         while (iframeCleanups.length) {
@@ -1435,6 +2560,7 @@ function installImeGuard() {
         textarea.removeEventListener('input', onInput);
         document.removeEventListener('focusin', onDocFocusIn, { capture: true });
         document.removeEventListener('focusout', onDocFocusOut, { capture: true });
+        document.removeEventListener('input', onDocEditInput, { capture: true });
         window.removeEventListener('focus', scheduleFocusReconcile);
         window.removeEventListener('blur', onWindowBlur);
         if (window.visualViewport) {
@@ -1448,11 +2574,16 @@ function installImeGuard() {
         clearTimeout(imeAnimTimer);
         clearTimeout(docHeightSettleTimer);
         clearTimeout(otherInputPendingTimer);
+        clearTimeout(kbCalTimer);
+        kbCalTimer = 0;
         setRootFlag('stNsImeAnim', false);
         setRootFlag('stNsKbOpen', false);
         setRootFlag('stNsOtherFocus', false);
         document.documentElement.style.removeProperty('--st-ns-vv-h');
         document.documentElement.style.removeProperty('--st-ns-textarea-max-h');
+        document.documentElement.style.removeProperty('--st-ns-ime-lift');
+        getFormSheldEl()?.style.removeProperty('--st-ns-ime-lift');
+        textarea.style.removeProperty('--st-ns-textarea-max-h');
         clearVisualSheldOverrides(getSheldEl());
         textarea.style.minHeight = '';
     };
@@ -1598,33 +2729,66 @@ function installScrollOptimizer() {
     }
 
     // 记忆已渲染 .mes 的真实高度到 contain-intrinsic-size（直接读取 IO 自带几何信息，零额外重排）
-    // 仅对“已被真实测量过”的楼层打上 data-st-ns-cv="1" 后才启用 content-visibility:auto，
+    // 仅对“已被真实测量过”的楼层打上 data-st-ns-cv="1" 后才启用 content-visibility:hidden，
     // 这样离屏跳过时使用的就是真实高度，滚回视野不会突然撑开导致尾楼被推走。
+    // 这里必须用 hidden + IO 双向切换，不能用 content-visibility:auto：
+    // auto 在输入框聚焦/键盘展开时会触发 Chrome 邻近度重算的同步连锁布局（实测 22 次 × ~100ms = 2.3s+），
+    // 是键盘展开/收起卡顿的主因；hidden 由本回调在进入 rootMargin 时解除、离开时重新锁定，开销固定且无连锁重排。
+    const measuredBoxH = new WeakMap();
     const mesHeightIo = typeof IntersectionObserver === 'function' ? new IntersectionObserver((entries) => {
+        let toggled = false;
         for (const entry of entries) {
             const el = entry.target;
             if (!el || el.classList?.contains('last_mes')) continue;
+            const isSkel = Boolean(el.classList?.contains('st-ns-floor-skel'));
             const h = Math.round(entry.boundingClientRect?.height || 0);
             if (h <= 40) continue;
+            const locked = el.dataset.stNsCv === '1';
+            // 高度与上次实测一致时走快路径：不读 getComputedStyle、不写内联样式（避免每次 IO 回调都对数百个元素触发样式失效）
+            const prevH = measuredBoxH.get(el);
+            if (prevH === h && el.style.containIntrinsicSize) {
+                if (entry.isIntersecting) {
+                    if (locked) { delete el.dataset.stNsCv; toggled = true; }
+                } else if (!locked) {
+                    el.dataset.stNsCv = '1';
+                    toggled = true;
+                }
+                continue;
+            }
             // contain-intrinsic-size 作用于内容盒，而 boundingClientRect 含 padding；减去上下 padding 避免每次测量累积 20px 漂移
             let padV = 0;
             try {
                 const cs = getComputedStyle(el);
                 padV = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+                // 占位节点带 1px 边框（border-bottom），一并扣掉，保证隐藏时的高度与真实高度严格一致、解锁时不跳
+                if (isSkel) padV += (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
             } catch { /* ignore */ }
             const contentH = Math.max(1, Math.round(h - padV));
+            measuredBoxH.set(el, h);
             // 注意不能用 contain-intrinsic-size: auto <h>px：auto 会优先使用浏览器记住的旧尺寸（可能是 20px 的塌陷值），
             // 必须写成固定 <h>px，离屏跳过时才严格等于真实测量高度
-            el.style.setProperty('contain-intrinsic-size', `${contentH}px`);
-            if (!entry.isIntersecting && el.dataset.stNsCv !== '1') {
+            const want = `${contentH}px`;
+            if (el.style.containIntrinsicSize !== want) el.style.setProperty('contain-intrinsic-size', want);
+            if (entry.isIntersecting) {
+                // 回到视口附近（含 1200px 预渲染余量）：解锁内容渲染
+                if (locked) { delete el.dataset.stNsCv; toggled = true; }
+            } else if (!locked) {
+                // 远离视口且已真实测量：锁定内容渲染，仅保留测得的高度占位
                 el.dataset.stNsCv = '1';
+                toggled = true;
             }
         }
-    }, { root: chatEl, rootMargin: '600px 0px' }) : null;
+        // 解锁/锁定会让可见区高度发生微小变化，浏览器原生滚动锚定会随之修正 scrollTop 并派发 scroll 事件；
+        // 这些不是用户滚动，若被当成用户滚动会重置 idleFor / 置 stNsScrolling=1，把 Tier 2 升级拖后数秒。
+        if (toggled && !isUserTouchingChat && document.documentElement?.dataset?.stNsScrolling !== '1') {
+            ignoreSelfScrollUntil = performance.now() + 160;
+        }
+    }, { root: chatEl, rootMargin: '1200px 0px' }) : null;
     const observedMesSet = new WeakSet();
     const scanMesForHeight = () => {
         if (!mesHeightIo) return;
-        const list = chatEl.querySelectorAll(':scope > .mes:not(.last_mes)');
+        // 占位节点（预览期 + tiered）同样纳入离屏虚拟化：1650+ 个占位全量参与布局/绘制会让每次升级卡 3s+
+        const list = chatEl.querySelectorAll(':scope > .mes:not(.last_mes), :scope > .st-ns-floor-skel');
         for (const m of list) {
             if (!observedMesSet.has(m)) {
                 observedMesSet.add(m);
@@ -1670,7 +2834,7 @@ function installScrollOptimizer() {
     };
 
     globalThis.__stNsGetAnchorForLoad = () => {
-        let el = (anchorMesEl && anchorMesEl.isConnected) ? anchorMesEl : findAnchorAtViewport();
+        let el = (anchorMesEl && anchorMesEl.isConnected) ? anchorMesEl : (findAnchorNodeAtViewport() || findAnchorAtViewport());
         if (!el) return null;
         return { el, beforeTop: el.getBoundingClientRect().top };
     };
@@ -1690,6 +2854,163 @@ function installScrollOptimizer() {
         anchorRelTop = snap.el.getBoundingClientRect().top - rect.top;
         refreshObservedNeighbors(snap.el);
     };
+
+    // v0.7 统一锚点原语 __stNsAnchor：占位铺设 / Tier 升级 / 预览替换 / 回填全部走同一套 capture → restore
+    // 不依赖 anchorRo 的邻居窗口；自身滚动写入复用 selfAdjustingScroll + ignoreSelfScrollUntil，避免误触发 stNsScrolling
+    const findAnchorNodeAtViewport = () => {
+        const rect = chatEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        const topEdge = rect.top + 4;
+        const children = chatEl.children;
+        if (!children.length) return null;
+        // 楼层节点按文档顺序排列、bottom 单调递增：二分查找首个 bottom >= topEdge 的子节点，
+        // 避免每次锚点捕获从 0 开始逐楼测矩形（1600+ 楼聊天里每次 Tier 升级都做 O(n) 布局查询）
+        let lo = 0;
+        let hi = children.length - 1;
+        let first = children.length;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (children[mid].getBoundingClientRect().bottom >= topEdge) {
+                first = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        for (let i = first; i < children.length; i++) {
+            const el = children[i];
+            if (!el.classList) continue;
+            const isMes = el.classList.contains('mes');
+            const isSkel = el.classList.contains('st-ns-floor-skel');
+            if (!isMes && !isSkel) continue;
+            if (el.classList.contains('last_mes') || el.hasAttribute('data-st-ns-chat-preview')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.bottom >= topEdge) return el;
+        }
+        return null;
+    };
+    const anchorFloorIdOf = (el) => {
+        if (!el || !el.classList) return null;
+        if (el.classList.contains('st-ns-floor-skel')) {
+            const n = Number(el.dataset.stNsMesid);
+            return Number.isFinite(n) ? n : null;
+        }
+        if (el.classList.contains('mes')) {
+            const n = Number(el.getAttribute('mesid'));
+            return Number.isFinite(n) ? n : null;
+        }
+        return null;
+    };
+    const findFloorNodeById = (id) => {
+        if (id === null || id === undefined) return null;
+        return chatEl.querySelector(`:scope > .mes[mesid="${id}"]:not([data-st-ns-chat-preview="1"]), :scope > .st-ns-floor-skel[data-st-ns-mesid="${id}"]`);
+    };
+    const captureAnchorSnap = () => {
+        const scrollTop = chatEl.scrollTop || 0;
+        const scrollHeight = chatEl.scrollHeight;
+        const atBottom = (scrollHeight - scrollTop - chatEl.clientHeight) < 28;
+        if (atBottom) {
+            return { atBottom: true, scrollTop, scrollHeight, el: null, beforeTop: 0 };
+        }
+        // 统一锚点优先取“视口顶部第一个楼层/占位节点”：scrollOpt 的 anchorMesEl 取的是视口末尾的 .mes，
+        // 若顶部占位升级为真 .mes（高度暴涨）而锚在下方 .mes 上，补偿会把视口整体推下去，导致滚到顶后被弹回中间
+        const el = findAnchorNodeAtViewport() || ((anchorMesEl && anchorMesEl.isConnected) ? anchorMesEl : null);
+        return {
+            atBottom: false,
+            scrollTop,
+            scrollHeight,
+            el: el || null,
+            anchorId: anchorFloorIdOf(el),
+            beforeTop: el ? el.getBoundingClientRect().top : 0,
+        };
+    };
+    const restoreAnchorSnap = (snap) => {
+        if (!snap || !chatEl) return;
+        let adjusted = false;
+        try {
+            let pinActive = false;
+            try { pinActive = Boolean(globalThis.__stNsTailPinActive?.()); } catch { pinActive = false; }
+            if (pinActive) {
+                // 尾楼秒开定位钉期间：无论锚点捕获时视口在顶部还是中部，占位铺设/文字预取/升级后都直接贴回尾楼底部，
+                // 否则顶部锚点补偿会把用户永久钉在 #0/#1..#10 占位附近
+                const target = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+                if (Math.abs(target - (chatEl.scrollTop || 0)) > 0.5) {
+                    chatEl.scrollTop = target;
+                    adjusted = true;
+                }
+            } else if (snap.atBottom) {
+                const target = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+                if (Math.abs(target - (chatEl.scrollTop || 0)) > 0.5) {
+                    chatEl.scrollTop = target;
+                    adjusted = true;
+                }
+            } else if (snap.el && snap.el.isConnected) {
+                const diff = snap.el.getBoundingClientRect().top - snap.beforeTop;
+                if (Math.abs(diff) > 0.5 && Math.abs(diff) < 400000) {
+                    chatEl.scrollTop = Math.max(0, (chatEl.scrollTop || 0) + diff);
+                    adjusted = true;
+                }
+            } else if (snap.anchorId !== null && snap.anchorId !== undefined) {
+                // 锚点占位本身被升级替换成真 .mes 时，旧节点已脱离文档；按楼层号找替换后的节点，保持它的视口位置不变。
+                // 不能用 scrollHeight 差值兜底：被替换的正是锚点所在楼层时，高度增长发生在视口内而非视口上方，按差值加 scrollTop 会把视口推走。
+                const repl = findFloorNodeById(snap.anchorId);
+                if (repl) {
+                    const diff = repl.getBoundingClientRect().top - snap.beforeTop;
+                    if (Math.abs(diff) > 0.5 && Math.abs(diff) < 400000) {
+                        chatEl.scrollTop = Math.max(0, (chatEl.scrollTop || 0) + diff);
+                        adjusted = true;
+                    }
+                } else {
+                    const diff = chatEl.scrollHeight - (snap.scrollHeight || 0);
+                    if (Math.abs(diff) > 0.5) {
+                        chatEl.scrollTop = Math.max(0, (snap.scrollTop || 0) + diff);
+                        adjusted = true;
+                    }
+                }
+            } else {
+                const diff = chatEl.scrollHeight - (snap.scrollHeight || 0);
+                if (Math.abs(diff) > 0.5) {
+                    chatEl.scrollTop = Math.max(0, (snap.scrollTop || 0) + diff);
+                    adjusted = true;
+                }
+            }
+        } catch { /* ignore */ }
+        if (adjusted) {
+            // 只有真正改写了 scrollTop 才进入“自身调整”窗口，避免铺设期间窗口无限续期吞掉用户滚动
+            selfAdjustingScroll = true;
+            ignoreSelfScrollUntil = performance.now() + 160;
+            requestAnimationFrame(() => { selfAdjustingScroll = false; });
+        }
+        // 外部（占位升级/铺设）改了 DOM 高度后，重设 scrollOpt 锚点基准，防止其 ResizeObserver 补偿再按旧基准二次偏移
+        if (anchorMesEl && anchorMesEl.isConnected) {
+            try {
+                const rect = chatEl.getBoundingClientRect();
+                anchorRelTop = anchorMesEl.getBoundingClientRect().top - rect.top;
+            } catch { /* ignore */ }
+        }
+    };
+    globalThis.__stNsAnchor = {
+        __owner: 'scrollOpt',
+        capture: captureAnchorSnap,
+        restore: restoreAnchorSnap,
+        withAnchor: (fn) => {
+            const snap = captureAnchorSnap();
+            try {
+                return fn();
+            } finally {
+                restoreAnchorSnap(snap);
+            }
+        },
+        isTouching: () => isUserTouchingChat || document.documentElement?.dataset?.stNsScrolling === '1',
+        isSelfAdjusting: () => selfAdjustingScroll || performance.now() < ignoreSelfScrollUntil,
+        beginManual: () => {
+            try { document.documentElement.dataset.stNsAnchorManual = '1'; } catch { /* ignore */ }
+        },
+        endManual: () => {
+            try { delete document.documentElement.dataset.stNsAnchorManual; } catch { /* ignore */ }
+        },
+    };
+    globalThis.__stNsScanMesForHeight = scanMesForHeight;
 
     const PET_DRAG_SELECTOR = '#izumi-floating-window-v1, #daoyuan-feature-orb, #bp-switch-bubble, .acu-desk-pet-layer';
     let petDragTimer = 0;
@@ -1828,6 +3149,8 @@ function installScrollOptimizer() {
         if (anchorRaf) cancelAnimationFrame(anchorRaf);
         delete globalThis.__stNsGetAnchorForLoad;
         delete globalThis.__stNsApplyAnchorAfterLoad;
+        if (globalThis.__stNsAnchor && globalThis.__stNsAnchor.__owner === 'scrollOpt') delete globalThis.__stNsAnchor;
+        delete globalThis.__stNsScanMesForHeight;
         document.removeEventListener('pointerdown', onPetPointerDown, { capture: true });
         document.removeEventListener('touchstart', onPetPointerDown, { capture: true });
         window.removeEventListener('pointermove', onPetPointerMoveCapture, { capture: true });
@@ -1952,6 +3275,8 @@ function installInstantLastFloor() {
     const runBackfill = async (token) => {
         if (token !== backfillToken) return;
         if (!settings.enabled || !settings.smartTruncation || !settings.instantLastFloor) return;
+        // v0.7 分层渲染开启时：不再使用 showMoreMessages 回填，统一由 installTieredRendering 铺占位 + 升级
+        if (stNsTieredEnabled()) return;
 
         const showMoreBtn = ensureShowMoreBeforeFirstMes();
         if (!chatEl || !showMoreBtn) return;
@@ -2034,6 +3359,7 @@ function installInstantLastFloor() {
         }
         applySmartTruncation();
         startStickingToBottom();
+        if (stNsTieredEnabled()) return;
         if (!settings.enabled || !settings.smartTruncation || !settings.instantLastFloor) return;
         const token = backfillToken;
         // 首屏稳定后尽快开始向上补齐，避免仅剩 2 楼时无法上滑
@@ -2051,6 +3377,7 @@ function installInstantLastFloor() {
     };
     const onChatScrollMark = () => {
         lastScrollAt = performance.now();
+        if (stNsTieredEnabled()) return;
         if (!settings.enabled || !settings.autoLoadOnScroll || autoLoadCheckRaf || autoLoadInFlight || inFlight || pendingFullLoad) {
             return;
         }
@@ -2108,6 +3435,7 @@ function installInstantLastFloor() {
 
     const maybeAutoLoadOlder = async () => {
         if (!settings.enabled || !settings.autoLoadOnScroll) return;
+        if (stNsTieredEnabled()) return;
         if (pendingFullLoad) return;
         if (!chatEl || autoLoadInFlight || inFlight) return;
         // 编辑楼层或 Swipe 切换楼层期间禁止自动加载历史消息，防止高度突变导致 scrollTop 跌入顶部阈值而连环加载并跳到上方楼层
@@ -2152,6 +3480,14 @@ function installInstantLastFloor() {
         if (!(target instanceof Element) || !target.closest('#show_more_messages')) return;
         backfillToken++;
         stopSticking();
+        // v0.7 分层渲染：捕获阶段接管 #show_more_messages 点击，不再触发酒馆原生 showMoreMessages(15)
+        if (stNsTieredEnabled()) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            try { globalThis.__stNsTieredSchedulePave?.('show_more_click'); } catch { /* ignore */ }
+            return;
+        }
         if (settings.enabled && settings.smartTruncation && settings.instantLastFloor) {
             const cap = Math.max(10, Number(settings.smartTruncationCount) || 25);
             power_user.chat_truncation = cap;
@@ -2270,6 +3606,1144 @@ function installInstantLastFloor() {
         chatEl?.removeEventListener('touchstart', onUserInteract);
         document.removeEventListener('pointerdown', onPointerMark, { capture: true });
         document.removeEventListener('touchmove', onPointerMark, { capture: true });
+    };
+}
+
+// ===================== v0.7 三层渐进渲染（Tier 0/1/2 + 帧预算调度器 + HUD + 统一锚点） =====================
+const ST_NS_TIER0_TEXT_MAX = 200;
+const ST_NS_TIER1_TEXT_MAX = 2000;
+const ST_NS_TIER_SEL = ':scope > .st-ns-floor-skel[data-st-ns-owner="tiered"]';
+// 预读/预载窗口：上滑浏览历史时提前预加载视野上方 20 楼——
+// Tier 1（2000 字文字层）稳定保持视野上方 20 楼已预读；Tier 2（完整 .mes）在空闲帧按预算逐楼向上预载（普通聊天最多 20 楼，
+// 64MB 级重聊天由 getPrewarmBudget 收紧到 4 楼，避免单楼 updateMessageElement 数百 ms 卡住主线程）。
+const ST_NS_PRELOAD_AHEAD_FLOORS = 20;
+const ST_NS_TIER1_LOOKAHEAD_ABOVE = ST_NS_PRELOAD_AHEAD_FLOORS;
+const ST_NS_TIER1_LOOKAHEAD_BELOW = 2;
+const ST_NS_PRELOAD_ABOVE_MAX = ST_NS_PRELOAD_AHEAD_FLOORS;
+const ST_NS_PRELOAD_BELOW_MAX = 1;
+
+function stNsTieredEnabled() {
+    return Boolean(settings.enabled && settings.tieredRendering);
+}
+
+// CHAT_CHANGED 同步门控（R6 重活让路）：整个同步期间暂停 Tier 2 升级与占位铺设，把主线程完整让给数据库/记忆/前端助手同步链。
+// 改造期间曾改成“仅暂停 2.5s”，结果 64MB 聊天同步期间空闲预热持续用 updateMessageElement 完整格式化近百 KB 的大楼层并派发
+// MORE_MESSAGES_LOADED，与 shujuku 等 CHAT_CHANGED 重活抢主线程，把十几秒的同步拖到 2 分钟以上；这里恢复为整段让路，
+// 同步结束由 __stNsOnChatSyncSettled 钩子恢复铺设与升级。
+const ST_NS_SYNC_GATE_MS = 2500;
+function stNsSyncGateActive() {
+    return Boolean(globalThis.__stNsChatSyncing);
+}
+
+function stNsStripPlainText(raw, maxLen) {
+    let s = typeof raw === 'string' ? raw : '';
+    if (!s) return '';
+    // 先截断再跑正则：1663 楼长聊天里每条消息可能上百 KB，全量 6 遍正则会让占位铺设慢到每秒几十楼
+    if (maxLen > 0) {
+        const cap = Math.max(1200, maxLen * 8 + 600);
+        if (s.length > cap) {
+            s = s.slice(0, cap);
+            // 截断落在标签中间时丢弃未闭合的尾标签，避免把 `<div class="...` 当正文显示
+            const lt = s.lastIndexOf('<');
+            if (lt > s.lastIndexOf('>')) s = s.slice(0, lt);
+        }
+    }
+    s = s.replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (maxLen > 0 && s.length > maxLen) s = `${s.slice(0, maxLen)}…`;
+    return s;
+}
+
+function installTieredRendering() {
+    const chatEl = document.getElementById('chat');
+    if (!chatEl) return () => {};
+
+    let active = false;
+    let totalFloors = 0;
+    let paveToken = 0;
+    let chunkRaf = 0;
+    let frameRaf = 0;
+    let idleTimer = 0;
+    let moreLoadedTimer = 0;
+    let moreLoadedFirstAt = 0;
+    let moreLoadedPending = false;
+    let hudEl = null;
+    let hudRaf = 0;
+    let lastHudText = '';
+    let currentHudFloor = 0;
+    let lastUserScrollAt = 0;
+    let observer = null;
+    let upgradedSinceEmit = 0;
+
+    const isPreviewActive = () => Boolean(globalThis.__stNsPreviewActive);
+
+    // 关键加载/同步窗口（全量后台加载中 或 CHAT_CHANGED 监听链执行中）：此期间不铺占位、不做 Tier 升级、不跑帧调度，
+    // 避免与 shujuku 等扩展的 CHAT_CHANGED 重活抢主线程；结束后由 __stNsOnChatSyncSettled 钩子统一恢复。
+    let deferredPaveReason = '';
+    let heavyChat = false;
+    const isLoadingCritical = () => Boolean(globalThis.__stNsChatSyncing || pendingFullLoad);
+    // 64MB 级聊天单楼文本近百 KB，空闲预热每升一楼都要 updateMessageElement 完整格式化，代价极高：按单楼规模收紧预热预算
+    const getPrewarmBudget = () => {
+        const configured = Math.max(2, Number(settings.smartTruncationCount) || 25);
+        return heavyChat ? Math.min(configured, 4) : configured;
+    };
+
+    const getRealMes = () => Array.from(chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"]):not(.st-ns-attach-mes)'));
+
+    const getTieredPlaceholders = () => Array.from(chatEl.querySelectorAll(ST_NS_TIER_SEL));
+
+    const setTieredRootFlag = (on) => {
+        try {
+            if (on) document.documentElement.dataset.stNsTiered = '1';
+            else delete document.documentElement.dataset.stNsTiered;
+        } catch { /* ignore */ }
+    };
+
+    const clearTieredPlaceholders = () => {
+        chatEl.querySelectorAll(ST_NS_TIER_SEL).forEach((el) => el.remove());
+    };
+
+    // 轻量内容指纹（O(1)，不做正则）：用于删楼/位移后判断占位或真 .mes 是否仍对应 chat[idx]
+    const floorHash = (m) => {
+        if (!m) return '';
+        const t = typeof m.mes === 'string' ? m.mes : '';
+        return `${m.send_date || ''}|${m.is_user ? 1 : 0}|${t.length}|${t.slice(0, 24)}`;
+    };
+
+    const buildTier0Node = (floor) => {
+        const m = Array.isArray(chat) ? chat[floor] : null;
+        const el = document.createElement('div');
+        el.className = 'st-ns-floor-skel';
+        el.dataset.stNsOwner = 'tiered';
+        el.dataset.stNsMesid = String(floor);
+        el.dataset.stNsTier = '0';
+        if (!m) {
+            el.textContent = `#${floor}`;
+            return el;
+        }
+        const name = String(m.name || (m.is_user ? 'You' : 'AI'));
+        const preview = stNsStripPlainText(m.mes, ST_NS_TIER0_TEXT_MAX);
+        el.textContent = preview ? `#${floor} ${name}: ${preview}` : `#${floor} ${name}`;
+        el.dataset.stNsHash = floorHash(m);
+        return el;
+    };
+
+    const floorIdOfNode = (node) => {
+        if (!node || !node.classList) return NaN;
+        if (node.classList.contains('st-ns-floor-skel')) return Number(node.dataset.stNsMesid);
+        if (node.classList.contains('mes')) return Number(node.getAttribute('mesid'));
+        return NaN;
+    };
+
+    const floorEls = () => {
+        const arr = [];
+        const children = chatEl.children;
+        for (let i = 0; i < children.length; i++) {
+            const c = children[i];
+            if (!c.classList) continue;
+            if (c.classList.contains('st-ns-floor-skel')) {
+                if (c.dataset.stNsOwner === 'tiered') arr.push(c);
+            } else if (c.classList.contains('mes') && !c.hasAttribute('data-st-ns-chat-preview') && !c.classList.contains('st-ns-attach-mes')) {
+                arr.push(c);
+            }
+        }
+        return arr;
+    };
+
+    const getVisibleFloorRange = (extraFloors = 1) => {
+        const rect = chatEl.getBoundingClientRect();
+        const arr = floorEls();
+        if (!arr.length) return { start: 0, end: -1 };
+        const topEdge = rect.top;
+        const bottomEdge = rect.bottom;
+        let lo = 0;
+        let hi = arr.length - 1;
+        let first = arr.length - 1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (arr[mid].getBoundingClientRect().bottom >= topEdge) {
+                first = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let lo2 = first;
+        let hi2 = arr.length - 1;
+        let last = first;
+        while (lo2 <= hi2) {
+            const mid = (lo2 + hi2) >> 1;
+            if (arr[mid].getBoundingClientRect().top <= bottomEdge) {
+                last = mid;
+                lo2 = mid + 1;
+            } else {
+                hi2 = mid - 1;
+            }
+        }
+        const startIdx = Math.max(0, first - extraFloors);
+        const endIdx = Math.min(arr.length - 1, last + extraFloors);
+        const s = floorIdOfNode(arr[startIdx]);
+        const e = floorIdOfNode(arr[endIdx]);
+        return {
+            start: Number.isFinite(s) ? s : 0,
+            end: Number.isFinite(e) ? e : totalFloors - 1,
+        };
+    };
+
+    const queryPlaceholders = (startFloor, endFloor, tiers) => {
+        const out = [];
+        if (endFloor < startFloor) return out;
+        const from = Math.max(0, Math.floor(startFloor));
+        const to = Math.min(totalFloors - 1, Math.floor(endFloor));
+        for (let f = from; f <= to; f++) {
+            const el = chatEl.querySelector(`${ST_NS_TIER_SEL}[data-st-ns-mesid="${f}"]`);
+            if (!el) continue;
+            if (tiers && !tiers.includes(el.dataset.stNsTier)) continue;
+            out.push(el);
+        }
+        return out;
+    };
+
+    const isTieredPlaceholder = (el) => Boolean(
+        el && el.isConnected && el.classList && el.classList.contains('st-ns-floor-skel') && el.dataset.stNsOwner === 'tiered',
+    );
+
+    // 视口快照：一次计算可见楼层及其可见面积，后续排序/预读/预载/HUD 复用，避免每帧多次强制布局
+    const getVisibleSnapshot = () => {
+        const rect = chatEl.getBoundingClientRect();
+        const topEdge = rect.top;
+        const bottomEdge = rect.bottom;
+        const arr = floorEls();
+        if (!arr.length) return { arr, first: -1, last: -1, visible: [] };
+        let lo = 0;
+        let hi = arr.length - 1;
+        let first = arr.length - 1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (arr[mid].getBoundingClientRect().bottom >= topEdge) {
+                first = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let lo2 = first;
+        let hi2 = arr.length - 1;
+        let last = first;
+        while (lo2 <= hi2) {
+            const mid = (lo2 + hi2) >> 1;
+            if (arr[mid].getBoundingClientRect().top <= bottomEdge) {
+                last = mid;
+                lo2 = mid + 1;
+            } else {
+                hi2 = mid - 1;
+            }
+        }
+        const visible = [];
+        for (let i = first; i <= last; i++) {
+            const el = arr[i];
+            const r = el.getBoundingClientRect();
+            const overlap = Math.min(r.bottom, bottomEdge) - Math.max(r.top, topEdge);
+            if (overlap > 0) visible.push({ el, idx: i, id: floorIdOfNode(el), overlap });
+        }
+        // 视野内楼层按文档顺序（从上到下）升级：先加载视口最上方这一楼，再依次向下；
+        // 视野上方/下方的离屏楼层只作为后续预载，不占用首轮升级名额
+        visible.sort((a, b) => a.idx - b.idx);
+        return { arr, first, last, visible };
+    };
+
+    // 升级为完整消息（Tier 2）的优先级：视口内主可见楼层 → 其余可见楼层 → 上方紧邻预载 → 下方紧邻预载。
+    // 旧实现按 [first-1 .. last+1] 升序从视野上方的离屏楼层开始升级，用户停住后要等离屏楼加载完才轮到眼前这一楼。
+    const buildTier2Queue = (snap) => {
+        const out = [];
+        const seen = new Set();
+        const add = (el) => {
+            if (!el || seen.has(el) || !isTieredPlaceholder(el)) return;
+            const t = el.dataset.stNsTier;
+            if (t !== '0' && t !== '1') return;
+            seen.add(el);
+            out.push(el);
+        };
+        for (const v of snap.visible) add(v.el);
+        if (snap.first > 0) add(snap.arr[snap.first - 1]);
+        if (snap.last < snap.arr.length - 1) add(snap.arr[snap.last + 1]);
+        return out;
+    };
+
+    // Tier 0 → Tier 1（纯文字预览）队列：视口内优先，其次向上/向下预读；visibleOnly 用于滚动中（不改视野上方高度）
+    const buildTier1Queue = (snap, opts) => {
+        const out = [];
+        const seen = new Set();
+        const add = (el) => {
+            if (!el || seen.has(el) || !isTieredPlaceholder(el)) return;
+            if (el.dataset.stNsTier !== '0') return;
+            seen.add(el);
+            out.push(el);
+        };
+        for (const v of snap.visible) add(v.el);
+        if (opts && opts.visibleOnly) {
+            // 滚动中仅升级视口内（及下方紧邻，改高度不影响视野内容位置）；上方楼层改高度必须配合锚点补偿，留到停止滚动后做
+            if (snap.last < snap.arr.length - 1) add(snap.arr[snap.last + 1]);
+            return out;
+        }
+        // 视野上方固定窗口（最多 20 个楼层节点）：只预读这一窗口内的 Tier 0 → Tier 1，
+        // 不能按“新增数量”一直往上扫，否则空闲帧会逐轮把整部聊天全部升成文字层
+        const aboveFrom = Math.max(0, snap.first - ST_NS_TIER1_LOOKAHEAD_ABOVE);
+        for (let i = snap.first - 1; i >= aboveFrom; i--) {
+            add(snap.arr[i]);
+        }
+        const belowTo = Math.min(snap.arr.length - 1, snap.last + ST_NS_TIER1_LOOKAHEAD_BELOW);
+        for (let i = snap.last + 1; i <= belowTo; i++) {
+            add(snap.arr[i]);
+        }
+        return out;
+    };
+
+    // 空闲预载候选：视野上方连续真实楼层不足上限且窗口内真实楼层总数未超预算时，向上逐楼预载（其次向下）。
+    // 旧实现只从“全局最小真实楼层 - 1”向上补且用全局真实数比预算：尾部预载占满预算后，滚到中部再也不会预载。
+    const getPrewarmCandidate = (snap) => {
+        const arr = snap.arr;
+        if (!arr.length || snap.first < 0) return null;
+        const budget = getPrewarmBudget();
+        const winFrom = Math.max(0, snap.first - budget);
+        const winTo = Math.min(arr.length - 1, snap.last + budget);
+        let realInWindow = 0;
+        for (let i = winFrom; i <= winTo; i++) {
+            if (arr[i].classList.contains('mes')) realInWindow++;
+        }
+        if (realInWindow >= budget) return null;
+        let aboveRun = 0;
+        for (let i = snap.first - 1; i >= 0 && arr[i].classList.contains('mes'); i--) aboveRun++;
+        if (aboveRun < ST_NS_PRELOAD_ABOVE_MAX) {
+            const from = snap.first - 1 - aboveRun;
+            for (let i = from; i >= Math.max(0, from - 4); i--) {
+                if (isTieredPlaceholder(arr[i])) return arr[i];
+            }
+        }
+        let belowRun = 0;
+        for (let i = snap.last + 1; i < arr.length && arr[i].classList.contains('mes'); i++) belowRun++;
+        if (belowRun < ST_NS_PRELOAD_BELOW_MAX) {
+            const from = snap.last + 1 + belowRun;
+            for (let i = from; i <= Math.min(arr.length - 1, from + 4); i++) {
+                if (isTieredPlaceholder(arr[i])) return arr[i];
+            }
+        }
+        return null;
+    };
+
+    const upgradeToTier1 = (el) => {
+        if (!el || !el.isConnected || el.dataset.stNsTier !== '0') return false;
+        const floor = Number(el.dataset.stNsMesid);
+        const m = Array.isArray(chat) ? chat[floor] : null;
+        if (!m) return false;
+        const name = String(m.name || (m.is_user ? 'You' : 'AI'));
+        const text = stNsStripPlainText(m.mes, ST_NS_TIER1_TEXT_MAX);
+        el.dataset.stNsTier = '1';
+        el.dataset.stNsHash = floorHash(m);
+        el.textContent = text ? `#${floor} ${name}: ${text}` : `#${floor} ${name}`;
+        // 文字预览会把占位撑高（84px → 最多 260px）：若该占位此前处于离屏锁定（content-visibility:hidden + 旧实测高度），
+        // 先解锁让其按新内容真实布局，离开 1200px 余量后 IO 会按新高度重新锁定，避免之后滚回时高度突变
+        if (el.dataset.stNsCv === '1') delete el.dataset.stNsCv;
+        return true;
+    };
+
+    const upgradeToTier2 = (el) => {
+        if (!el || !el.isConnected) return false;
+        const floor = Number(el.dataset.stNsMesid);
+        if (!Number.isFinite(floor) || floor < 0) return false;
+        const m = Array.isArray(chat) ? chat[floor] : null;
+        if (!m) return false;
+        if (chatEl.querySelector(`:scope > .mes[mesid="${floor}"]:not([data-st-ns-chat-preview="1"])`)) {
+            el.remove();
+            return true;
+        }
+        const tpl = document.querySelector('#message_template .mes');
+        const jq = window.jQuery;
+        if (!tpl || typeof jq !== 'function' || typeof updateMessageElement !== 'function') return false;
+        try {
+            const clone = tpl.cloneNode(true);
+            clone.removeAttribute('data-st-ns-cv');
+            clone.style.removeProperty('contain-intrinsic-size');
+            clone.classList.remove('last_mes');
+            const mesJq = updateMessageElement(m, { messageId: floor, messageElement: jq(clone) });
+            const domEl = mesJq?.[0] || mesJq || clone;
+            if (!domEl || !domEl.classList) return false;
+            domEl.classList.remove('last_mes');
+            domEl.removeAttribute('data-st-ns-cv');
+            domEl.style.removeProperty('contain-intrinsic-size');
+            domEl.setAttribute('mesid', String(floor));
+            domEl.dataset.stNsFp = floorHash(m);
+            el.replaceWith(domEl);
+            return true;
+        } catch (err) {
+            console.warn('[st-native-smooth] Tier 2 升级失败', floor, err);
+            return false;
+        }
+    };
+
+    const scheduleMoreLoaded = () => {
+        moreLoadedPending = true;
+        upgradedSinceEmit++;
+        const nowTs = performance.now();
+        if (!moreLoadedFirstAt) moreLoadedFirstAt = nowTs;
+        if (moreLoadedTimer) clearTimeout(moreLoadedTimer);
+        // 升级逐楼阻塞（大聊天单楼 updateMessageElement 需数百 ms），180ms 防抖会在两次升级之间各发一次
+        // MORE_MESSAGES_LOADED，触发数据库/前端助手等扩展反复全量扫描，把整批升级拖慢数倍；
+        // 改为 600ms 防抖（整批升级结束后只发一次）+ 8s 最长等待（连续升级时也不会每 2.5s 触发一轮扩展重扫）。
+        const elapsed = nowTs - moreLoadedFirstAt;
+        const delay = elapsed > 8000 ? 0 : 600;
+        moreLoadedTimer = window.setTimeout(() => {
+            moreLoadedTimer = 0;
+            moreLoadedFirstAt = 0;
+            if (!moreLoadedPending) return;
+            moreLoadedPending = false;
+            try { refreshSwipeButtons?.(false, false); } catch { /* ignore */ }
+            try { globalThis.__stNsScanMesForHeight?.(); } catch { /* ignore */ }
+            try {
+                if (event_types.MORE_MESSAGES_LOADED) eventSource.emit(event_types.MORE_MESSAGES_LOADED);
+            } catch { /* ignore */ }
+            upgradedSinceEmit = 0;
+        }, delay);
+    };
+
+    const shouldPauseTier2 = () => {
+        const ds = document.documentElement?.dataset || {};
+        if (stNsSyncGateActive()) return true;
+        if (ds.stNsImeAnim === '1' || ds.stNsKbOpen === '1') return true;
+        if (ds.stNsDrawerOpen === '1' || ds.stNsDrawerBusy === '1') return true;
+        if (document.body.classList.contains('st-ns-sending')) return true;
+        if (isStGenerationActive()) return true;
+        if (chatEl.querySelector('.edit_textarea, .reasoning_edit_textarea')) return true;
+        if (isUserTyping()) return true;
+        if (document.body.dataset.swiping === 'true') return true;
+        return false;
+    };
+
+    const isScrollingNow = () => {
+        const anchor = globalThis.__stNsAnchor;
+        if (anchor?.isSelfAdjusting?.()) return false;
+        if (document.documentElement?.dataset?.stNsScrolling === '1') return true;
+        if (anchor?.isTouching?.()) return true;
+        return (performance.now() - lastUserScrollAt) < 120;
+    };
+
+    const ensureHud = () => {
+        if (hudEl && hudEl.isConnected) return hudEl;
+        hudEl = document.createElement('div');
+        hudEl.id = 'st_ns_floor_hud';
+        hudEl.className = 'st-ns-floor-hud';
+        hudEl.title = '点击跳转到指定楼层';
+        hudEl.addEventListener('click', () => {
+            const input = window.prompt('跳转到楼层（输入楼层号，从 0 开始）', String(currentHudFloor ?? 0));
+            if (input === null) return;
+            const target = Number(String(input).trim().replace(/^#/, ''));
+            if (!Number.isFinite(target)) return;
+            jumpToFloor(Math.max(0, Math.min(totalFloors - 1, Math.floor(target))));
+        });
+        document.body.appendChild(hudEl);
+        return hudEl;
+    };
+
+    const updateHud = (snap) => {
+        if (!active || !stNsTieredEnabled() || totalFloors <= 0) {
+            if (hudEl) hudEl.style.display = 'none';
+            return;
+        }
+        const el = ensureHud();
+        let first = 0;
+        if (snap && snap.arr && snap.arr.length && snap.first >= 0) {
+            const id = floorIdOfNode(snap.arr[snap.first]);
+            if (Number.isFinite(id)) first = id;
+        } else {
+            const { start } = getVisibleFloorRange(0);
+            first = Number.isFinite(start) ? start : 0;
+        }
+        first = Math.max(0, Math.min(totalFloors - 1, first));
+        currentHudFloor = first;
+        const text = `#${first} / ${totalFloors}`;
+        if (text !== lastHudText) {
+            lastHudText = text;
+            el.textContent = text;
+        }
+        el.style.display = '';
+    };
+
+    const jumpToFloor = (floor) => {
+        const findNode = () => chatEl.querySelector(`:scope > .mes[mesid="${floor}"]:not([data-st-ns-chat-preview="1"])`)
+            || chatEl.querySelector(`${ST_NS_TIER_SEL}[data-st-ns-mesid="${floor}"]`);
+        let node = findNode();
+        if (!node) return;
+        if (node.classList.contains('st-ns-floor-skel')) {
+            const snap = globalThis.__stNsAnchor?.capture?.();
+            globalThis.__stNsAnchor?.beginManual?.();
+            if (upgradeToTier2(node)) {
+                scheduleMoreLoaded();
+                node = findNode() || node;
+            }
+            globalThis.__stNsAnchor?.restore?.(snap);
+            globalThis.__stNsAnchor?.endManual?.();
+        }
+        const rect = node.getBoundingClientRect();
+        const chatRect = chatEl.getBoundingClientRect();
+        chatEl.scrollTop = Math.max(0, (chatEl.scrollTop || 0) + (rect.top - chatRect.top) - 8);
+        lastUserScrollAt = 0;
+        scheduleFrame();
+        updateHud();
+    };
+
+    const scheduleFrame = () => {
+        if (frameRaf) return;
+        frameRaf = requestAnimationFrame(() => {
+            frameRaf = 0;
+            frameTick();
+        });
+    };
+
+    const hasUpgradeWork = () => {
+        if (!active || isLoadingCritical() || !getTieredPlaceholders().length) return false;
+        const snap = getVisibleSnapshot();
+        if (!snap.arr.length || snap.first < 0) return false;
+        if (buildTier2Queue(snap).length > 0) return true;
+        if (settings.autoLoadOnScroll !== false && buildTier1Queue(snap).length > 0) return true;
+        return Boolean(getPrewarmCandidate(snap));
+    };
+
+    const runTier2Upgrade = (el) => {
+        if (!el || !el.isConnected) return false;
+        const snapA = globalThis.__stNsAnchor?.capture?.();
+        globalThis.__stNsAnchor?.beginManual?.();
+        const ok = upgradeToTier2(el);
+        globalThis.__stNsAnchor?.restore?.(snapA);
+        globalThis.__stNsAnchor?.endManual?.();
+        return ok;
+    };
+
+    const frameTick = () => {
+        if (!active || !stNsTieredEnabled()) return;
+        if (isPreviewActive()) return;
+        // 全量加载 / CHAT_CHANGED 同步期间整段让路：不升级、不更新 HUD、不续排帧（同步结束由 settle 钩子重新 scheduleFrame）
+        if (isLoadingCritical()) return;
+        // 占位仍在分批铺设时不做 Tier 2（避免一边铺占位一边插真楼层互相触发布局）；铺完会 scheduleFrame 恢复
+        if (chunkRaf) { scheduleFrame(); return; }
+        // 生成/编辑/输入/键盘展开/抽屉/滑动切换期间不做任何布局与升级；用轻量定时器轮询恢复，不计算视口快照以免强制布局
+        if (shouldPauseTier2()) {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = window.setTimeout(() => {
+                idleTimer = 0;
+                scheduleFrame();
+            }, 350);
+            return;
+        }
+        const now = performance.now();
+        const scrolling = isScrollingNow();
+        const idleFor = now - lastUserScrollAt;
+        let snap = getVisibleSnapshot();
+        if (!snap.arr.length || snap.first < 0) {
+            updateHud(snap);
+            return;
+        }
+        let didWork = false;
+        let budgetExhausted = false;
+        const idleReady = idleFor >= 120 && !scrolling;
+
+        if (idleReady) {
+            // 0) 立即把视野内 Tier 0 占位换成文字预览（只改视野内节点高度，不会推动视野上方内容）
+            if (settings.autoLoadOnScroll !== false) {
+                let t1Changed = false;
+                for (const v of snap.visible) {
+                    const el = v.el;
+                    if (isTieredPlaceholder(el) && el.dataset.stNsTier === '0' && upgradeToTier1(el)) {
+                        t1Changed = true;
+                        didWork = true;
+                    }
+                }
+                // 文字预览会把 84px 占位撑成上千 px，重新取一次视口快照，避免继续按旧视野升级已滚出屏幕的楼层
+                if (t1Changed) snap = getVisibleSnapshot();
+            }
+
+            // 1) 停止滚动后：先升级“视野内主可见楼层”为完整消息（从视口最上方这一楼开始），其次其余可见楼层与上下紧邻预载
+            const queue2 = buildTier2Queue(snap);
+            const deadline2 = performance.now() + 8;
+            let upgradedAny = false;
+            for (const el of queue2) {
+                if (!el.isConnected) continue;
+                if (performance.now() > deadline2) { budgetExhausted = true; break; }
+                if (runTier2Upgrade(el)) { upgradedAny = true; didWork = true; }
+            }
+            if (upgradedAny) scheduleMoreLoaded();
+
+            // 2) 视野内都升级完后：空闲预载相邻占位（优先向上预载 2 楼，受预算约束），继续上滑时下一楼已是完整消息
+            if (!upgradedAny && !budgetExhausted) {
+                const cand = getPrewarmCandidate(snap);
+                if (cand && runTier2Upgrade(cand)) {
+                    didWork = true;
+                    scheduleMoreLoaded();
+                }
+            }
+
+            // 3) 预读：把视野上方若干楼从 Tier 0 提升为可读文字（整批一次锚点补偿，避免改变上方楼层高度后视口跳动）；
+            //    与耗时的 Tier 2 升级分帧执行，避免同一帧里叠加大块布局
+            if (!upgradedAny && !budgetExhausted && settings.autoLoadOnScroll !== false) {
+                const queue1 = buildTier1Queue(snap);
+                if (queue1.length) {
+                    const deadline1 = performance.now() + 6;
+                    const snapA = globalThis.__stNsAnchor?.capture?.();
+                    globalThis.__stNsAnchor?.beginManual?.();
+                    for (const el of queue1) {
+                        if (performance.now() > deadline1) { budgetExhausted = true; break; }
+                        if (upgradeToTier1(el)) didWork = true;
+                    }
+                    globalThis.__stNsAnchor?.restore?.(snapA);
+                    globalThis.__stNsAnchor?.endManual?.();
+                }
+            }
+        } else if (settings.autoLoadOnScroll !== false) {
+            // 滚动中：只升级视口内（及下方紧邻）Tier 0 → Tier 1，不改变视野上方楼层高度，避免与手势/惯性滚动抢滚动位置
+            const queue1 = buildTier1Queue(snap, { visibleOnly: true });
+            const deadline1 = performance.now() + 8;
+            for (const el of queue1) {
+                if (performance.now() > deadline1) { budgetExhausted = true; break; }
+                if (upgradeToTier1(el)) didWork = true;
+            }
+        }
+
+        updateHud(snap);
+        if (didWork || budgetExhausted) {
+            scheduleFrame();
+        } else if (hasUpgradeWork()) {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = window.setTimeout(() => {
+                idleTimer = 0;
+                scheduleFrame();
+            }, 180);
+        }
+    };
+
+    const insertPlaceholderSorted = (el, floor) => {
+        const children = chatEl.children;
+        for (let i = 0; i < children.length; i++) {
+            const c = children[i];
+            const cid = floorIdOfNode(c);
+            if (Number.isFinite(cid) && cid > floor) {
+                chatEl.insertBefore(el, c);
+                return;
+            }
+        }
+        chatEl.appendChild(el);
+    };
+
+    // 找到第一个楼层 id > floor 的节点，作为整批 fragment 的插入参考点（没有则返回 null 追加到末尾）
+    const getInsertRefAfterFloor = (floor) => {
+        const children = chatEl.children;
+        for (let i = 0; i < children.length; i++) {
+            const cid = floorIdOfNode(children[i]);
+            if (Number.isFinite(cid) && cid > floor) return children[i];
+        }
+        return null;
+    };
+
+    const cancelChunkLoop = () => {
+        if (chunkRaf) {
+            cancelAnimationFrame(chunkRaf);
+            chunkRaf = 0;
+        }
+    };
+
+    const pavePlaceholders = (reason = '') => {
+        const token = ++paveToken;
+        cancelChunkLoop();
+        if (!stNsTieredEnabled()) {
+            teardownActive();
+            return;
+        }
+        if (isPreviewActive()) {
+            // 预览模式自带占位体系：卸载 tiered 状态，避免两套占位叠加出现重复楼层
+            teardownActive();
+            return;
+        }
+        if (!Array.isArray(chat) || chat.length === 0) {
+            teardownActive();
+            return;
+        }
+        // 估算单楼文本规模（抽样 6 楼，O(1) 成本）：判断是否属于 64MB 级“单楼超长”聊天
+        {
+            const len = chat.length;
+            let sum = 0;
+            let n = 0;
+            const step = Math.max(1, Math.floor(len / 6));
+            for (let i = 0; i < len && n < 6; i += step, n++) {
+                const t = chat[i] && chat[i].mes;
+                if (typeof t === 'string') sum += t.length;
+            }
+            heavyChat = n > 0 && (sum / n) > 20000;
+        }
+        const total = chat.length;
+        totalFloors = total;
+        active = true;
+        setTieredRootFlag(true);
+        // 真实楼层既可能是尾部尾楼，也可能是被 Tier 2 升级后的顶部/中间楼层：
+        // 占位必须覆盖所有“既非真实楼层、也非已有占位”的楼层，不能只看最小真实楼层之前的前缀
+        const realIdSet = new Set();
+        let minReal = total;
+        for (const el of getRealMes()) {
+            const n = Number(el.getAttribute('mesid'));
+            if (Number.isFinite(n) && n >= 0 && n < total) {
+                realIdSet.add(n);
+                if (n < minReal) minReal = n;
+            }
+        }
+        const existing = new Set();
+        chatEl.querySelectorAll(ST_NS_TIER_SEL).forEach((el) => {
+            const id = Number(el.dataset.stNsMesid);
+            if (!Number.isFinite(id) || id < 0 || id >= total || realIdSet.has(id) || existing.has(id)) {
+                el.remove();
+                return;
+            }
+            existing.add(id);
+        });
+        const missing = [];
+        for (let i = 0; i < total; i++) {
+            if (!existing.has(i) && !realIdSet.has(i)) missing.push(i);
+        }
+        if (missing.length === 0) {
+            updateHud();
+            scheduleFrame();
+            return;
+        }
+        let existingMax = -1;
+        existing.forEach((id) => { if (id > existingMax) existingMax = id; });
+        // 前缀快速路径：所有缺失楼都在最小真实楼层之下且位于已有占位之后（典型：仅尾楼是真 .mes）
+        const prefixFast = missing[missing.length - 1] < minReal && existingMax < missing[0];
+        const large = total > 5000;
+        let order = missing;
+        if (large) {
+            const { start: visFloor } = getVisibleFloorRange(0);
+            const center = Number.isFinite(visFloor) ? visFloor : minReal;
+            order = missing.slice().sort((a, b) => Math.abs(a - center) - Math.abs(b - center));
+        }
+        let cursor = 0;
+        const runChunk = () => {
+            chunkRaf = 0;
+            if (token !== paveToken) return;
+            if (!stNsTieredEnabled()) { teardownActive(); return; }
+            if (isPreviewActive()) { teardownActive(); return; }
+            if (isLoadingCritical()) {
+                // 铺设途中进入全量加载 / CHAT_CHANGED 同步：立即让路，剩余占位等同步结束由 settle 钩子续铺
+                deferredPaveReason = reason || 'deferred';
+                return;
+            }
+            const start = performance.now();
+            const snap = globalThis.__stNsAnchor?.capture?.();
+            globalThis.__stNsAnchor?.beginManual?.();
+            let inserted = 0;
+            // 每帧最多插入的占位数量：即使单次构建很快，也要限制单帧新增 DOM 数量，
+            // 否则一次插入数百个占位会让紧随其后的强制布局（scrollHeight）在低端设备上卡住整帧
+            const CHUNK_MAX_NODES = 160;
+            if (prefixFast) {
+                const frag = document.createDocumentFragment();
+                let lastFloorInChunk = -1;
+                // 每楼一次 querySelector 在 1600+ 楼聊天里是 O(n²)，改用预构建的真实楼层 id 集合
+                while (cursor < order.length && inserted < CHUNK_MAX_NODES && performance.now() - start < 8) {
+                    const floor = order[cursor++];
+                    if (realIdSet.has(floor)) continue;
+                    frag.appendChild(buildTier0Node(floor));
+                    lastFloorInChunk = floor;
+                    inserted++;
+                }
+                if (frag.childNodes.length) {
+                    chatEl.insertBefore(frag, getInsertRefAfterFloor(lastFloorInChunk));
+                }
+            } else {
+                while (cursor < order.length && inserted < CHUNK_MAX_NODES && performance.now() - start < 8) {
+                    const floor = order[cursor++];
+                    if (realIdSet.has(floor)) continue;
+                    insertPlaceholderSorted(buildTier0Node(floor), floor);
+                    inserted++;
+                }
+            }
+            // 铺设途中就把新占位纳入离屏虚拟化：否则铺设期间 1600+ 占位全量参与布局，每帧要几百 ms~数秒
+            try { globalThis.__stNsScanMesForHeight?.(); } catch { /* ignore */ }
+            globalThis.__stNsAnchor?.restore?.(snap);
+            if (cursor < order.length) {
+                chunkRaf = requestAnimationFrame(runChunk);
+            } else {
+                globalThis.__stNsAnchor?.endManual?.();
+                updateHud();
+                scheduleFrame();
+            }
+            return inserted;
+        };
+        chunkRaf = requestAnimationFrame(runChunk);
+    };
+
+    const teardownActive = () => {
+        active = false;
+        totalFloors = 0;
+        paveToken++;
+        cancelChunkLoop();
+        if (frameRaf) { cancelAnimationFrame(frameRaf); frameRaf = 0; }
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
+        if (hudRaf) { cancelAnimationFrame(hudRaf); hudRaf = 0; }
+        clearTieredPlaceholders();
+        setTieredRootFlag(false);
+        if (hudEl) hudEl.style.display = 'none';
+        lastHudText = '';
+    };
+
+    const onTieredScroll = () => {
+        if (!active) return;
+        if (globalThis.__stNsAnchor?.isSelfAdjusting?.()) return;
+        lastUserScrollAt = performance.now();
+        if (!hudRaf) {
+            hudRaf = requestAnimationFrame(() => {
+                hudRaf = 0;
+                updateHud();
+            });
+        }
+        scheduleFrame();
+    };
+    chatEl.addEventListener('scroll', onTieredScroll, { passive: true });
+
+    // supersede：外部（酒馆 showMoreMessages / 扩展 / 数据库撤销楼层）插入真 .mes 时移除同 mesid 占位
+    if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver((mutations) => {
+            if (!active) return;
+            let changed = false;
+            let removedReal = false;
+            for (const m of mutations) {
+                for (const node of m.addedNodes) {
+                    if (node.nodeType !== 1) continue;
+                    if (node.matches?.('.mes[mesid]')) {
+                        const id = node.getAttribute('mesid');
+                        const skel = chatEl.querySelector(`${ST_NS_TIER_SEL}[data-st-ns-mesid="${id}"]`);
+                        if (skel) {
+                            skel.remove();
+                            changed = true;
+                        }
+                        if (node.hasAttribute('data-st-ns-cv')) node.removeAttribute('data-st-ns-cv');
+                        if (!node.dataset.stNsFp) {
+                            const idx = Number(id);
+                            const m2 = Array.isArray(chat) && Number.isFinite(idx) ? chat[idx] : null;
+                            if (m2) node.dataset.stNsFp = floorHash(m2);
+                        }
+                    }
+                }
+                for (const node of m.removedNodes) {
+                    if (node.nodeType !== 1) continue;
+                    if (node.matches?.('.mes[mesid]')) removedReal = true;
+                }
+            }
+            if (removedReal && active && !isLoadingCritical() && Array.isArray(chat) && chat.length > 0) {
+                // 真 .mes 被移除（删楼 / 其它扩展裁剪）：校正占位，避免留下没有节点对应的空白楼层
+                resyncFromChatArray('mes_removed');
+            }
+            if (changed) {
+                updateHud();
+                scheduleFrame();
+            }
+        });
+        observer.observe(chatEl, { childList: true, subtree: false });
+    }
+
+    // 删楼/撤销楼层后同步 chat[] 与 DOM：只裁剪越界占位、原地刷新位移楼层文字、补齐缺失占位，
+    // 不再整批删除重建（旧实现删光 650+ 占位再分帧重铺，删楼后上滑会看到大片空白，并叠加长任务）。
+    let resyncTimer = 0;
+    let resyncReason = '';
+    const refreshPlaceholderFromChat = (el, id) => {
+        const m = Array.isArray(chat) ? chat[id] : null;
+        if (!m) return false;
+        const tier = el.dataset.stNsTier === '1' ? '1' : '0';
+        const name = String(m.name || (m.is_user ? 'You' : 'AI'));
+        const text = stNsStripPlainText(m.mes, tier === '1' ? ST_NS_TIER1_TEXT_MAX : ST_NS_TIER0_TEXT_MAX);
+        el.textContent = text ? `#${id} ${name}: ${text}` : `#${id} ${name}`;
+        el.dataset.stNsHash = floorHash(m);
+        return true;
+    };
+
+    // ST 的 updateViewMessageIds 假设所有 .mes 从首楼连续排到末尾；tiered 模式下顶部/中部可能也有升级后的真 .mes，
+    // 删楼后它会把不连续的 .mes 顺序重编号，导致 mesid 与 chat[] 错位。用创建时记录的内容指纹恢复正确 mesid。
+    const repairRealMesIds = () => {
+        const total = Array.isArray(chat) ? chat.length : 0;
+        const list = getRealMes();
+        if (!total || !list.length) return;
+        let bad = false;
+        for (const el of list) {
+            const id = Number(el.getAttribute('mesid'));
+            const fp = el.dataset.stNsFp || '';
+            if (!Number.isFinite(id) || id < 0 || id >= total || (fp && fp !== floorHash(chat[id]))) { bad = true; break; }
+        }
+        if (!bad) {
+            for (const el of list) {
+                if (el.dataset.stNsFp) continue;
+                const id = Number(el.getAttribute('mesid'));
+                if (Number.isFinite(id) && id >= 0 && id < total) el.dataset.stNsFp = floorHash(chat[id]);
+            }
+            return;
+        }
+        const map = new Map();
+        for (let i = 0; i < total; i++) {
+            const h = floorHash(chat[i]);
+            if (!h) continue;
+            let arr = map.get(h);
+            if (!arr) { arr = []; map.set(h, arr); }
+            arr.push(i);
+        }
+        const used = new Set();
+        for (const el of list) {
+            const fp = el.dataset.stNsFp || '';
+            const id = Number(el.getAttribute('mesid'));
+            if (!fp) {
+                if (Number.isFinite(id) && id >= 0 && id < total && !used.has(id)) {
+                    el.dataset.stNsFp = floorHash(chat[id]);
+                    used.add(id);
+                }
+                continue;
+            }
+            if (Number.isFinite(id) && id >= 0 && id < total && !used.has(id) && floorHash(chat[id]) === fp) {
+                used.add(id);
+                continue;
+            }
+            const cands = map.get(fp);
+            const nid = cands ? cands.find((x) => !used.has(x)) : undefined;
+            if (nid !== undefined) {
+                used.add(nid);
+                el.setAttribute('mesid', String(nid));
+                const disp = el.querySelector('.mesIDDisplay');
+                if (disp) disp.textContent = `#${nid}`;
+            } else if (Number.isFinite(id) && id >= 0 && id < total && !used.has(id)) {
+                // 内容被编辑导致指纹变化：保留当前位置并更新指纹
+                el.dataset.stNsFp = floorHash(chat[id]);
+                used.add(id);
+            }
+        }
+    };
+
+    const applyResync = (reason = 'resync') => {
+        if (!stNsTieredEnabled()) { teardownActive(); return; }
+        if (isPreviewActive()) { teardownActive(); return; }
+        if (!Array.isArray(chat) || chat.length === 0) { teardownActive(); return; }
+        if (isLoadingCritical()) {
+            deferredPaveReason = reason || 'resync';
+            return;
+        }
+        const total = chat.length;
+        totalFloors = total;
+        active = true;
+        setTieredRootFlag(true);
+        repairRealMesIds();
+        const realIdSet = new Set();
+        for (const el of getRealMes()) {
+            const n = Number(el.getAttribute('mesid'));
+            if (Number.isFinite(n) && n >= 0 && n < total) realIdSet.add(n);
+        }
+        const seen = new Set();
+        const stale = [];
+        chatEl.querySelectorAll(ST_NS_TIER_SEL).forEach((el) => {
+            const id = Number(el.dataset.stNsMesid);
+            if (!Number.isFinite(id) || id < 0 || id >= total || realIdSet.has(id) || seen.has(id)) {
+                el.remove();
+                return;
+            }
+            seen.add(id);
+            if (el.dataset.stNsHash !== floorHash(chat[id])) stale.push({ el, id });
+        });
+        if (stale.length) {
+            let idx = 0;
+            const runRefresh = () => {
+                if (!active || !stNsTieredEnabled()) return;
+                const start = performance.now();
+                while (idx < stale.length) {
+                    const item = stale[idx++];
+                    if (item.el.isConnected && Number(item.el.dataset.stNsMesid) === item.id) {
+                        refreshPlaceholderFromChat(item.el, item.id);
+                    }
+                    if (performance.now() - start > 8) break;
+                }
+                if (idx < stale.length) requestAnimationFrame(runRefresh);
+                else scheduleFrame();
+            };
+            requestAnimationFrame(runRefresh);
+        }
+        // 补齐缺失占位（pavePlaceholders 自身会跳过已有占位与真实楼层）
+        pavePlaceholders(reason);
+    };
+
+    const resyncFromChatArray = (reason = 'resync') => {
+        resyncReason = reason || resyncReason || 'resync';
+        if (resyncTimer) return;
+        resyncTimer = window.setTimeout(() => {
+            resyncTimer = 0;
+            const r = resyncReason;
+            resyncReason = '';
+            try { applyResync(r); } catch (err) { console.debug('[st-native-smooth] tiered resync apply error', err); }
+        }, 0);
+    };
+
+    const upgradeFloorNow = (floor) => {
+        const idx = Number(floor);
+        if (!Number.isFinite(idx)) return false;
+        const el = chatEl.querySelector(`${ST_NS_TIER_SEL}[data-st-ns-mesid="${idx}"]`);
+        if (!el) return false;
+        if (stNsSyncGateActive()) return false;
+        const snap = globalThis.__stNsAnchor?.capture?.();
+        globalThis.__stNsAnchor?.beginManual?.();
+        const ok = upgradeToTier2(el);
+        globalThis.__stNsAnchor?.restore?.(snap);
+        globalThis.__stNsAnchor?.endManual?.();
+        if (ok) {
+            scheduleMoreLoaded();
+            updateHud();
+        }
+        return ok;
+    };
+
+    const schedulePave = (reason = '') => {
+        if (isPreviewActive()) { teardownActive(); return; }
+        if (isLoadingCritical()) {
+            // 全量加载 / CHAT_CHANGED 同步期间只登记，不碰 DOM 与主线程
+            deferredPaveReason = reason || 'deferred';
+            return;
+        }
+        deferredPaveReason = '';
+        pavePlaceholders(reason);
+    };
+
+    const onChatChanged = () => {
+        lastUserScrollAt = performance.now();
+        if (!stNsTieredEnabled()) {
+            teardownActive();
+            return;
+        }
+        window.setTimeout(() => {
+            if (!stNsTieredEnabled()) return;
+            schedulePave('chat_changed');
+        }, 0);
+    };
+
+    const onMessageDeleted = () => {
+        if (!active) return;
+        resyncFromChatArray('message_deleted');
+    };
+    const onMessageUpdated = () => {
+        if (!active) return;
+        updateHud();
+        scheduleFrame();
+    };
+
+    eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
+    eventSource.on(event_types.MESSAGE_DELETED, onMessageDeleted);
+    eventSource.on(event_types.MESSAGE_EDITED, onMessageUpdated);
+    eventSource.on(event_types.MESSAGE_SWIPED, onMessageUpdated);
+    eventSource.on(event_types.MESSAGE_SENT, onMessageUpdated);
+    eventSource.on(event_types.MESSAGE_RECEIVED, onMessageUpdated);
+
+    globalThis.__stNsTieredSchedulePave = (reason = '') => {
+        try { schedulePave(reason); } catch (err) { console.debug('[st-native-smooth] tiered pave error', err); }
+    };
+    // 全量加载 / CHAT_CHANGED 同步结束后的统一恢复入口（由 stNsEmit finally、loadFullChatInBackground、安全重载调用）
+    globalThis.__stNsOnChatSyncSettled = () => {
+        try {
+            if (isLoadingCritical()) return;
+            if (deferredPaveReason) {
+                const reason = deferredPaveReason;
+                deferredPaveReason = '';
+                if (stNsTieredEnabled() && Array.isArray(chat) && chat.length > 0) pavePlaceholders(reason);
+            } else if (active) {
+                updateHud();
+                scheduleFrame();
+            }
+        } catch (err) {
+            console.debug('[st-native-smooth] tiered settle resume error', err);
+        }
+    };
+    globalThis.__stNsTieredResync = (reason = 'resync') => {
+        try { resyncFromChatArray(reason); } catch (err) { console.debug('[st-native-smooth] tiered resync error', err); }
+    };
+    globalThis.__stNsTieredUpgradeFloor = (floor) => {
+        try { return upgradeFloorNow(floor); } catch { return false; }
+    };
+    // 仅当楼层在视口附近时才升级为 Tier 2（供扩展事件回调使用，避免离屏占位被批量升级）
+    globalThis.__stNsTieredUpgradeFloorIfNear = (floor) => {
+        try {
+            const idx = Number(floor);
+            if (!Number.isFinite(idx) || !active || isLoadingCritical() || stNsSyncGateActive()) return false;
+            if (idx < 0 || idx >= totalFloors) return false;
+            const range = getVisibleFloorRange(2);
+            if (idx < range.start || idx > range.end) return false;
+            return upgradeFloorNow(idx);
+        } catch { return false; }
+    };
+    globalThis.__stNsTieredRefreshFloor = (floor) => {
+        try {
+            const idx = Number(floor);
+            if (!Number.isFinite(idx)) return false;
+            const el = chatEl.querySelector(`${ST_NS_TIER_SEL}[data-st-ns-mesid="${idx}"]`);
+            if (!el) return false;
+            return refreshPlaceholderFromChat(el, idx);
+        } catch { return false; }
+    };
+    globalThis.__stNsTieredTeardown = () => {
+        try { teardownActive(); } catch { /* ignore */ }
+    };
+    globalThis.__stNsTieredIsActive = () => active;
+    globalThis.__stNsTieredDebug = () => ({
+        active,
+        totalFloors,
+        real: getRealMes().length,
+        skel: getTieredPlaceholders().length,
+        idleFor: Math.round(performance.now() - lastUserScrollAt),
+        idleTimer: Boolean(idleTimer),
+        frameRaf: Boolean(frameRaf),
+        scrolling: isScrollingNow(),
+        pause: shouldPauseTier2(),
+        hasWork: hasUpgradeWork(),
+        range: getVisibleFloorRange(1),
+        budget: Number(settings.smartTruncationCount) || 25,
+        previewActive: isPreviewActive(),
+    });
+    globalThis.__stNsTieredJumpToFloor = (floor) => {
+        try { jumpToFloor(Number(floor)); } catch { /* ignore */ }
+    };
+
+    if (chatEl.querySelector(':scope > .mes:not([data-st-ns-chat-preview="1"])')) {
+        if (stNsTieredEnabled()) {
+            window.setTimeout(() => { if (stNsTieredEnabled()) schedulePave('init_existing'); }, 0);
+        }
+    }
+
+    return () => {
+        paveToken++;
+        cancelChunkLoop();
+        if (frameRaf) cancelAnimationFrame(frameRaf);
+        if (idleTimer) clearTimeout(idleTimer);
+        if (moreLoadedTimer) clearTimeout(moreLoadedTimer);
+        if (hudRaf) cancelAnimationFrame(hudRaf);
+        chatEl.removeEventListener('scroll', onTieredScroll);
+        if (observer) observer.disconnect();
+        try { eventSource.removeListener(event_types.CHAT_CHANGED, onChatChanged); } catch { /* ignore */ }
+        try { eventSource.removeListener(event_types.MESSAGE_DELETED, onMessageDeleted); } catch { /* ignore */ }
+        try { eventSource.removeListener(event_types.MESSAGE_EDITED, onMessageUpdated); } catch { /* ignore */ }
+        try { eventSource.removeListener(event_types.MESSAGE_SWIPED, onMessageUpdated); } catch { /* ignore */ }
+        try { eventSource.removeListener(event_types.MESSAGE_SENT, onMessageUpdated); } catch { /* ignore */ }
+        try { eventSource.removeListener(event_types.MESSAGE_RECEIVED, onMessageUpdated); } catch { /* ignore */ }
+        teardownActive();
+        if (hudEl) { hudEl.remove(); hudEl = null; }
+        delete globalThis.__stNsTieredSchedulePave;
+        delete globalThis.__stNsTieredResync;
+        delete globalThis.__stNsTieredUpgradeFloor;
+        delete globalThis.__stNsTieredTeardown;
+        delete globalThis.__stNsTieredIsActive;
+        delete globalThis.__stNsTieredDebug;
+        delete globalThis.__stNsTieredJumpToFloor;
     };
 }
 
@@ -2910,7 +5384,7 @@ async function idbDeleteTail(key) {
 
 function getTailCacheKey(avatarUrl, fileName) {
     const cleanFile = String(fileName || '').replace(/\.jsonl$/i, '');
-    return `${USER_SCOPE_ID}::${avatarUrl || ''}::${cleanFile}`;
+    return `${USER_SCOPE_ID}::${avatarUrl || ''}::${cleanFile}::${ST_NS_CACHE_SCHEMA}-${ST_NS_PLUGIN_BUILD}`;
 }
 
 // === CDN 本地持久化缓存（拦截 fetch 与动态 script/link，命中后直接本地返回） ===
@@ -3019,6 +5493,7 @@ async function idbClearCdnCache() {
 }
 
 async function prewarmCdnMemCache() {
+    if (!settings.enabled) return;
     try {
         const db = await openTailCacheDb();
         await new Promise((resolve) => {
@@ -3330,16 +5805,17 @@ function getJsonWorker() {
                 const res = await fetch(url, fetchInit);
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 const chatRev = res.headers.get('X-ST-NS-Chat-Rev') || '';
+                const chatBase = res.headers.get('X-ST-NS-Chat-Base') || '';
                 const data = await res.json();
                 if (!Array.isArray(data) || data.length === 0) {
-                    self.postMessage({ reqId, type: 'done', empty: true, chatRev });
+                    self.postMessage({ reqId, type: 'done', empty: true, chatRev, chatBase });
                     return;
                 }
                 const header = data[0];
                 const total = data.length - 1;
                 if (mode === 'tail') {
                     const tail = data.slice(1).slice(-(tailCount || 6));
-                    self.postMessage({ reqId, type: 'tail', header, tail, totalCount: total, chatRev });
+                    self.postMessage({ reqId, type: 'tail', header, tail, totalCount: total, chatRev, chatBase });
                     return;
                 }
                 // 全量模式：分片回传，每片短暂让出主线程渲染帧，防止连续 structuredClone 掉帧
@@ -3354,7 +5830,7 @@ function getJsonWorker() {
                     return arr;
                 };
                 if (total <= CHUNK) {
-                    self.postMessage({ reqId, type: 'chunk', header, messages: normalizeSlice(data.slice(1)), isLast: true, chatRev });
+                    self.postMessage({ reqId, type: 'chunk', header, messages: normalizeSlice(data.slice(1)), isLast: true, chatRev, chatBase });
                     return;
                 }
                 for (let i = 1; i < data.length; i += CHUNK) {
@@ -3367,6 +5843,7 @@ function getJsonWorker() {
                         messages: slice,
                         isLast,
                         chatRev: i === 1 ? chatRev : '',
+                        chatBase: i === 1 ? chatBase : '',
                     });
                     if (!isLast) {
                         await new Promise((r) => setTimeout(r, 8));
@@ -3398,12 +5875,16 @@ function getJsonWorker() {
                 if (emptyArr && msg.chatRev) {
                     Object.defineProperty(emptyArr, '__stNsChatRev', { value: msg.chatRev, enumerable: false });
                 }
+                if (emptyArr && msg.chatBase) {
+                    Object.defineProperty(emptyArr, '__stNsChatBase', { value: msg.chatBase, enumerable: false });
+                }
                 cb.resolve(emptyArr);
             } else if (msg.type === 'tail') {
                 jsonWorkerCallbacks.delete(msg.reqId);
-                cb.resolve({ header: msg.header, tail: msg.tail, totalCount: msg.totalCount, chatRev: msg.chatRev || '' });
+                cb.resolve({ header: msg.header, tail: msg.tail, totalCount: msg.totalCount, chatRev: msg.chatRev || '', chatBase: msg.chatBase || '' });
             } else if (msg.type === 'chunk') {
                 if (msg.chatRev && !cb.chatRev) cb.chatRev = msg.chatRev;
+                if (msg.chatBase && !cb.chatBase) cb.chatBase = msg.chatBase;
                 if (msg.header && !cb.header) cb.header = msg.header;
                 if (Array.isArray(msg.messages)) {
                     for (let i = 0; i < msg.messages.length; i++) {
@@ -3415,6 +5896,9 @@ function getJsonWorker() {
                     const resultArr = cb.header ? [cb.header, ...cb.messages] : cb.messages;
                     if (cb.chatRev) {
                         Object.defineProperty(resultArr, '__stNsChatRev', { value: cb.chatRev, enumerable: false });
+                    }
+                    if (cb.chatBase) {
+                        Object.defineProperty(resultArr, '__stNsChatBase', { value: cb.chatBase, enumerable: false });
                     }
                     cb.resolve(resultArr);
                 }
@@ -3465,6 +5949,8 @@ function fetchChatViaWorker(urlStr, init, mode = 'full', tailCount = TAIL_CACHE_
             mode,
             header: null,
             messages: [],
+            chatRev: '',
+            chatBase: '',
             resolve,
             reject,
         });
@@ -3533,6 +6019,146 @@ function setTailSyncStatus(state, text) {
     }
 }
 
+function stNsStoreTailCache(key, header, tailMsgs, totalCount, baseHash) {
+    if (!key || !header || !Array.isArray(tailMsgs) || tailMsgs.length === 0) return null;
+    // 把内容哈希一并写进尾楼缓存：页面启动时酒馆可能在扩展激活前就已原生加载完聊天（/api/chats/get 未经过包装器），
+    // 此时可从本地尾楼缓存直接恢复 base，避免后续保存缺少 X-ST-NS-Chat-Base 被服务端 409(stale_base/base_missing) 拒绝
+    const resolvedBase = String(baseHash || stNsGetChatBase(key) || tailMemCache.get(key)?.baseHash || '');
+    const entry = {
+        header,
+        tail: tailMsgs.slice(-TAIL_CACHE_COUNT),
+        totalCount: Number(totalCount) || 0,
+        updatedAt: Date.now(),
+    };
+    if (resolvedBase) entry.baseHash = resolvedBase;
+    try { tailMemCache.set(key, entry); } catch { /* ignore */ }
+    try { saveLastTailLocal(key, entry); } catch { /* ignore */ }
+    try { idbSetTail(key, entry); } catch { /* ignore */ }
+    return entry;
+}
+
+// ===================== 删楼未落盘日志 =====================
+// 酒馆 deleteMessage 只调用 saveChatDebounced()（1000ms 防抖），刷新/关闭页面时不会 flush 未触发的定时器；
+// 即便扩展在 MESSAGE_DELETED 时立即保存，超大聊天上传耗时数秒期间用户立刻刷新仍可能打断请求。
+// 这里在删楼瞬间把“删后状态 + 被删楼层指纹”同步写入 localStorage，下次打开该聊天并拿到服务端完整记录后，
+// 若发现磁盘仍是删前记录（长度 = 删后长度 + 1 且指纹完全吻合），自动重新应用这次删除并立即保存。
+const STNS_DEL_JOURNAL_KEY = 'stns_del_journal_v1';
+const STNS_DEL_JOURNAL_TTL = 10 * 60 * 1000;
+// 删楼日志专用楼层指纹（不含 swipe_id：同一楼层在不同加载路径下 swipe_id 可能为 0/undefined，会导致误判不匹配）
+function stNsJournalFp(msg) {
+    if (!msg) return '';
+    const txt = typeof msg.mes === 'string' ? msg.mes : '';
+    return `${msg.send_date || ''}|${msg.is_user ? 1 : 0}|${txt.length}|${txt.slice(0, 64)}|${txt.slice(-64)}`;
+}
+function stNsWriteDeleteJournal(j) {
+    try { localStorage.setItem(STNS_DEL_JOURNAL_KEY, JSON.stringify(j)); } catch { /* ignore */ }
+}
+function stNsReadDeleteJournal() {
+    try {
+        const raw = localStorage.getItem(STNS_DEL_JOURNAL_KEY);
+        if (!raw) return null;
+        const j = JSON.parse(raw);
+        if (!j || typeof j !== 'object' || !j.key) return null;
+        if (Date.now() - (Number(j.ts) || 0) > STNS_DEL_JOURNAL_TTL) {
+            localStorage.removeItem(STNS_DEL_JOURNAL_KEY);
+            return null;
+        }
+        return j;
+    } catch { return null; }
+}
+function stNsClearDeleteJournal(tailKey) {
+    try {
+        const j = stNsReadDeleteJournal();
+        if (!j || !tailKey || j.key === tailKey) localStorage.removeItem(STNS_DEL_JOURNAL_KEY);
+    } catch { /* ignore */ }
+}
+// 已加载楼层数映射：base_missing 自愈重试前用来判断磁盘是否仍与本页加载时一致（未被其他端改动）
+function stNsLoadedLenMap() {
+    return globalThis.__stNsChatLoadedLenMap instanceof Map
+        ? globalThis.__stNsChatLoadedLenMap
+        : (globalThis.__stNsChatLoadedLenMap = new Map());
+}
+function stNsSetChatLoadedLen(key, len) {
+    if (!key || !Number.isFinite(Number(len))) return;
+    stNsLoadedLenMap().set(key, Number(len));
+}
+function stNsGetChatLoadedLen(key) {
+    const v = key ? stNsLoadedLenMap().get(key) : undefined;
+    return Number.isFinite(v) ? v : -1;
+}
+
+// 尝试对当前已加载完成的聊天补做“上次被刷新打断的删楼”
+function stNsTryApplyDeleteJournal(tailKey, avatar, file) {
+    const j = stNsReadDeleteJournal();
+    if (!j || j.key !== tailKey) return false;
+    try {
+        if (pendingFullLoad || globalThis.__stNsPreviewActive) return false;
+        if (typeof selected_group !== 'undefined' && selected_group) return false;
+        if (typeof this_chid === 'undefined' || !characters?.[this_chid]) return false;
+        const ch = characters[this_chid];
+        if (ch.avatar !== avatar || ch.chat !== file) return false;
+        if (!Array.isArray(chat) || chat.length < j.postLen) return false;
+        if (chat.length === j.postLen) {
+            // 磁盘已是删后状态：删楼已成功落盘，清掉日志
+            stNsClearDeleteJournal(tailKey);
+            return false;
+        }
+        if (chat.length !== j.postLen + 1) return false; // 仍在加载残片，或聊天内容已变化
+        if (!(j.deletedIdx >= 0 && j.deletedIdx <= j.postLen) || stNsJournalFp(chat[j.deletedIdx]) !== j.deletedFp) return false;
+        if (j.postLen > 0) {
+            // 删后最后一楼：删的是尾楼时在 postLen-1，删的是中间楼层时原最后一楼仍在 postLen 处
+            const expectedLastIdx = j.deletedIdx < j.postLen ? j.postLen : j.postLen - 1;
+            if (stNsJournalFp(chat[expectedLastIdx]) !== j.lastPostFp) return false;
+        }
+        if (j.prevFp && j.deletedIdx > 0 && stNsJournalFp(chat[j.deletedIdx - 1]) !== j.prevFp) return false;
+        // 命中：服务器仍是删前记录（删楼保存被刷新/关闭打断）→ 重新应用删除并立即保存
+        chat.splice(j.deletedIdx, 1);
+        try {
+            const chatEl = document.getElementById('chat');
+            if (chatEl) {
+                const mesEl = chatEl.querySelector(`:scope > .mes[mesid="${j.deletedIdx}"]`);
+                if (mesEl) mesEl.remove();
+                chatEl.querySelectorAll(':scope > .mes').forEach((el) => {
+                    const id = Number(el.getAttribute('mesid'));
+                    if (Number.isFinite(id) && id > j.deletedIdx) {
+                        const nid = id - 1;
+                        el.setAttribute('mesid', String(nid));
+                        if (el.dataset) el.dataset.mesid = String(nid);
+                        const idDisplay = el.querySelector('.mesIDDisplay');
+                        if (idDisplay) idDisplay.textContent = `#${nid}`;
+                    }
+                });
+            }
+        } catch { /* ignore */ }
+        const cKey = `char:${String(avatar)}:${String(file)}`;
+        const baseNow = stNsGetChatBase(cKey);
+        stNsStoreTailCache(tailKey, {
+            chat_metadata: { ...(chat_metadata || {}) },
+            user_name: 'unused',
+            character_name: 'unused',
+        }, chat.slice(-TAIL_CACHE_COUNT), chat.length, baseNow);
+        stNsSetChatLoadedLen(cKey, chat.length);
+        globalThis.__stNsTailDeleteUntil = Math.max(globalThis.__stNsTailDeleteUntil || 0, Date.now() + 30000);
+        setTimeout(() => {
+            try {
+                const saveFn = globalThis.SillyTavern?.getContext?.()?.saveChat;
+                if (typeof saveFn === 'function') saveFn();
+            } catch { /* ignore */ }
+        }, 60);
+        try { globalThis.toastr?.info?.('已恢复刚才的删楼操作', '酒馆伴侣', { timeOut: 2600, preventDuplicates: true }); } catch { /* ignore */ }
+        return true;
+    } catch { return false; }
+}
+function stNsScheduleApplyDeleteJournal(tailKey, avatar, file, tries = 24) {
+    try {
+        const j = stNsReadDeleteJournal();
+        if (!j || j.key !== tailKey) return;
+        if (stNsTryApplyDeleteJournal(tailKey, avatar, file)) return;
+        if (tries <= 0) return;
+        setTimeout(() => stNsScheduleApplyDeleteJournal(tailKey, avatar, file, tries - 1), 150);
+    } catch { /* ignore */ }
+}
+
 function saveCurrentChatTailDebounced() {
     if (pendingFullLoad) return;
     if (!settings.enabled || !settings.tailCacheInstantLoad) return;
@@ -3547,12 +6173,7 @@ function saveCurrentChatTailDebounced() {
         character_name: 'unused',
     };
     const key = getTailCacheKey(avatar, file);
-    idbSetTail(key, {
-        header,
-        tail: chat.slice(-TAIL_CACHE_COUNT),
-        totalCount: chat.length,
-        updatedAt: Date.now(),
-    });
+    stNsStoreTailCache(key, header, chat.slice(-TAIL_CACHE_COUNT), chat.length, stNsGetChatBase(`char:${avatar}:${file}`));
 }
 
 function installTailCacheInstantLoad() {
@@ -3560,6 +6181,7 @@ function installTailCacheInstantLoad() {
     globalThis.__stNsTailFetchInstalled = true;
 
     const origFetch = globalThis.fetch.bind(globalThis);
+    globalThis.__stNsOrigFetch = origFetch;
     let activeChatGetInFlight = 0;
     let tailOnlyCorruptedKey = '';
     globalThis.__stNsIsChatLoading = () => Boolean(
@@ -3613,14 +6235,19 @@ function installTailCacheInstantLoad() {
             // 安全重载走的是 origFetch，绕过了全局 fetch 拦截器，这里必须手动同步乐观锁版本号，
             // 否则重载后页面聊天数组已是最新磁盘内容，但版本号仍是旧的，下一次保存必被后端 409 拦截。
             const reloadedRev = res.headers.get('X-ST-NS-Chat-Rev') || '';
-            if (reloadedRev) {
+            const reloadedBase = res.headers.get('X-ST-NS-Chat-Base') || '';
+            if (reloadedRev || reloadedBase) {
                 const revMap = globalThis.__stNsChatRevMap instanceof Map
                     ? globalThis.__stNsChatRevMap
                     : (globalThis.__stNsChatRevMap = new Map());
                 if (isGroup) {
-                    revMap.set(`groupFile:${String(curFile).replace(/\.jsonl$/i, '')}`, reloadedRev);
+                    const gKey = `groupFile:${String(curFile).replace(/\.jsonl$/i, '')}`;
+                    if (reloadedRev) revMap.set(gKey, reloadedRev);
+                    if (reloadedBase) stNsSetChatBase(gKey, reloadedBase);
                 } else if (ch?.avatar) {
-                    revMap.set(`char:${String(ch.avatar)}:${String(curFile)}`, reloadedRev);
+                    const cKey = `char:${String(ch.avatar)}:${String(curFile)}`;
+                    if (reloadedRev) revMap.set(cKey, reloadedRev);
+                    if (reloadedBase) stNsSetChatBase(cKey, reloadedBase);
                 }
             }
             fullData = await res.json();
@@ -3648,23 +6275,29 @@ function installTailCacheInstantLoad() {
 
         if (!isGroup && ch?.avatar) {
             const tKey = getTailCacheKey(ch.avatar, curFile);
+            const cKey = `char:${String(ch.avatar)}:${String(curFile)}`;
+            stNsSetChatLoadedLen(cKey, fullMessages.length);
             if (tailOnlyCorruptedKey === tKey) tailOnlyCorruptedKey = '';
             if (fullHeader && fullMessages.length > 0) {
+                const baseNow = stNsGetChatBase(cKey);
                 idbSetTail(tKey, {
                     header: fullHeader,
                     tail: fullMessages.slice(-TAIL_CACHE_COUNT),
                     totalCount: fullMessages.length,
+                    ...(baseNow ? { baseHash: baseNow } : {}),
                     updatedAt: Date.now(),
                 }).catch(() => {});
             }
         }
 
         if (chatEl) {
+            try { globalThis.__stNsPreviewEnd?.(); } catch { /* ignore */ }
             chatEl.innerHTML = '';
             applySmartTruncation();
             await printMessages();
             // 重绘后补发 CHAT_LOADED，让前端助手重新挂载 ```html 楼层为 iframe
             emitChatLoadedAfterRerender();
+            try { globalThis.__stNsTieredSchedulePave?.('reload'); } catch { /* ignore */ }
         }
 
         // 恢复用户输入草稿
@@ -3689,13 +6322,22 @@ function installTailCacheInstantLoad() {
 
         // 仅通知视图层（数据库/前端助手/正则）同步最新楼层，绝不伪造 MESSAGE_RECEIVED；超时 1.5s 放行状态机防止慢扩展拖死重载
         try {
+            globalThis.__stNsChatSyncing = true;
+            globalThis.__stNsChatSyncStartedAt = performance.now();
             const emitPromise = Promise.resolve(eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId()))
-                .catch((err) => console.warn('[st-native-smooth] 安全重载同步 CHAT_CHANGED 异常:', err));
+                .catch((err) => console.warn('[st-native-smooth] 安全重载同步 CHAT_CHANGED 异常:', err))
+                .finally(() => {
+                    globalThis.__stNsChatSyncing = false;
+                    try { globalThis.__stNsOnChatSyncSettled?.(); } catch { /* ignore */ }
+                });
             await Promise.race([
                 emitPromise,
                 new Promise((r) => setTimeout(r, 1500)),
             ]);
         } catch { /* ignore */ }
+        if (!isGroup && ch?.avatar) {
+            try { stNsScheduleApplyDeleteJournal(getTailCacheKey(ch.avatar, curFile), ch.avatar, curFile); } catch { /* ignore */ }
+        }
         return true;
     };
 
@@ -3715,20 +6357,25 @@ function installTailCacheInstantLoad() {
             }
 
             let loadedRev = '';
+            let loadedBase = '';
             if (!fullData) {
                 const res = await origFetch(input, init);
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 loadedRev = res.headers.get('X-ST-NS-Chat-Rev') || '';
+                loadedBase = res.headers.get('X-ST-NS-Chat-Base') || '';
                 fullData = await res.json();
             } else {
                 loadedRev = String(fullData.__stNsChatRev || '');
+                loadedBase = String(fullData.__stNsChatBase || '');
             }
 
-            if (loadedRev && loadInfo?.avatar && loadInfo?.file) {
+            if ((loadedRev || loadedBase) && loadInfo?.avatar && loadInfo?.file) {
+                const cKey = `char:${String(loadInfo.avatar)}:${String(loadInfo.file)}`;
                 const mapRef = globalThis.__stNsChatRevMap;
-                if (mapRef instanceof Map) {
-                    mapRef.set(`char:${String(loadInfo.avatar)}:${String(loadInfo.file)}`, loadedRev);
+                if (loadedRev && mapRef instanceof Map) {
+                    mapRef.set(cKey, loadedRev);
                 }
+                if (loadedBase) stNsSetChatBase(cKey, loadedBase);
             }
 
             if (Array.isArray(fullData) && fullData.length > 0) {
@@ -3736,12 +6383,9 @@ function installTailCacheInstantLoad() {
                 const fullMessages = fullData.slice(1);
 
                 const saveTailIdle = () => {
-                    idbSetTail(loadInfo.key, {
-                        header: fullHeader,
-                        tail: fullMessages.slice(-TAIL_CACHE_COUNT),
-                        totalCount: fullMessages.length,
-                        updatedAt: Date.now(),
-                    });
+                    // 同时更新内存 / localStorage / IndexedDB：刷新后尾楼秒开优先读 localStorage，
+                    // 若只写 IndexedDB，删楼后刷新会先看到旧尾楼（已删消息仍在）直到后台全量加载完成
+                    stNsStoreTailCache(loadInfo.key, fullHeader, fullMessages.slice(-TAIL_CACHE_COUNT), fullMessages.length, loadedBase);
                 };
 
                 const isStillTargetChat = () => pendingFullLoad?.token === loadInfo.token
@@ -3754,9 +6398,12 @@ function installTailCacheInstantLoad() {
                     setTailSyncStatus('syncing', '🔄 正在同步数据库与插件状态...');
                     await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
                     if (!isStillTargetChat()) return;
+                    // 全量到达：刷新定位钉（预览/全量重绘/占位铺设期间始终贴底）
+                    try { globalThis.__stNsTailPinStart?.('full_loaded'); } catch { /* ignore */ }
                     if (!globalThis.__stNsUserBootScrolled) {
                         const cEl = document.getElementById('chat');
                         if (cEl) cEl.scrollTop = cEl.scrollHeight;
+                        try { globalThis.__stNsTailPinSnapNow?.(); } catch { /* ignore */ }
                     }
 
                     for (const k of Object.keys(chat_metadata)) delete chat_metadata[k];
@@ -3767,6 +6414,7 @@ function installTailCacheInstantLoad() {
                     for (let i = 0; i < fullMessages.length; i++) {
                         chat.push(fullMessages[i]);
                     }
+                    try { stNsSetChatLoadedLen(`char:${String(loadInfo.avatar)}:${String(loadInfo.file)}`, fullMessages.length); } catch { /* ignore */ }
 
                     // 仅当缓存尾楼与服务器最新一条不一致时才重绘尾楼；一致时原地校准 mesid，避免闪烁或重载 iframe
                     loadInfo.domReplaced = true;
@@ -3778,6 +6426,7 @@ function installTailCacheInstantLoad() {
                     globalThis.__stNsTailReprint = tailChanged;
 
                     if (chatEl) {
+                        try { globalThis.__stNsPreviewEnd?.(); } catch { /* ignore */ }
                         chatEl.querySelectorAll(':scope > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
                         const renderedMes = Array.from(chatEl.querySelectorAll(':scope > .mes:not([data-st-ns-chat-preview="1"]):not(.st-ns-attach-mes)'));
                         const count = renderedMes.length;
@@ -3817,13 +6466,19 @@ function installTailCacheInstantLoad() {
                                     chatEl.insertBefore(btn, chatEl.firstChild);
                                 }
                             }
+                            try { globalThis.__stNsTailPinSnapNow?.(); } catch { /* ignore */ }
+                            try { globalThis.__stNsTieredSchedulePave?.('full_loaded_calibrated'); } catch { /* ignore */ }
                         } else {
                             chatEl.innerHTML = '';
                             applySmartTruncation();
                             await printMessages();
+                            // 酒馆 auto_scroll_chat_to_bottom 关闭时 printMessages 不会滚动，重绘后 scrollTop=0：
+                            // 立即贴回尾楼底部，后续占位铺设/预取都以 atBottom 锚点继续保持在尾楼
+                            try { globalThis.__stNsTailPinSnapNow?.(); } catch { /* ignore */ }
                             // 重绘后补发 CHAT_LOADED，让前端助手重新挂载 ```html 楼层为 iframe
                             emitChatLoadedAfterRerender();
                             saveTailIdle();
+                            try { globalThis.__stNsTieredSchedulePave?.('full_loaded_reprint'); } catch { /* ignore */ }
                         }
                     }
 
@@ -3833,9 +6488,15 @@ function installTailCacheInstantLoad() {
                     // 1) 800ms 后解锁发送锁，避免被慢网络监听器长期锁死；
                     // 2) 若 CHAT_CHANGED 仍在执行，保持“插件视图同步中”提示直至真正完成（上限 15s），避免“假就绪”期间主线程仍在跑导致按钮无响应
                     let emitSettled = false;
+                    globalThis.__stNsChatSyncing = true;
+                    globalThis.__stNsChatSyncStartedAt = performance.now();
                     const emitPromise = Promise.resolve(eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId()))
                         .catch((err) => console.warn('[st-native-smooth] 同步 CHAT_CHANGED 异常:', err))
-                        .finally(() => { emitSettled = true; });
+                        .finally(() => {
+                            emitSettled = true;
+                            globalThis.__stNsChatSyncing = false;
+                            try { globalThis.__stNsOnChatSyncSettled?.(); } catch { /* ignore */ }
+                        });
                     await Promise.race([
                         emitPromise,
                         new Promise((r) => setTimeout(r, 3500)),
@@ -3843,7 +6504,10 @@ function installTailCacheInstantLoad() {
 
                     if (pendingFullLoad?.token === loadInfo.token) {
                         pendingFullLoad = null;
+                        globalThis.__stNsChatSettled = true;
                         try { globalThis.__stNsSyncStreamResume?.(); } catch { /* ignore */ }
+                        try { globalThis.__stNsOnChatSyncSettled?.(); } catch { /* ignore */ }
+                        try { stNsScheduleApplyDeleteJournal(loadInfo.key, loadInfo.avatar, loadInfo.file); } catch { /* ignore */ }
                         if (emitSettled) {
                             setTailSyncStatus('ready', `✅ 完整记录与数据库已就绪（共 ${fullMessages.length} 楼）`);
                         } else {
@@ -3880,6 +6544,7 @@ function installTailCacheInstantLoad() {
             } else if (pendingFullLoad?.token === loadInfo.token) {
                 // 后台拉取结果不是有效全量数组（如接口异常返回 {} / 空数组）：若已知原聊天多于尾楼，必须保持保存锁，
                 // 绝不能让页面停留在"只有尾楼"的状态还能把残片写回磁盘
+                try { globalThis.__stNsPreviewEnd?.(); } catch { /* ignore */ }
                 if (typeof loadInfo.cachedTotal === 'number' && loadInfo.cachedTotal > TAIL_CACHE_COUNT) {
                     tailOnlyCorruptedKey = loadInfo.key;
                     pendingFullLoad = null;
@@ -3891,6 +6556,7 @@ function installTailCacheInstantLoad() {
             }
         } catch (err) {
             console.warn('[st-native-smooth] 后台加载完整聊天失败:', err);
+            try { globalThis.__stNsPreviewEnd?.(); } catch { /* ignore */ }
             if (pendingFullLoad?.token === loadInfo.token) {
                 if (typeof loadInfo.cachedTotal === 'number' && loadInfo.cachedTotal > TAIL_CACHE_COUNT) {
                     tailOnlyCorruptedKey = loadInfo.key;
@@ -3903,6 +6569,7 @@ function installTailCacheInstantLoad() {
             if (pendingFullLoad?.token === loadInfo.token) {
                 pendingFullLoad = null;
                 setTailSyncStatus('hidden', '');
+                try { globalThis.__stNsOnChatSyncSettled?.(); } catch { /* ignore */ }
                 try { globalThis.__stNsOnChatLoadingDone?.(); } catch { /* ignore */ }
             }
         }
@@ -3917,6 +6584,53 @@ function installTailCacheInstantLoad() {
     const getChatRev = (revKey) => (revKey ? (chatRevMap.get(revKey) || '') : '');
     let lastConflictToastAt = 0;
 
+    // === 聊天切换健壮性（v0.7.1）===
+    // 酒馆原生 openCharacterChat 会先等待 isChatSaving 变 false（最长 5 秒），超时直接抛错放弃切换；
+    // 45~64MB 大聊天在手机上保存经常超过 5 秒，且切换后 createOrEditCharacter 的 /api/characters/edit 也很慢，
+    // 旧请求返回时会把 characters[chid].chat 覆盖回旧聊天，导致“切到 43M 聊天却一直留在 60M 聊天”。
+    // 扩展层做三件事：
+    // 1) 跟踪保存/角色编辑请求在途状态，点击聊天列表时先等保存完成再切换；
+    // 2) 拦截 /api/characters/edit，把 FormData 中的 chat 字段改写为当前内存中的最新聊天文件；
+    // 3) 拦截 /api/characters/get 响应，把返回的 chat 字段校准为当前最新聊天文件，防止旧请求回写翻车。
+    let chatSaveInFlight = 0;
+    let lastChatSaveDoneAt = 0;
+    let charEditInFlight = 0;
+    let switchClickBusy = false;
+    let switchQueuedTarget = '';
+    const getCurrentCharForChatGuard = () => {
+        try {
+            if (typeof selected_group !== 'undefined' && selected_group) return null;
+            if (typeof this_chid === 'undefined' || !characters?.[this_chid]) return null;
+            const ch = characters[this_chid];
+            if (!ch.avatar || !ch.chat) return null;
+            return ch;
+        } catch { return null; }
+    };
+    const waitForChatSaveIdle = async (maxMs = 120000) => {
+        const start = Date.now();
+        while (chatSaveInFlight > 0 || Date.now() - lastChatSaveDoneAt < 160) {
+            if (Date.now() - start > maxMs) break;
+            await new Promise((r) => setTimeout(r, 80));
+        }
+    };
+    globalThis.__stNsChatSaveInFlight = () => chatSaveInFlight;
+
+    // 保存成功但响应没有回传 X-ST-NS-Chat-Base 时（典型：被其它插件的 /fast/chats-save 代理接管后返回合成响应），
+    // 异步向轻量 chat-tail 接口取回磁盘最新内容哈希，避免本页 base 过期导致下一次保存被 409(stale_base) 拒绝
+    const stNsRefreshChatBaseFromServer = (revKey, body) => {
+        try {
+            if (!revKey || !body?.avatar_url || !body?.file_name) return;
+            origFetch('/api/plugins/st-native-smooth-server/chat-tail', {
+                method: 'POST',
+                headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                body: JSON.stringify({ avatar_url: String(body.avatar_url), file_name: String(body.file_name), count: 1 }),
+            }).then((r) => {
+                const b = r.headers.get('X-ST-NS-Chat-Base') || '';
+                if (r.ok && b) stNsSetChatBase(revKey, b);
+            }).catch(() => {});
+        } catch { /* ignore */ }
+    };
+
     globalThis.fetch = async function (input, init) {
         const method = (init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
         if (method !== 'POST') {
@@ -3924,10 +6638,63 @@ function installTailCacheInstantLoad() {
         }
         const urlStr = typeof input === 'string' ? input : (input?.url || '');
         const urlPath = urlStr.split('?')[0];
-        const isChatSaveEndpoint = urlPath.endsWith('/api/chats/save') || urlPath.endsWith('/api/chats/group/save');
+        const isChatSaveEndpoint = urlPath.endsWith('/api/chats/save') || urlPath.endsWith('/api/chats/group/save') || urlPath.endsWith('/fast/chats-save');
         const isChatGetEndpoint = urlPath.endsWith('/api/chats/get');
-        if (!isChatSaveEndpoint && !isChatGetEndpoint) {
+        const isCharEditEndpoint = urlPath.endsWith('/api/characters/edit');
+        const isCharGetEndpoint = urlPath.endsWith('/api/characters/get');
+        if (!isChatSaveEndpoint && !isChatGetEndpoint && !isCharEditEndpoint && !isCharGetEndpoint) {
             return origFetch(input, init);
+        }
+
+        // 0. 角色编辑/读取校准：慢速 /api/characters/edit 或迟到的 /api/characters/get 不能把 character.chat 写回旧聊天
+        if (isCharEditEndpoint || isCharGetEndpoint) {
+            let charInit = init;
+            try {
+                const curCh = getCurrentCharForChatGuard();
+                if (curCh && isCharEditEndpoint && init?.body instanceof FormData) {
+                    const av = init.body.get('avatar_url');
+                    if (av === curCh.avatar && init.body.has('chat') && init.body.get('chat') !== curCh.chat) {
+                        const fd = new FormData();
+                        for (const [k, v] of init.body.entries()) {
+                            fd.append(k, k === 'chat' && typeof v === 'string' ? curCh.chat : v);
+                        }
+                        charInit = { ...init, body: fd };
+                        try {
+                            const sp = document.getElementById('selected_chat_pole');
+                            if (sp && sp.value !== curCh.chat) sp.value = curCh.chat;
+                        } catch { /* ignore */ }
+                    }
+                }
+            } catch { /* ignore */ }
+            if (isCharEditEndpoint) {
+                charEditInFlight++;
+                try {
+                    return await origFetch(input, charInit);
+                } finally {
+                    charEditInFlight = Math.max(0, charEditInFlight - 1);
+                }
+            }
+            const charRes = await origFetch(input, charInit);
+            try {
+                const curCh = getCurrentCharForChatGuard();
+                let reqAvatar = '';
+                try { reqAvatar = JSON.parse(init?.body || '{}')?.avatar_url || ''; } catch { /* ignore */ }
+                if (curCh && charRes.ok && (!reqAvatar || reqAvatar === curCh.avatar)) {
+                    const data = JSON.parse(await charRes.clone().text());
+                    if (data && typeof data === 'object' && !Array.isArray(data)
+                        && data.avatar === curCh.avatar && String(data.chat) !== String(curCh.chat)) {
+                        data.chat = String(curCh.chat);
+                        const hdr = new Headers(charRes.headers);
+                        hdr.delete('content-length');
+                        return new Response(JSON.stringify(data), {
+                            status: charRes.status,
+                            statusText: charRes.statusText,
+                            headers: hdr,
+                        });
+                    }
+                }
+            } catch { /* ignore */ }
+            return charRes;
         }
 
         // 1. 安全锁：后台尚未完成全量 JSON 同步（或拉取失败仅剩尾楼缓存、或仍处于拉取/尾楼预览状态、或续传状态机锁定保存）前，拦截 /api/chats/save 与群聊 /api/chats/group/save，防止用缓存残片覆盖服务器完整聊天文件
@@ -3941,6 +6708,8 @@ function installTailCacheInstantLoad() {
                     ? `char:${characters[this_chid].avatar}:${characters[this_chid].chat}`
                     : '');
             const isTailOnlyLocked = Boolean(tailOnlyCorruptedKey && curChatKey && tailOnlyCorruptedKey === curChatKey);
+            // pendingFullLoad 只锁它对应的那个聊天：若用户已切到别的聊天，旧聊天的后台拉取不得误锁新聊天的保存
+            const isPendingFullLoadLocked = Boolean(pendingFullLoad && (!curChatKey || !pendingFullLoad.key || pendingFullLoad.key === curChatKey));
             const isTailPreviewOnly = Boolean(globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]'));
             const isStreamFsmLocked = Boolean(globalThis.__stNsIsStreamSaveLocked?.(curRawChatKey));
             // 兜底：即使 pendingFullLoad 已被其它路径清掉，只要待保存内容仍是"尾楼残片"（与尾缓存片段首尾一致、且楼层数明显少于已知总楼数），也拦截保存并尝试从服务端重载全量
@@ -3961,9 +6730,9 @@ function installTailCacheInstantLoad() {
                     }
                 }
             } catch { /* ignore */ }
-            if (pendingFullLoad || activeChatGetInFlight > 0 || isTailPreviewOnly || isTailOnlyLocked || isStreamFsmLocked || isTailSliceSave) {
+            if (isPendingFullLoadLocked || activeChatGetInFlight > 0 || isTailPreviewOnly || isTailOnlyLocked || isStreamFsmLocked || isTailSliceSave) {
                 console.debug('[st-native-smooth] 已拦截受保护状态下的 saveChat，保护原聊天文件不被覆盖');
-                if (isTailSliceSave && !pendingFullLoad) {
+                if (isTailSliceSave && !isPendingFullLoadLocked) {
                     const nowTs = Date.now();
                     if (nowTs - (globalThis.__stNsLastTailSliceReloadAt || 0) > 8000) {
                         globalThis.__stNsLastTailSliceReloadAt = nowTs;
@@ -3973,8 +6742,43 @@ function installTailCacheInstantLoad() {
                         }, 0);
                     }
                 }
-                return new Response(JSON.stringify({ result: 'ok' }), {
-                    status: 200,
+                // 仅续传状态机锁定（RECOVERING/OBSERVER_STREAMING）时，扩展在 MESSAGE_RECEIVED 期间的顺带保存按既有约定忽略（落盘由状态机接管）
+                const onlyStreamFsmLock = isStreamFsmLocked && !isPendingFullLoadLocked && !isTailPreviewOnly && !isTailOnlyLocked && !isTailSliceSave && activeChatGetInFlight <= 0;
+                if (onlyStreamFsmLock) {
+                    return new Response(JSON.stringify({ result: 'ok', deferred: 'stream_fsm_lock' }), {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                }
+                // 加载窗口（尾楼预览 / 后台全量同步中 / 仅尾楼缓存 / 尾楼残片）不再伪造 200 {result:'ok'}：
+                // 明确返回 409 失败，避免调用方误以为已落盘而静默丢失数据
+                const lockCode = isTailSliceSave
+                    ? 'save_locked_tail_slice'
+                    : (isPendingFullLoadLocked
+                        ? 'save_locked_loading'
+                        : (isTailPreviewOnly
+                            ? 'save_locked_tail_preview'
+                            : (isTailOnlyLocked ? 'save_locked_tail_only' : 'save_locked_get_inflight')));
+                const lockMsg = '聊天记录仍在同步中，本次保存未写入（已阻止覆盖服务器完整记录）';
+                try {
+                    globalThis.__stNsLastSaveLockAt = Date.now();
+                    globalThis.__stNsLastSaveLockCode = lockCode;
+                    globalThis.__stNsSaveLockNoticeUntil = Date.now() + 1500;
+                    if (Date.now() - (globalThis.__stNsLastSaveLockToastAt || 0) > 4000) {
+                        globalThis.__stNsLastSaveLockToastAt = Date.now();
+                        if (globalThis.toastr?.warning) {
+                            globalThis.toastr.warning(lockMsg, '酒馆伴侣 · 数据保护', { timeOut: 3500, preventDuplicates: true });
+                        }
+                    }
+                } catch { /* ignore */ }
+                console.warn(`[st-native-smooth] 已拦截受保护状态下的 saveChat（明确返回失败，不再伪造成功）: ${lockCode}`);
+                return new Response(JSON.stringify({
+                    error: lockCode,
+                    code: lockCode,
+                    message: lockMsg,
+                    result: 'error',
+                }), {
+                    status: 409,
                     headers: { 'Content-Type': 'application/json' },
                 });
             }
@@ -4040,6 +6844,7 @@ function installTailCacheInstantLoad() {
                                         header: srvTail.header,
                                         tail: srvTail.tail,
                                         totalCount: srvTail.totalCount,
+                                        baseHash: tailRes.headers.get('X-ST-NS-Chat-Base') || '',
                                         updatedAt: Date.now(),
                                     };
                                     trace.srvHit = true;
@@ -4093,6 +6898,12 @@ function installTailCacheInstantLoad() {
                     } catch { /* ignore */ }
                     setTailSyncStatus('syncing', '⚡ 尾楼已秒开 · 后台同步全量中（暂不可发送）');
                     document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
+                    // 秒开即钉在尾楼底部（不依赖酒馆 auto_scroll_chat_to_bottom 设置）
+                    try { globalThis.__stNsTailPinStart?.('tail_cache'); } catch { /* ignore */ }
+                    // 预览占位只覆盖“实际会被酒馆渲染出来的尾楼”之上：chat_truncation=2 时酒馆只渲染缓存尾楼的最后 2 楼，
+                    // 旧实现按 cached.tail.length(5) 计算导致 3 楼既无占位也无真 .mes（楼层断档）
+                    const renderedTailCount = Math.max(1, Math.min(cached.tail.length, Number(power_user.chat_truncation) || cached.tail.length));
+                    try { globalThis.__stNsPreviewStart?.({ total: cached.totalCount, tailLen: renderedTailCount, avatar: body.avatar_url, file: body.file_name, base: cached.baseHash || '' }); } catch { /* ignore */ }
                     if (typeof cached.totalCount === 'number' && cached.totalCount > cached.tail.length) {
                         const expectedTailVisible = Math.min(cached.tail.length, Number(power_user.chat_truncation) || 2);
                         const baseRealIdx = cached.totalCount - expectedTailVisible;
@@ -4130,31 +6941,39 @@ function installTailCacheInstantLoad() {
                 // 首次打开尚未缓存的聊天时给予明确状态提示，加载完自动写入尾楼缓存并通知续传状态机对账
                 setTailSyncStatus('syncing', '📥 首次加载该聊天，完成后自动建立秒开缓存...');
                 document.querySelectorAll('#chat > .mes[data-st-ns-chat-preview="1"]').forEach((el) => el.remove());
+                // 首次加载同样钉在尾楼：酒馆关闭“自动滚到底部”时 printMessages 不会滚动，渲染完尾楼会停在顶部
+                try { globalThis.__stNsTailPinStart?.('native_load'); } catch { /* ignore */ }
                 const t0 = performance.now();
                 try { globalThis.__stNsOnChatLoadingStart?.('native_chat_get'); } catch { /* ignore */ }
                 activeChatGetInFlight++;
                 let res;
                 try {
                     res = await origFetch(input, init);
+                } catch (err) {
+                    // 读取被中断/失败（例如快速连续切换导致请求被 abort）：必须收起“首次加载”提示，避免胶囊永久残留
+                    setTailSyncStatus('hidden', '');
+                    try { globalThis.__stNsOnChatLoadingDone?.(); } catch { /* ignore */ }
+                    throw err;
                 } finally {
                     activeChatGetInFlight = Math.max(0, activeChatGetInFlight - 1);
                 }
                 recordStartupApi(urlStr, performance.now() - t0);
                 if (res.ok) {
                     const hdrRev = res.headers.get('X-ST-NS-Chat-Rev');
-                    if (hdrRev) setChatRev(`char:${String(body.avatar_url)}:${String(body.file_name)}`, hdrRev);
+                    const hdrBase = res.headers.get('X-ST-NS-Chat-Base');
+                    const cKey = `char:${String(body.avatar_url)}:${String(body.file_name)}`;
+                    if (hdrRev) setChatRev(cKey, hdrRev);
+                    if (hdrBase) stNsSetChatBase(cKey, hdrBase);
                     res.clone().json().then((data) => {
                         if (Array.isArray(data) && data.length > 1) {
-                            idbSetTail(key, {
-                                header: data[0],
-                                tail: data.slice(1).slice(-TAIL_CACHE_COUNT),
-                                totalCount: data.length - 1,
-                                updatedAt: Date.now(),
-                            });
+                            stNsSetChatLoadedLen(cKey, data.length - 1);
+                            stNsStoreTailCache(key, data[0], data.slice(1).slice(-TAIL_CACHE_COUNT), data.length - 1, hdrBase || '');
                             setTailSyncStatus('ready', '✅ 已建立尾楼秒开缓存，下次切换可秒开');
                         } else {
                             setTailSyncStatus('hidden', '');
                         }
+                        // 首次加载完成后检查是否有被刷新打断的删楼日志需要补做
+                        try { stNsScheduleApplyDeleteJournal(key, body.avatar_url, body.file_name); } catch { /* ignore */ }
                     }).catch(() => setTailSyncStatus('hidden', ''));
                     window.setTimeout(() => {
                         try { globalThis.__stNsOnChatLoadingDone?.(); } catch { /* ignore */ }
@@ -4191,37 +7010,134 @@ function installTailCacheInstantLoad() {
             }
         }
 
-        // 2.2 乐观锁 X-ST-NS-Chat-Rev：对正常放行的 saveChat 附加版本号，并处理 409 版本冲突
+        // 2.2 内容哈希 CAS（X-ST-NS-Chat-Base）+ 旧乐观锁 X-ST-NS-Chat-Rev：
+        // 对所有同源保存请求（酒馆 saveChat、鱼忆/故事神谕/分幕联动直写、酒馆助手 setChatMessages）统一附加 base；
+        // 成功响应回传的新 base / rev 立即更新本页映射表；409 stale_base 走冲突处理（追加自动合并 / 三按钮弹窗）。
         let saveChatRevKey = '';
+        let saveBodyParsed = null;
         let nextInit = init;
         if (method === 'POST' && isChatSaveEndpoint && typeof init?.body === 'string') {
             try {
                 const saveBody = JSON.parse(init.body);
-                if (saveBody?.force !== true) {
-                    if (urlPath.endsWith('/api/chats/save') && saveBody?.avatar_url && saveBody?.file_name) {
-                        saveChatRevKey = `char:${String(saveBody.avatar_url)}:${String(saveBody.file_name)}`;
-                    } else if (urlPath.endsWith('/api/chats/group/save') && saveBody?.id) {
-                        saveChatRevKey = `groupFile:${String(saveBody.id).replace(/\.jsonl$/i, '')}`;
+                saveBodyParsed = saveBody;
+                if (urlPath.endsWith('/api/chats/save') && saveBody?.avatar_url && saveBody?.file_name) {
+                    saveChatRevKey = `char:${String(saveBody.avatar_url)}:${String(saveBody.file_name)}`;
+                } else if (urlPath.endsWith('/api/chats/group/save') && saveBody?.id) {
+                    saveChatRevKey = `groupFile:${String(saveBody.id).replace(/\.jsonl$/i, '')}`;
+                } else if (urlPath.endsWith('/fast/chats-save') && saveBody?.avatar_url && saveBody?.file_name) {
+                    saveChatRevKey = `char:${String(saveBody.avatar_url)}:${String(saveBody.file_name)}`;
+                }
+                if (saveChatRevKey) {
+                    const mergedHeaders = serializeHeaders(init?.headers);
+                    mergedHeaders['X-ST-NS-Client'] = ST_NS_CLIENT_VERSION;
+                    if (saveBody?.force !== true) {
+                        const expectedRev = getChatRev(saveChatRevKey);
+                        if (expectedRev) mergedHeaders['X-ST-NS-Chat-Rev'] = expectedRev;
                     }
-                    const expectedRev = getChatRev(saveChatRevKey);
-                    if (expectedRev) {
-                        const mergedHeaders = serializeHeaders(init?.headers);
-                        mergedHeaders['X-ST-NS-Chat-Rev'] = expectedRev;
-                        nextInit = { ...init, headers: mergedHeaders };
+                    // 仅当调用方未显式设置 X-ST-NS-Chat-Base 时注入（创建副本会显式传空字符串以绕过注入）
+                    const hasExplicitBase = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'x-st-ns-chat-base');
+                    const expectedBase = stNsGetChatBase(saveChatRevKey);
+                    if (!hasExplicitBase && expectedBase) {
+                        mergedHeaders['X-ST-NS-Chat-Base'] = expectedBase;
                     }
+                    // 用户刚执行删楼（MESSAGE_DELETED）后的保存放行“刚定稿尾楼防覆盖”规则，避免合法删楼被误拦
+                    if (Date.now() < (globalThis.__stNsTailDeleteUntil || 0)) {
+                        mergedHeaders['X-ST-NS-Tail-Delete'] = '1';
+                    }
+                    nextInit = { ...init, headers: mergedHeaders };
                 }
             } catch { /* ignore */ }
         }
 
         const tApi = performance.now();
-        const res = await origFetch(input, nextInit);
+        const doSaveFetch = async (reqInit) => {
+            if (!isChatSaveEndpoint) return origFetch(input, reqInit);
+            chatSaveInFlight++;
+            try {
+                return await origFetch(input, reqInit);
+            } finally {
+                chatSaveInFlight = Math.max(0, chatSaveInFlight - 1);
+                lastChatSaveDoneAt = Date.now();
+            }
+        };
+        let res = await doSaveFetch(nextInit);
+        // stale_base 自愈（两类，均只在本页视图与磁盘一致时重试一次，避免覆盖其他端的新内容）：
+        // 1) base_missing：酒馆可能在扩展激活前就已原生加载完当前聊天（/api/chats/get 未经过包装器），base 映射为空；
+        // 2) base_mismatch：刚有一次成功保存但响应未回传新 base（被其它插件 /fast/chats-save 代理接管），本地 base 过期。
+        if (isChatSaveEndpoint && saveChatRevKey && res.status === 409) {
+            try {
+                const errBody = await res.clone().json();
+                const sbReason = String(errBody?.reason || '');
+                if (String(errBody?.error || '') === 'stale_base' && errBody?.diskBase && (sbReason === 'base_missing' || sbReason === 'base_mismatch')) {
+                    const diskMsgs = Number(errBody?.diskMsgCount);
+                    const localMsgs = Array.isArray(saveBodyParsed?.chat) ? Math.max(0, saveBodyParsed.chat.length - 1) : -1;
+                    const loadedLen = stNsGetChatLoadedLen(saveChatRevKey);
+                    const lenMatches = (loadedLen >= 0 && diskMsgs === loadedLen) || (loadedLen < 0 && diskMsgs === localMsgs);
+                    const recentUnknownBase = Date.now() - (globalThis.__stNsLastBaseUnknownAt || 0) < 20000;
+                    const consistent = lenMatches && (sbReason === 'base_missing' || recentUnknownBase);
+                    if (consistent) {
+                        const diskBase = String(errBody.diskBase);
+                        stNsSetChatBase(saveChatRevKey, diskBase);
+                        const retryHeaders = serializeHeaders(nextInit?.headers || init?.headers);
+                        retryHeaders['X-ST-NS-Client'] = ST_NS_CLIENT_VERSION;
+                        retryHeaders['X-ST-NS-Chat-Base'] = diskBase;
+                        if (Date.now() < (globalThis.__stNsTailDeleteUntil || 0)) {
+                            retryHeaders['X-ST-NS-Tail-Delete'] = '1';
+                        }
+                        res = await doSaveFetch({ ...nextInit, headers: retryHeaders });
+                    }
+                }
+            } catch { /* ignore */ }
+        }
         if (saveChatRevKey) {
             if (res.ok) {
                 const newRev = res.headers.get('X-ST-NS-Chat-Rev');
                 if (newRev) setChatRev(saveChatRevKey, newRev);
+                const newBase = res.headers.get('X-ST-NS-Chat-Base');
+                if (newBase) {
+                    stNsSetChatBase(saveChatRevKey, newBase);
+                } else {
+                    // 响应未带新 base：标记时间点（供 409 base_mismatch 自愈判断）并异步取回磁盘最新 base
+                    globalThis.__stNsLastBaseUnknownAt = Date.now();
+                    stNsRefreshChatBaseFromServer(saveChatRevKey, saveBodyParsed);
+                }
+                // 保存成功：同步已加载楼层数；若保存的正是日志对应的聊天，说明删楼已落盘，清除日志
+                if (Array.isArray(saveBodyParsed?.chat)) {
+                    try { stNsSetChatLoadedLen(saveChatRevKey, Math.max(0, saveBodyParsed.chat.length - 1)); } catch { /* ignore */ }
+                }
+                try {
+                    const j = stNsReadDeleteJournal();
+                    // 只有“落盘内容已是删后状态（楼层数 === 日志 postLen）”才清日志：
+                    // 删楼前就在途的旧保存（删前楼层数）即使迟到成功，也不能清掉日志，否则删楼会在下次刷新后复活
+                    if (j && saveBodyParsed?.avatar_url && saveBodyParsed?.file_name
+                        && getTailCacheKey(String(saveBodyParsed.avatar_url), String(saveBodyParsed.file_name)) === j.key
+                        && Array.isArray(saveBodyParsed.chat) && saveBodyParsed.chat.length - 1 === j.postLen) {
+                        stNsClearDeleteJournal(j.key);
+                    }
+                } catch { /* ignore */ }
             } else if (res.status === 409) {
                 res.clone().json().then((errBody) => {
                     const guardCode = String(errBody?.error || '');
+                    if (guardCode === 'stale_base') {
+                        stNsHandleStaleBaseConflict(errBody, saveChatRevKey, saveBodyParsed);
+                        return;
+                    }
+                    if (guardCode === 'finalized_overwrite_guard') {
+                        // 服务端检测到旧页面/旧视图将覆盖刚定稿的新楼层：立即从服务端同步最新聊天内容
+                        const now = Date.now();
+                        if (now - lastConflictToastAt > 3000) {
+                            lastConflictToastAt = now;
+                            try {
+                                toastr?.info?.(
+                                    String(errBody?.message || '检测到刚定稿的新楼层将被旧视图覆盖，已拦截并同步最新内容'),
+                                    '酒馆伴侣 · 数据保护',
+                                    { timeOut: 3500, preventDuplicates: true },
+                                );
+                            } catch { /* ignore */ }
+                        }
+                        Promise.resolve(globalThis.__stNsReloadCurrentChatFromServer?.()).catch(() => {});
+                        return;
+                    }
                     if (guardCode === 'chat_rev_conflict' || guardCode === 'cliff_truncation_guard' || guardCode === 'integrity_loss_guard') {
                         const now = Date.now();
                         if (now - lastConflictToastAt > 4000) {
@@ -4243,13 +7159,18 @@ function installTailCacheInstantLoad() {
             // 未走尾楼秒开分支的原生 /api/chats/get 或 /api/chats/group/get 同样记录乐观锁版本号
             if (res.ok && method === 'POST' && (urlPath.endsWith('/api/chats/get') || urlPath.endsWith('/api/chats/group/get'))) {
                 const plainRev = res.headers.get('X-ST-NS-Chat-Rev');
-                if (plainRev && typeof init?.body === 'string') {
+                const plainBase = res.headers.get('X-ST-NS-Chat-Base');
+                if ((plainRev || plainBase) && typeof init?.body === 'string') {
                     try {
                         const reqObj = JSON.parse(init.body);
                         if (urlPath.endsWith('/api/chats/get') && reqObj?.avatar_url && reqObj?.file_name) {
-                            setChatRev(`char:${String(reqObj.avatar_url)}:${String(reqObj.file_name)}`, plainRev);
+                            const cKey = `char:${String(reqObj.avatar_url)}:${String(reqObj.file_name)}`;
+                            if (plainRev) setChatRev(cKey, plainRev);
+                            if (plainBase) stNsSetChatBase(cKey, plainBase);
                         } else if (urlPath.endsWith('/api/chats/group/get') && reqObj?.id) {
-                            setChatRev(`groupFile:${String(reqObj.id).replace(/\.jsonl$/i, '')}`, plainRev);
+                            const gKey = `groupFile:${String(reqObj.id).replace(/\.jsonl$/i, '')}`;
+                            if (plainRev) setChatRev(gKey, plainRev);
+                            if (plainBase) stNsSetChatBase(gKey, plainBase);
                         }
                     } catch { /* ignore */ }
                 }
@@ -4262,7 +7183,9 @@ function installTailCacheInstantLoad() {
                     const fn = reqObj?.chatfile || reqObj?.file_name || (typeof this_chid !== 'undefined' ? characters[this_chid]?.chat : '');
                     if (av && fn) {
                         idbDeleteTail(getTailCacheKey(av, fn)).catch(() => {});
-                        chatRevMap.delete(`char:${String(av)}:${String(fn)}`);
+                        const delKey = `char:${String(av)}:${String(fn)}`;
+                        chatRevMap.delete(delKey);
+                        stNsDeleteChatBase(delKey);
                     }
                 } catch { /* ignore */ }
             }
@@ -4281,6 +7204,96 @@ function installTailCacheInstantLoad() {
             }
         }
         return res;
+    };
+
+    // 2.9 聊天列表点击接管：保存/角色编辑/加载仍在进行时，先等保存完成再切换，
+    // 避免原生 openCharacterChat 的 5 秒等待超时直接放弃切换（表现就是“点了 43M 聊天却一直留在 60M 聊天”）。
+    const onChatBlockClickCapture = (e) => {
+        try {
+            if (!settings.enabled || !settings.tailCacheInstantLoad) return;
+            if (e.button !== undefined && e.button !== 0) return;
+            if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+            const target = e.target;
+            if (!target || typeof target.closest !== 'function') return;
+            if (target.closest('.PastChat_cross, .renameChatButton, .exportChatButton, .exportRawChatButton')) return;
+            const block = target.closest('.select_chat_block, .mes_bookmark');
+            if (!block) return;
+            const fileName = block.classList.contains('mes_bookmark')
+                ? (block.closest('.mes')?.getAttribute('bookmark_link') || '')
+                : (block.getAttribute('file_name') || '');
+            if (!fileName) return;
+            const curChForBusy = getCurrentCharForChatGuard();
+            const pendingKeyForCur = (pendingFullLoad && curChForBusy)
+                ? getTailCacheKey(curChForBusy.avatar, curChForBusy.chat)
+                : '';
+            const pendingBusyForCur = !!pendingFullLoad && (!pendingKeyForCur || pendingFullLoad.key === pendingKeyForCur);
+            const busy = chatSaveInFlight > 0 || charEditInFlight > 0 || activeChatGetInFlight > 0 || pendingBusyForCur;
+            if (!busy) return; // 正常状态交还酒馆原生处理（保留原生加载遮罩与弹窗关闭行为）
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+            if (switchClickBusy) {
+                // 上一次接管切换还在进行：记住最新点击的目标，等它完成后继续切过去（避免连点第二下被吞掉）
+                switchQueuedTarget = fileName;
+                return;
+            }
+            switchClickBusy = true;
+            (async () => {
+                try {
+                    let targetFile = fileName;
+                    while (targetFile) {
+                        switchQueuedTarget = '';
+                        if (chatSaveInFlight > 0) {
+                            try { toastr.info('当前聊天正在保存，保存完成后会自动切换…', '酒馆伴侣 · 聊天切换', { timeOut: 2600 }); } catch { /* ignore */ }
+                            await waitForChatSaveIdle(180000);
+                        }
+                        // 等待可能残留的聊天读取请求结束，避免两次 openCharacterChat 交错
+                        const waitStart = Date.now();
+                        while (activeChatGetInFlight > 0 && Date.now() - waitStart < 15000) {
+                            await new Promise((r) => setTimeout(r, 80));
+                        }
+                        await new Promise((r) => setTimeout(r, 180));
+                        const ctx = globalThis.SillyTavern?.getContext?.();
+                        if (!ctx || typeof ctx.openCharacterChat !== 'function') break;
+                        const pop = document.getElementById('shadow_select_chat_popup');
+                        if (pop) {
+                            pop.style.display = 'none';
+                            pop.style.opacity = '0';
+                        }
+                        const doOpen = async () => {
+                            if (typeof selected_group !== 'undefined' && selected_group) {
+                                if (typeof ctx.openGroupChat === 'function') await ctx.openGroupChat(selected_group, targetFile);
+                            } else {
+                                await ctx.openCharacterChat(targetFile);
+                            }
+                        };
+                        try {
+                            await doOpen();
+                        } catch (err) {
+                            if (!String(err?.message || '').includes('Timed out waiting')) throw err;
+                            // 原生 5 秒等待仍超时：再等保存空闲后重试一次
+                            await waitForChatSaveIdle(120000);
+                            await new Promise((r) => setTimeout(r, 300));
+                            await doOpen();
+                        }
+                        // 切换期间用户又点了别的聊天：以最后一次点击为准继续切换
+                        targetFile = switchQueuedTarget && switchQueuedTarget !== targetFile ? switchQueuedTarget : '';
+                    }
+                } catch (err) {
+                    console.warn('[st-native-smooth] 聊天切换接管失败:', err);
+                    try { toastr.warning('聊天切换未完成：' + (err?.message || '未知错误') + '，请稍后重试', '酒馆伴侣 · 聊天切换', { timeOut: 5000 }); } catch { /* ignore */ }
+                } finally {
+                    switchClickBusy = false;
+                    switchQueuedTarget = '';
+                }
+            })();
+        } catch (err) {
+            console.warn('[st-native-smooth] 聊天列表点击处理异常:', err);
+        }
+    };
+    document.addEventListener('click', onChatBlockClickCapture, true);
+    globalThis.__stNsChatSwitchCleanup = () => {
+        try { document.removeEventListener('click', onChatBlockClickCapture, true); } catch { /* ignore */ }
     };
 
     // 3. 发送前保护：在所有扩展加载就绪（APP_READY）前、或完整 JSON 加载完成前（或仍处于尾楼预览期）阻止发送、重生成、继续、伪装、Swipe 等触发生成/写盘的操作
@@ -4346,6 +7359,25 @@ function installTailCacheInstantLoad() {
     const isBlockedByChatLoading = () => Boolean(
         pendingFullLoad || (globalThis.__stNsPreviewApplied && document.querySelector('#chat > .mes[data-st-ns-chat-preview="1"]')),
     );
+    // 加载期保存锁明确返回 409 时，酒馆 saveChat 会弹出通用“Check the server connection...”错误提示；
+    // 在极短窗口内过滤这条提示，避免与本扩展的明确提示重复
+    try {
+        const t = globalThis.toastr;
+        if (t && typeof t.error === 'function' && !t.__stNsSaveLockErrorFilter) {
+            const origToastError = t.error.bind(t);
+            t.error = function (msg, ...rest) {
+                try {
+                    const text = String(msg || '');
+                    if (Date.now() < (globalThis.__stNsSaveLockNoticeUntil || 0)
+                        && /Chat could not be saved/i.test(text)) {
+                        return;
+                    }
+                } catch { /* ignore */ }
+                return origToastError(msg, ...rest);
+            };
+            t.__stNsSaveLockErrorFilter = true;
+        }
+    } catch { /* ignore */ }
     const isBlockedByPendingOrPreview = () => Boolean(!extensionsBootReady || isBlockedByChatLoading());
     const blockSendAction = (e) => {
         if (!isBlockedByPendingOrPreview()) return;
@@ -4379,6 +7411,29 @@ function installTailCacheInstantLoad() {
         }
     }, { capture: true });
 
+    // 完整聊天仍在后台同步（尾楼预览/全量未就绪）时禁止删楼：此时 chat[] 只是尾楼残片，
+    // 保存会被安全锁拦截（返回假成功），删除不会落盘且全量加载完成后被覆盖，用户会看到“删不掉”。
+    const blockDeleteAction = (e) => {
+        if (!isBlockedByChatLoading()) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setTailSyncStatus('syncing', '⏳ 后台加载完整记录中，暂不可删除楼层');
+        if (globalThis.toastr?.info) {
+            globalThis.toastr.info('完整聊天记录仍在后台加载中，加载完成前暂不可删除楼层', '酒馆伴侣', {
+                preventDuplicates: true,
+                timeOut: 2200,
+            });
+        }
+    };
+    document.addEventListener('click', (e) => {
+        if (!isBlockedByChatLoading()) return;
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        if (target.closest('#option_delete_mes, #dialogue_del_mes_ok, .mes_edit_delete, .del_checkbox, .for_checkbox')) {
+            blockDeleteAction(e);
+        }
+    }, { capture: true });
+
     document.addEventListener('keydown', (e) => {
         if (!isBlockedByPendingOrPreview()) return;
         const target = e.target;
@@ -4388,18 +7443,168 @@ function installTailCacheInstantLoad() {
         }
     }, { capture: true });
 
-    // 4. 聊天更新后自动刷新尾楼缓存，保证下次打开即最新楼层
+    // 4. 聊天更新后自动刷新尾楼缓存，保证下次打开即最新楼层（删楼用更短防抖，避免卡顿/崩溃后刷新看到旧尾楼）
     let cacheTimer = 0;
-    const scheduleTailRefresh = () => {
+    // 删楼立即落盘队列：酒馆 deleteMessage 只调用 saveChatDebounced()（1000ms 防抖），且刷新/关闭页面时不会 flush 未触发的定时器；
+    // 删楼后立刻刷新会直接取消定时器，服务器仍是删前的旧记录，刷新后已删楼层“复活”。这里在 MESSAGE_DELETED 时立即保存。
+    let deleteSaveChain = Promise.resolve();
+    let deleteSavePending = 0;
+    const flushDeleteSaveNow = () => {
+        if (pendingFullLoad) return;
+        deleteSavePending++;
+        globalThis.__stNsDeleteSavePending = true;
+        deleteSaveChain = deleteSaveChain.then(async () => {
+            // 加载中/预览中禁止保存（与服务端保存锁、保存包装器规则一致）
+            if (pendingFullLoad || globalThis.__stNsPreviewActive) return;
+            try { await waitForChatSaveIdle(60000); } catch { /* ignore */ }
+            try {
+                const saveFn = globalThis.SillyTavern?.getContext?.()?.saveChat;
+                if (typeof saveFn !== 'function') return;
+                // 排队等待期间可能已超过 30s 删楼放行窗口，保存前重新续期，确保携带 X-ST-NS-Tail-Delete: 1
+                globalThis.__stNsTailDeleteUntil = Math.max(globalThis.__stNsTailDeleteUntil || 0, Date.now() + 30000);
+                await saveFn();
+            } catch { /* ignore */ }
+        }).catch(() => {}).finally(() => {
+            deleteSavePending = Math.max(0, deleteSavePending - 1);
+            if (deleteSavePending === 0) {
+                globalThis.__stNsDeleteSavePending = false;
+                try { saveCurrentChatTailDebounced(); } catch { /* ignore */ }
+            }
+        });
+    };
+    const scheduleTailRefresh = (urgent = false) => {
         if (pendingFullLoad) return;
         clearTimeout(cacheTimer);
-        cacheTimer = window.setTimeout(saveCurrentChatTailDebounced, 400);
+        cacheTimer = window.setTimeout(saveCurrentChatTailDebounced, urgent === true ? 60 : 400);
     };
-    eventSource.on(event_types.MESSAGE_SENT, scheduleTailRefresh);
-    eventSource.on(event_types.MESSAGE_RECEIVED, scheduleTailRefresh);
-    eventSource.on(event_types.MESSAGE_EDITED, scheduleTailRefresh);
-    eventSource.on(event_types.MESSAGE_DELETED, scheduleTailRefresh);
-    eventSource.on(event_types.MESSAGE_SWIPED, scheduleTailRefresh);
+    // 记录用户点击“删除楼层”按钮时的目标楼层（捕获阶段先于酒馆 jQuery 委托处理器执行），
+    // 供 MESSAGE_DELETED 写入删楼未落盘日志时精确定位被删楼层（中间楼层也能补删）
+    let deleteIntent = null;
+    document.addEventListener('click', (e) => {
+        try {
+            const target = e.target;
+            if (!(target instanceof Element)) return;
+            const btn = target.closest('.mes_edit_delete');
+            if (!btn) return;
+            if (typeof selected_group !== 'undefined' && selected_group) return;
+            const mesEl = btn.closest('.mes');
+            const idx = Number(mesEl?.getAttribute('mesid'));
+            if (!Number.isFinite(idx) || !Array.isArray(chat) || !chat[idx]) return;
+            const ch = (typeof this_chid !== 'undefined' && characters?.[this_chid]) ? characters[this_chid] : null;
+            if (!ch?.avatar || !ch?.chat) return;
+            deleteIntent = { key: getTailCacheKey(ch.avatar, ch.chat), idx, fp: stNsJournalFp(chat[idx]), ts: Date.now() };
+        } catch { /* ignore */ }
+    }, { capture: true });
+    const onOtherChatMutation = () => {
+        // 其他聊天变更后，旧的删楼未落盘日志已不再对应当前聊天状态
+        try { stNsClearDeleteJournal(); } catch { /* ignore */ }
+        scheduleTailRefresh();
+    };
+    eventSource.on(event_types.MESSAGE_SENT, onOtherChatMutation);
+    eventSource.on(event_types.MESSAGE_RECEIVED, onOtherChatMutation);
+    eventSource.on(event_types.MESSAGE_EDITED, onOtherChatMutation);
+    eventSource.on(event_types.MESSAGE_DELETED, () => {
+        // 标记用户刚执行删楼：随后一段时间内的保存携带 X-ST-NS-Tail-Delete: 1，放行“刚定稿尾楼防覆盖”规则
+        // 窗口取 30s：MESSAGE_DELETED 的扩展监听链可能耗时数秒，真正 saveChat 发生在 emit 之后
+        globalThis.__stNsTailDeleteUntil = Date.now() + 30000;
+        // 写入删楼未落盘日志（必须在刷新尾楼缓存之前读取删前的尾楼缓存）
+        try {
+            if (!selected_group && typeof this_chid !== 'undefined' && characters?.[this_chid]?.avatar && characters[this_chid]?.chat && Array.isArray(chat)) {
+                const ch = characters[this_chid];
+                const jKey = getTailCacheKey(ch.avatar, ch.chat);
+                const postLen = chat.length;
+                const lastPostFp = postLen > 0 ? stNsJournalFp(chat[postLen - 1]) : '';
+                const prevTail = tailMemCache.get(jKey) || getLastTailLocal(jKey);
+                const prevTotal = prevTail ? Number(prevTail.totalCount) : NaN;
+                const oneLess = !Number.isFinite(prevTotal) || prevTotal === postLen + 1;
+                let deletedIdx = -1;
+                let deletedFp = '';
+                if (oneLess && deleteIntent && deleteIntent.key === jKey && Date.now() - deleteIntent.ts < 15000) {
+                    const idx = deleteIntent.idx;
+                    if (idx >= 0 && idx <= postLen && (idx >= postLen || stNsJournalFp(chat[idx]) !== deleteIntent.fp)) {
+                        deletedIdx = idx;
+                        deletedFp = deleteIntent.fp;
+                    }
+                }
+                if (deletedIdx < 0 && prevTail && Array.isArray(prevTail.tail) && prevTail.tail.length > 0 && prevTotal === postLen + 1) {
+                    // 未捕获点击意图时的兜底：删前尾楼缓存最后一条即被删的尾楼，且剩余最后一楼须与删前倒数第二条一致
+                    const prevTailLen = prevTail.tail.length;
+                    const tailLastFp = stNsJournalFp(prevTail.tail[prevTailLen - 1]);
+                    const prevPrevOk = postLen === 0 || prevTailLen < 2 || stNsJournalFp(chat[postLen - 1]) === stNsJournalFp(prevTail.tail[prevTailLen - 2]);
+                    if (tailLastFp && prevPrevOk) {
+                        deletedIdx = postLen;
+                        deletedFp = tailLastFp;
+                    }
+                }
+                deleteIntent = null;
+                if (deletedIdx >= 0 && deletedFp) {
+                    const prevFp = deletedIdx > 0 ? stNsJournalFp(chat[deletedIdx - 1]) : '';
+                    stNsWriteDeleteJournal({ key: jKey, avatar: ch.avatar, file: ch.chat, ts: Date.now(), postLen, lastPostFp, deletedIdx, deletedFp, prevFp });
+                }
+            }
+        } catch { /* ignore */ }
+        // 同步刷新尾楼缓存（不等 60ms 防抖）：删楼后立刻刷新时秒开预览与服务器一致，不闪现已删楼层
+        clearTimeout(cacheTimer);
+        cacheTimer = 0;
+        try { saveCurrentChatTailDebounced(); } catch { /* ignore */ }
+        // 立即保存删楼结果，不等酒馆 1s 防抖
+        flushDeleteSaveNow();
+    });
+    eventSource.on(event_types.MESSAGE_SWIPED, onOtherChatMutation);
+    // 删楼保存尚未落盘时拦截刷新/关闭，避免未保存的删除被丢弃（酒馆自身 beforeunload 只检查 isChatSaving / 编辑中，删楼防抖期间不拦截）
+    window.addEventListener('beforeunload', (e) => {
+        if (!globalThis.__stNsDeleteSavePending) return;
+        e.preventDefault();
+        e.returnValue = '';
+        return '';
+    });
+    window.addEventListener('pagehide', () => {
+        if (globalThis.__stNsDeleteSavePending && !pendingFullLoad && !globalThis.__stNsPreviewActive) {
+            try { globalThis.SillyTavern?.getContext?.()?.saveChat?.(); } catch { /* ignore */ }
+        }
+    }, { capture: true });
+
+    // 4.1 启动竞态兜底：酒馆可能在扩展激活前就已原生加载完当前聊天（/api/chats/get 未经过包装器），
+    // 此时 base 映射为空，后续保存会缺少 X-ST-NS-Chat-Base 被服务端以 stale_base(base_missing) 拒绝（删楼/编辑没落盘）；
+    // 这里为当前已加载的聊天补齐 base 与已加载楼层数，并检查是否有被刷新打断的删楼日志需要补做。
+    const seedCurrentChatGuardState = async () => {
+        try {
+            if (typeof selected_group !== 'undefined' && selected_group) return;
+            if (typeof this_chid === 'undefined' || !characters?.[this_chid]) return;
+            const ch = characters[this_chid];
+            if (!ch.avatar || !ch.chat || !Array.isArray(chat) || chat.length === 0) return;
+            const cKey = `char:${String(ch.avatar)}:${String(ch.chat)}`;
+            const tKey = getTailCacheKey(ch.avatar, ch.chat);
+            if (stNsGetChatLoadedLen(cKey) < 0) stNsSetChatLoadedLen(cKey, chat.length);
+            if (!stNsGetChatBase(cKey)) {
+                const cached = tailMemCache.get(tKey) || getLastTailLocal(tKey);
+                if (cached?.baseHash) {
+                    stNsSetChatBase(cKey, cached.baseHash);
+                } else {
+                    try {
+                        const r = await origFetch('/api/plugins/st-native-smooth-server/chat-tail', {
+                            method: 'POST',
+                            headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ avatar_url: ch.avatar, file_name: ch.chat, count: TAIL_CACHE_COUNT }),
+                        });
+                        const b = r.headers.get('X-ST-NS-Chat-Base') || '';
+                        if (r.ok && b) {
+                            stNsSetChatBase(cKey, b);
+                            try {
+                                const j = await r.json();
+                                if (j?.ok && j.header && Array.isArray(j.tail) && j.tail.length > 0) {
+                                    stNsStoreTailCache(tKey, j.header, j.tail, Number(j.totalCount) || chat.length, b);
+                                }
+                            } catch { /* ignore */ }
+                        }
+                    } catch { /* ignore */ }
+                }
+            }
+            try { stNsScheduleApplyDeleteJournal(tKey, ch.avatar, ch.chat); } catch { /* ignore */ }
+        } catch { /* ignore */ }
+    };
+    window.setTimeout(seedCurrentChatGuardState, 0);
+    window.setTimeout(seedCurrentChatGuardState, 800);
 
     // 5. 后台按最近打开/保存时间 (date_last_chat) 顺序静默预缓存，不影响前端性能
     installBackgroundPrewarmer(origFetch);
@@ -4822,121 +8027,133 @@ function installEditScrollGuard() {
     const chatEl = document.getElementById('chat');
     if (!chatEl) return () => {};
 
-    let guardedMes = null;
-    let releaseTimer = 0;
+    let lastHandledTa = null;
+    let pendingEdit = null;
+    let settleRaf = 0;
+    let settleTimers = [];
+    let userInteracted = false;
 
-    const releaseGuard = () => {
-        clearTimeout(releaseTimer);
-        releaseTimer = 0;
-        if (guardedMes) {
-            guardedMes.style.minHeight = '';
-            guardedMes = null;
+    const clearSettle = () => {
+        if (settleRaf) {
+            cancelAnimationFrame(settleRaf);
+            settleRaf = 0;
         }
+        for (const t of settleTimers) clearTimeout(t);
+        settleTimers = [];
     };
 
-    const scrollToEditTarget = (mes, force = false) => {
+    // 点击编辑时记录被编辑楼层头部在视口中的位置：替换内容后如果布局导致楼层位移（长楼塌缩/上方楼层重排），
+    // 只做最小幅度的 scrollTop 修正把楼层拉回原位，绝不主动把编辑框顶到视口顶部或跳到别的楼层
+    const recordEditStart = (mes) => {
         if (!mes || !chatEl.contains(mes)) return;
-        const ta = mes.querySelector('#curEditTextarea, .edit_textarea');
-        const target = ta || mes;
         const chatRect = chatEl.getBoundingClientRect();
-        const rect = target.getBoundingClientRect();
-        const outOfView = rect.bottom < chatRect.top + 24 || rect.top > chatRect.bottom - 24;
-        if (force || outOfView) {
-            chatEl.scrollTop += (rect.top - chatRect.top - 16);
-        }
-    };
-
-    let anchorRaf = 0;
-    const keepEditAnchored = (mes, durationMs = 1200) => {
-        if (anchorRaf) cancelAnimationFrame(anchorRaf);
-        const start = performance.now();
-        const step = () => {
-            anchorRaf = 0;
-            if (!mes || !chatEl.contains(mes) || !mes.querySelector('.edit_textarea')) return;
-            const ta = mes.querySelector('#curEditTextarea, .edit_textarea');
-            const target = ta || mes;
-            const chatRect = chatEl.getBoundingClientRect();
-            const rect = target.getBoundingClientRect();
-            const outOfView = rect.bottom < chatRect.top + 24 || rect.top > chatRect.bottom - 24;
-            if (outOfView) {
-                chatEl.scrollTop += (rect.top - chatRect.top - 16);
-            }
-            if (performance.now() - start < durationMs) {
-                anchorRaf = requestAnimationFrame(step);
-            }
+        const headerEl = mes.querySelector(':scope > .mes_block > .ch_name') || mes;
+        pendingEdit = {
+            mes,
+            headerEl,
+            headerRel: headerEl.getBoundingClientRect().top - chatRect.top,
         };
-        anchorRaf = requestAnimationFrame(step);
     };
 
-    const lockBeforeEdit = (mes) => {
-        if (!mes || !chatEl.contains(mes)) return;
-        releaseGuard();
-        const h = mes.offsetHeight;
-        if (h > 120) {
-            guardedMes = mes;
-            mes.style.minHeight = `${h}px`;
-            releaseTimer = window.setTimeout(() => {
-                if (guardedMes === mes && mes.querySelector('.edit_textarea')) {
-                    guardedMes.style.minHeight = `${Math.max(chatEl.clientHeight, 320)}px`;
-                } else {
-                    releaseGuard();
-                }
-                scrollToEditTarget(mes, true);
-                keepEditAnchored(mes, 1500);
-            }, 180);
+    const restoreEditAnchor = (pe, ta) => {
+        if (!pe || !pe.mes || !pe.mes.isConnected || !pe.mes.contains(ta)) return;
+        const chatRect = chatEl.getBoundingClientRect();
+        const curRel = pe.headerEl && pe.headerEl.isConnected
+            ? pe.headerEl.getBoundingClientRect().top - chatRect.top
+            : pe.mes.getBoundingClientRect().top - chatRect.top;
+        const delta = curRel - pe.headerRel;
+        if (Math.abs(delta) > 2) {
+            chatEl.scrollTop += delta;
         }
+    };
+
+    // 仅做“最小幅度”滚动让编辑框进入聊天区可见范围；已在视口内则完全不滚
+    const revealEditTextarea = (ta) => {
+        if (!ta || !ta.isConnected || userInteracted) return;
+        const chatRect = chatEl.getBoundingClientRect();
+        if (!(chatRect.height > 40)) return;
+        const taRect = ta.getBoundingClientRect();
+        const topLimit = chatRect.top + 10;
+        const bottomLimit = chatRect.bottom - 12;
+        const visibleH = bottomLimit - topLimit;
+        if (taRect.height > visibleH) {
+            // 整框比可视区还高：优先露出编辑框顶部（框内滚动由 textarea 自己处理）
+            if (taRect.top < topLimit || taRect.top > topLimit + 48) {
+                chatEl.scrollTop += taRect.top - topLimit;
+            }
+            return;
+        }
+        if (taRect.bottom > bottomLimit) {
+            chatEl.scrollTop += taRect.bottom - bottomLimit;
+        } else if (taRect.top < topLimit) {
+            chatEl.scrollTop += taRect.top - topLimit;
+        }
+    };
+
+    const scheduleReveal = (ta, pe) => {
+        clearSettle();
+        userInteracted = false;
+        const run = (withAnchor) => {
+            if (userInteracted || !ta.isConnected) return;
+            if (withAnchor) restoreEditAnchor(pe, ta);
+            revealEditTextarea(ta);
+        };
+        settleRaf = requestAnimationFrame(() => run(true));
+        for (const delay of [60, 180, 400]) {
+            settleTimers.push(setTimeout(() => run(false), delay));
+        }
+    };
+
+    const onUserInteract = () => {
+        userInteracted = true;
+        clearSettle();
     };
 
     const onClickCapture = (e) => {
         if (!settings.enabled) return;
-        const editBtn = e.target?.closest?.('.mes_edit');
+        const editBtn = e.target?.closest?.('.mes_edit, .mes_reasoning_edit');
         if (editBtn) {
-            lockBeforeEdit(editBtn.closest('#chat > .mes'));
+            recordEditStart(editBtn.closest('#chat > .mes'));
             return;
         }
         if (e.detail >= 2) {
             const mes = e.target?.closest?.('#chat > .mes');
             if (mes && !mes.querySelector('.edit_textarea')) {
-                lockBeforeEdit(mes);
+                recordEditStart(mes);
             }
         }
     };
 
-    let lastHandledTa = null;
     const mo = typeof MutationObserver === 'function' ? new MutationObserver(() => {
         if (!settings.enabled) return;
-        const ta = chatEl.querySelector('#curEditTextarea, .edit_textarea');
+        const ta = chatEl.querySelector('#curEditTextarea, .edit_textarea, .reasoning_edit_textarea');
+        setRootFlag('stNsEditing', Boolean(ta));
+        setRootFlag('stNsReasoningEditing', Boolean(chatEl.querySelector('.reasoning_edit_textarea')));
         if (ta && ta !== lastHandledTa) {
             lastHandledTa = ta;
-            const mes = ta.closest('#chat > .mes');
-            requestAnimationFrame(() => {
-                // 先在仍保留原 minHeight 时对齐到 ta，避免缩水跌回顶部唤醒大量离屏消息
-                scrollToEditTarget(mes, true);
-                if (guardedMes === mes) {
-                    clearTimeout(releaseTimer);
-                    releaseTimer = 0;
-                    guardedMes.style.minHeight = `${Math.max(chatEl.clientHeight, 320)}px`;
-                    scrollToEditTarget(mes, true);
-                }
-                keepEditAnchored(mes, 1500);
-            });
+            const pe = pendingEdit;
+            pendingEdit = null;
+            scheduleReveal(ta, pe);
         } else if (!ta) {
             lastHandledTa = null;
-            releaseGuard();
-            if (anchorRaf) {
-                cancelAnimationFrame(anchorRaf);
-                anchorRaf = 0;
-            }
+            pendingEdit = null;
+            clearSettle();
         }
     }) : null;
 
     chatEl.addEventListener('click', onClickCapture, { capture: true, passive: true });
+    chatEl.addEventListener('touchmove', onUserInteract, { passive: true, capture: true });
+    chatEl.addEventListener('wheel', onUserInteract, { passive: true, capture: true });
     if (mo) mo.observe(chatEl, { childList: true, subtree: true });
 
     return () => {
-        releaseGuard();
-        if (anchorRaf) cancelAnimationFrame(anchorRaf);
+        setRootFlag('stNsEditing', false);
+        setRootFlag('stNsReasoningEditing', false);
+        pendingEdit = null;
+        clearSettle();
         chatEl.removeEventListener('click', onClickCapture, { capture: true });
+        chatEl.removeEventListener('touchmove', onUserInteract, { capture: true });
+        chatEl.removeEventListener('wheel', onUserInteract, { capture: true });
         if (mo) mo.disconnect();
     };
 }
@@ -4962,6 +8179,7 @@ function activateOptimizers() {
     cleanupFns.push(installEditScrollGuard());
     cleanupFns.push(installScrollOptimizer());
     cleanupFns.push(installInstantLastFloor());
+    cleanupFns.push(installTieredRendering());
     cleanupFns.push(installInstantMenus());
     cleanupFns.push(installPanelIsolationSync());
     cleanupFns.push(installOffscreenIframeObserver());
@@ -5049,7 +8267,7 @@ function renderSettingsUi() {
                     <span>CDN 资源本地缓存（拦截并本地直出外网 JS/CSS/字体）</span>
                 </label>
                 <div class="st-ns-desc">当其他插件请求 jsDelivr/unpkg/GitHub Raw/zeoseven 等外网 CDN 时自动缓存到本地 IndexedDB，后续直接由本插件返回，无需再走外网。</div>
-                <div class="st-ns-row" style="margin-bottom:2px;">
+                <div class="st-ns-row st-ns-cdn-row" style="margin-bottom:2px;">
                     <span id="st_ns_cdn_stats" style="font-size:12px;opacity:0.85;">CDN 缓存统计中...</span>
                     <button id="st_ns_clear_cdn_cache" type="button" class="menu_button st-ns-btn-mini" style="margin-left:auto;">清空 CDN 缓存</button>
                 </div>
@@ -5066,19 +8284,34 @@ function renderSettingsUi() {
                 </label>
                 <label class="checkbox_label">
                     <input id="st_ns_auto_load_scroll" type="checkbox" ${settings.autoLoadOnScroll ? 'checked' : ''} />
-                    <span>上滑接近顶部自动无感加载历史消息</span>
+                    <span>滚动时按需升级占位楼层</span>
                 </label>
-                <div class="st-ns-desc">打开聊天时瞬开最后 2 楼并静默补齐；往上翻历史记录时自动预加载，无需手动点击按钮。</div>
+                <label class="checkbox_label">
+                    <input id="st_ns_tiered_rendering" type="checkbox" ${settings.tieredRendering !== false ? 'checked' : ''} />
+                    <span>三层渐进渲染（占位楼层 + 文字层 + 按需升级完整楼层）</span>
+                </label>
+                <div class="st-ns-desc">开启聊天时立即铺满全部历史楼层占位（真实楼层号 + 摘要），滚动经过先显示纯文本，停止滚动后再升级为完整楼层（含图片/iframe），不再批量插入完整 DOM。关闭后回退为旧的“显示更多消息”回填方式。</div>
+                <div class="st-ns-desc">“滚动时按需升级占位楼层”开启：滚动经过的占位楼层会自动升级为文字层/完整楼层；关闭后只升级当前视口附近的楼层。</div>
+                <label class="checkbox_label">
+                    <input id="st_ns_conflict_dialog" type="checkbox" ${settings.conflictDialog !== false ? 'checked' : ''} />
+                    <span>保存冲突时弹出确认框（新建副本聊天 / 刷新楼层 / 取消）</span>
+                </label>
+                <div class="st-ns-desc">数据安全层（内容哈希 CAS、写前快照、断崖/残片守卫）始终开启，不受上方总开关影响。</div>
+                <div class="st-ns-desc" id="st_ns_ext_compat_warn" style="display:none;color:var(--warning,#e0a030);"></div>
                 <div class="st-ns-row">
-                    <label for="st_ns_truncation_count">首屏最多渲染消息数</label>
+                    <button id="st_ns_cleanup_conflict_copies" type="button" class="menu_button">清理 7 天前的冲突副本</button>
+                </div>
+                <div class="st-ns-desc">只删除按“原名 - 冲突副本 #N - YYYYMMDD-HHmmss.jsonl”命名的副本文件，不会触碰正常聊天记录；点击后会先确认。</div>
+                <div class="st-ns-row">
+                    <label for="st_ns_truncation_count">空闲预热完整楼层预算</label>
                     <select id="st_ns_truncation_count" class="text_pole" style="width: auto; min-width: 110px;">
-                        <option value="15" ${settings.smartTruncationCount === 15 ? 'selected' : ''}>15 条（极速）</option>
-                        <option value="25" ${settings.smartTruncationCount === 25 ? 'selected' : ''}>25 条（推荐）</option>
-                        <option value="40" ${settings.smartTruncationCount === 40 ? 'selected' : ''}>40 条</option>
-                        <option value="60" ${settings.smartTruncationCount === 60 ? 'selected' : ''}>60 条</option>
+                        <option value="15" ${settings.smartTruncationCount === 15 ? 'selected' : ''}>15 楼（省内存）</option>
+                        <option value="25" ${settings.smartTruncationCount === 25 ? 'selected' : ''}>25 楼（推荐）</option>
+                        <option value="40" ${settings.smartTruncationCount === 40 ? 'selected' : ''}>40 楼</option>
+                        <option value="60" ${settings.smartTruncationCount === 60 ? 'selected' : ''}>60 楼（最顺滑）</option>
                     </select>
                 </div>
-                <div class="st-ns-desc">限制几十 MB 超大聊天打开时的首屏渲染数，历史消息可点上方“显示更多消息”按需加载。</div>
+                <div class="st-ns-desc">开启三层渐进渲染时：控制首屏及滚动停止后空闲时自动升级为完整楼层（含图片/iframe）的楼层预算，数值越大越顺滑但占用更高；关闭三层渐进渲染时，仍作为旧回填路径的截断条数上限。</div>
 
                 <label class="checkbox_label">
                     <input id="st_ns_chat_cv" type="checkbox" ${settings.chatVirtualization ? 'checked' : ''} />
@@ -6942,6 +10175,74 @@ function renderSettingsUi() {
     });
     bindCheckbox('st_ns_instant_last_floor', 'instantLastFloor');
     bindCheckbox('st_ns_auto_load_scroll', 'autoLoadOnScroll');
+    bindCheckbox('st_ns_tiered_rendering', 'tieredRendering');
+    bindCheckbox('st_ns_conflict_dialog', 'conflictDialog');
+
+    // 问题 23：检测已安装且已启用的“鸡尾酒+”——其快路径保存会重建请求并丢弃 X-ST-NS-Chat-Base 自定义头，
+    // 安全层 CAS 在该路径上不生效（断崖/完整性守卫仍生效），在设置页提示用户关闭其聊天保存优化。
+    // 注意：卸载扩展后 SillyTavern 不会删除 extension_settings 里的旧配置，不能仅凭配置对象存在就判定“已启用”，
+    // 必须通过 /api/extensions/discover 确认扩展目录仍安装、且未被禁用，避免卸载后残留配置造成误报。
+    (async () => {
+        try {
+            const warnEl = document.getElementById('st_ns_ext_compat_warn');
+            if (!warnEl) return;
+            const extSettingsRoot = globalThis.extension_settings || globalThis.SillyTavern?.getContext?.()?.extensionSettings;
+            const cpCfg = extSettingsRoot?.['cocktail-plus'] || extSettingsRoot?.['third-party']?.['cocktail-plus'];
+            if (!cpCfg || cpCfg.enabled === false) return;
+            const disabledList = Array.isArray(extSettingsRoot?.disabledExtensions) ? extSettingsRoot.disabledExtensions : [];
+            if (disabledList.includes('third-party/cocktail-plus') || disabledList.includes('cocktail-plus')) return;
+            let installed = false;
+            try {
+                const res = await fetch('/api/extensions/discover', { headers: getRequestHeaders() });
+                if (res.ok) {
+                    const list = await res.json();
+                    installed = Array.isArray(list) && list.some((e) => {
+                        const n = String(e?.name || '');
+                        return n === 'third-party/cocktail-plus' || n === 'cocktail-plus' || n.endsWith('/cocktail-plus');
+                    });
+                }
+            } catch { /* ignore */ }
+            if (!installed) {
+                // 接口不可用时退回检查页面是否真的加载了鸡尾酒+脚本，避免残留配置误报
+                installed = [...document.querySelectorAll('script[src]')].some((s) => /cocktail-plus/i.test(s.getAttribute('src') || ''));
+            }
+            if (!installed) return;
+            warnEl.style.display = '';
+            warnEl.textContent = '检测到“鸡尾酒+”已启用：它的聊天保存快路径会丢弃本插件的 X-ST-NS-Chat-Base 请求头，导致内容哈希 CAS 对该路径不生效（断崖/完整性守卫仍生效）。建议在“鸡尾酒+”面板中关闭聊天保存优化，或保存后核对无冲突弹窗。';
+        } catch { /* ignore */ }
+    })();
+
+    document.getElementById('st_ns_cleanup_conflict_copies')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        const ok = typeof globalThis.confirm === 'function'
+            ? globalThis.confirm('将删除 7 天前创建的“冲突副本”聊天文件（不会影响正常聊天），确定继续？')
+            : true;
+        if (!ok) return;
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '正在清理...';
+        try {
+            const res = await fetch('/api/plugins/st-native-smooth-server/conflict-copies/cleanup', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({ olderThanDays: 7 }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            const deleted = Number(data?.deletedCount) || 0;
+            const kept = Number(data?.keptCount) || 0;
+            if (globalThis.toastr?.success) {
+                globalThis.toastr.success(`已清理 ${deleted} 个旧冲突副本（保留 ${kept} 个近期副本）`, '酒馆伴侣', { timeOut: 3500 });
+            }
+        } catch (err) {
+            if (globalThis.toastr?.error) {
+                globalThis.toastr.error(`清理冲突副本失败：${err?.message || err}`, '酒馆伴侣');
+            }
+        } finally {
+            btn.disabled = false;
+            btn.textContent = prev;
+        }
+    });
     bindCheckbox('st_ns_scroll_opt', 'scrollOpt');
     bindCheckbox('st_ns_typing_opt', 'typingOpt');
     bindCheckbox('st_ns_snappy', 'snappyUi');
@@ -7118,6 +10419,132 @@ function startDiagnosticsMonitor() {
     });
 }
 
+/**
+ * 消除/改写高开销 :has() 选择器（手机性能关键）
+ * 实测：64MB 658 楼聊天页共 2.2 万 DOM 节点、300+ 条 :has() 规则时，任何一次样式改动
+ * （例如键盘弹起写 --st-ns-ime-lift、输入框聚焦、聊天 padding 变化）都会触发整页样式重算，
+ * 单次约 700ms~1s，导致键盘展开/收起卡顿数秒。
+ * 这里只改写少数锚定在 body/#chat 等高层的 :has() 规则为 JS 维护的根标记等价选择器，
+ * 不改动任何扩展/主题自身代码。
+ */
+function installHasSelectorOptimizer() {
+    if (globalThis.__stNsHasOptInstalled) {
+        try { globalThis.__stNsRefreshHasFlags?.(); } catch { /* ignore */ }
+        return;
+    }
+    globalThis.__stNsHasOptInstalled = true;
+    const patched = new WeakSet();
+    const rewritePart = (part) => {
+        const p = part.trim();
+        if (!p.includes(':has(')) return p;
+        if (p.includes('body:has(.drawer-content.maximized)') && p.includes('#top-settings-holder')) {
+            return 'html[data-st-ns-css-drawer-maximized="1"] #top-settings-holder';
+        }
+        if (p.includes('body:has(.drawer-content.open)') && p.includes('#top-settings-holder')) {
+            return 'html[data-st-ns-css-drawer-open="1"] #top-settings-holder';
+        }
+        if (p.includes('body:has(#character_popup.open)') && p.includes('#top-settings-holder')) {
+            return 'html[data-st-ns-css-char-popup="1"] #top-settings-holder';
+        }
+        if (p.includes('#chat:not([data-show-hidden-reasoning="true"])') && p.includes(':has(.reasoning_edit_textarea)')) {
+            return p
+                .replace(/#chat:not\(\[data-show-hidden-reasoning="true"\]\):not\(:has\(\.reasoning_edit_textarea\)\)/, 'html:not([data-st-ns-reasoning-editing="1"]) #chat:not([data-show-hidden-reasoning="true"])');
+        }
+        return p;
+    };
+    const patchRule = (rule) => {
+        try {
+            if (!rule || typeof rule.selectorText !== 'string' || patched.has(rule)) return;
+            const sel = rule.selectorText;
+            if (!sel.includes(':has(')) return;
+            const parts = sel.split(',');
+            let changed = false;
+            const nextParts = parts.map((part) => {
+                const next = rewritePart(part);
+                if (next !== part.trim()) changed = true;
+                return next;
+            });
+            if (!changed) return;
+            rule.selectorText = nextParts.join(', ');
+            patched.add(rule);
+        } catch { /* ignore */ }
+    };
+    const walk = (rules) => {
+        if (!rules) return;
+        for (const rule of Array.from(rules)) {
+            try {
+                if (rule.selectorText) patchRule(rule);
+                if (rule.cssRules && rule.cssRules.length) walk(rule.cssRules);
+            } catch { /* ignore */ }
+        }
+    };
+    const runPatch = () => {
+        for (const ss of Array.from(document.styleSheets)) {
+            try { walk(ss.cssRules); } catch { /* cross-origin */ }
+        }
+    };
+    const setRootAttr = (key, active) => {
+        const root = document.documentElement;
+        if (active) {
+            if (!root.hasAttribute(key)) root.setAttribute(key, '1');
+        } else if (root.hasAttribute(key)) {
+            root.removeAttribute(key);
+        }
+    };
+    const computeFlags = () => {
+        try {
+            let anyMax = false;
+            let anyOpen = false;
+            let topOpenPanel = false;
+            document.querySelectorAll('.drawer-content').forEach((el) => {
+                const cl = el.classList;
+                if (cl.contains('maximized')) anyMax = true;
+                if (cl.contains('open')) anyOpen = true;
+                if (cl.contains('openDrawer') && !cl.contains('fillLeft') && !cl.contains('fillRight') && el.closest('#top-settings-holder')) topOpenPanel = true;
+            });
+            const cp = document.getElementById('character_popup');
+            const cpOpen = Boolean(cp && cp.classList.contains('open'));
+            setRootAttr('data-st-ns-css-drawer-maximized', anyMax && topOpenPanel);
+            setRootAttr('data-st-ns-css-drawer-open', anyOpen && topOpenPanel);
+            setRootAttr('data-st-ns-css-char-popup', cpOpen && topOpenPanel);
+        } catch { /* ignore */ }
+    };
+    globalThis.__stNsRefreshHasFlags = computeFlags;
+    const bindDaoyuan = () => {
+        try {
+            const orb = document.getElementById('daoyuan-feature-orb');
+            setRootAttr('data-st-ns-daoyuan-hud-hidden', Boolean(orb && orb.getAttribute('aria-expanded') === 'false'));
+        } catch { /* ignore */ }
+    };
+    // 只观察抽屉/角色弹窗/悬浮球自身的 class 变化（不观察整棵 body 子树，避免聊天渲染时高频触发）
+    const classObs = new MutationObserver(() => { computeFlags(); bindDaoyuan(); });
+    const bindTargets = () => {
+        try {
+            classObs.disconnect();
+            document.querySelectorAll('.drawer-content').forEach((el) => classObs.observe(el, { attributes: true, attributeFilter: ['class'] }));
+            const cp = document.getElementById('character_popup');
+            if (cp) classObs.observe(cp, { attributes: true, attributeFilter: ['class'] });
+            const orb = document.getElementById('daoyuan-feature-orb');
+            if (orb) classObs.observe(orb, { attributes: true, attributeFilter: ['aria-expanded'] });
+        } catch { /* ignore */ }
+    };
+    const bodyChildObs = new MutationObserver(() => { bindTargets(); computeFlags(); bindDaoyuan(); });
+    const refreshAll = () => { runPatch(); computeFlags(); bindTargets(); bindDaoyuan(); };
+    runPatch();
+    computeFlags();
+    bindTargets();
+    bindDaoyuan();
+    try { bodyChildObs.observe(document.body, { childList: true }); } catch { /* ignore */ }
+    // 扩展样式表可能在稍后注入（动态 style/link）：延迟与 APP_READY 再扫一遍
+    window.setTimeout(runPatch, 800);
+    window.setTimeout(refreshAll, 3000);
+    try {
+        if (typeof eventSource !== 'undefined' && eventSource?.on && typeof event_types !== 'undefined') {
+            eventSource.on(event_types.APP_READY, refreshAll);
+        }
+    } catch { /* ignore */ }
+}
+
 function installEventStagger() {
     if (globalThis.__stNsEventStaggerInstalled || !eventSource || typeof eventSource.emit !== 'function') return;
     globalThis.__stNsEventStaggerInstalled = true;
@@ -7125,33 +10552,39 @@ function installEventStagger() {
     const origEmit = eventSource.emit.bind(eventSource);
     const activeEventTokens = new Map();
     const yieldFrame = (extraMs = 0) => new Promise((resolve) => {
-        if (extraMs > 0) {
-            setTimeout(() => {
-                if (typeof requestAnimationFrame === 'function') {
-                    requestAnimationFrame(() => setTimeout(resolve, 0));
-                } else {
-                    resolve();
-                }
-            }, extraMs);
-            return;
-        }
-        if (typeof requestAnimationFrame === 'function') {
-            requestAnimationFrame(() => setTimeout(resolve, 0));
-        } else {
-            setTimeout(resolve, 16);
-        }
+        let settled = false;
+        const done = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+        };
+        const waitRaf = () => {
+            // 页面切到后台（如手机切到 Termux / 锁屏）时 Android 浏览器会完全暂停 requestAnimationFrame，
+            // 只等 rAF 会让 CHAT_CHANGED 监听链永久卡在 await 上（同步提示一直不消失、发送锁不解）；
+            // 这里改为 rAF 与超时兜底赛跑：前台约一帧继续，后台最迟 300ms 继续。
+            if (typeof requestAnimationFrame === 'function' && !document.hidden) {
+                requestAnimationFrame(() => setTimeout(done, 0));
+                setTimeout(done, 300);
+            } else {
+                setTimeout(done, 16);
+            }
+        };
+        if (extraMs > 0) setTimeout(waitRaf, extraMs);
+        else waitRaf();
     });
 
     // 前端助手 (JS-Slash-Runner) 的 better_message_to_load 会监听以下事件，并根据 power_user.chat_truncation
-    // 删除 #chat 中多余的旧楼层。我们为了秒开把 chat_truncation 设为 2，若不加保护，每次发送/生成结束/删除楼层都会：
+    // 删除 #chat 中多余的旧楼层。我们为了秒开把 chat_truncation 设为 2，若不加保护，每次发送/生成结束都会：
     // 1) 把 DOM 裁剪到只剩最后 2 条 → 页面高度骤减，视角跳到很上面、尾楼被推走；
     // 2) 被删楼层的 iframe runtime 仍留在前端助手 store 中，之后滚回去重加载时被判定“已渲染”而不再挂载 iframe，
     //    导致召回等 ```html 楼层变成原始代码块（半截前端代码）。
     // 因此在派发这些事件期间临时抬高 chat_truncation（让前端助手的裁剪成为 no-op），事件链结束后恢复。
+    // 注意：绝不能把 MESSAGE_DELETED 加进来——前端助手在 MESSAGE_DELETED 时的 NN() 会用当前 chat_truncation
+    // 计算“缺失楼层”并逐楼渲染：抬高到 1000000 会让它把 0..首楼 的几百个占位全部重新渲染成完整 .mes，
+    // 64MB 聊天直接卡死并崩溃（删楼后视频停、页面空白、刷新消息仍在的根因）。
     const TRUNCATION_GUARD_EVENTS = new Set([
         event_types.USER_MESSAGE_RENDERED,
         event_types.CHARACTER_MESSAGE_RENDERED,
-        event_types.MESSAGE_DELETED,
     ].filter(Boolean));
 
     eventSource.emit = async function stNsEmit(event, ...args) {
@@ -7186,6 +10619,7 @@ function installEventStagger() {
         activeEventTokens.set(event, eventToken);
         if (event === event_types.CHAT_CHANGED) {
             globalThis.__stNsChatSyncing = true;
+            globalThis.__stNsChatSyncStartedAt = performance.now();
         }
 
         const listeners = this.events[event].slice();
@@ -7233,6 +10667,7 @@ function installEventStagger() {
         } finally {
             if (event === event_types.CHAT_CHANGED && activeEventTokens.get(event) === eventToken) {
                 globalThis.__stNsChatSyncing = false;
+                try { globalThis.__stNsOnChatSyncSettled?.(); } catch { /* ignore */ }
             }
         }
     };
@@ -7350,6 +10785,7 @@ function installAutoRestoreLastChat() {
     };
 
     const recordCurrentChat = (useKeepalive = false) => {
+        if (!settings.enabled) return;
         if (selected_group) {
             const gFile = getCurrentChatId?.() || '';
             if (!gFile) return;
@@ -7483,6 +10919,41 @@ function installAnimatedBgOptimizer() {
     let activeWebpUrl = '';
     let isSelfMutating = false;
     const posterMemCache = new Map();
+    const decodeExtCache = new Map();
+    const blurPreblurCache = new Map();
+    let lastBlurSource = '';
+
+    // v0.7 effectiveBg 启动快照（6.6.3）：syncBootLock / saveCurrentPosterFrame / captureCompanionPoster / restoreToNativeBg 共用
+    const writeEffectiveBg = (patch = {}) => {
+        try {
+            const prevRaw = localStorage.getItem(EFFECTIVE_BG_LS_KEY);
+            const prev = prevRaw ? JSON.parse(prevRaw) : {};
+            const next = {
+                mode: 'native',
+                posterKey: '',
+                posterPath: '',
+                time: 0,
+                posterRef: '',
+                ...(prev && typeof prev === 'object' ? prev : {}),
+                ...patch,
+                enabled: settings.enabled !== false,
+                updatedAt: Date.now(),
+            };
+            localStorage.setItem(EFFECTIVE_BG_LS_KEY, JSON.stringify(next));
+        } catch { /* ignore */ }
+    };
+    const readEffectiveBg = () => {
+        try {
+            const raw = localStorage.getItem(EFFECTIVE_BG_LS_KEY);
+            return raw ? JSON.parse(raw) : null;
+        } catch { return null; }
+    };
+    const resolveEffectiveBgMode = () => {
+        if (!settings.enabled) return 'native';
+        if (getActivePlaylistMode() !== 'none' && !playlistFallbackActive) return 'playlist';
+        if (resolveCompanionVideoUrl()) return 'companion';
+        return 'native';
+    };
 
     eventSource.once(event_types.APP_READY, () => {
         appReadyAt = performance.now();
@@ -7665,22 +11136,57 @@ function installAnimatedBgOptimizer() {
         img.src = url;
     };
 
+    // P7：由“APP_READY 后固定 8 秒”改为“首屏聊天 settle 或空闲”触发（保留最短 1.5s 防抖）
     const isStartupBusy = () => {
         if (!appReadyAt) return true;
-        if (performance.now() - appReadyAt < 8000) return true;
+        const elapsed = performance.now() - appReadyAt;
+        if (elapsed < 1500) return true;
         if (globalThis.__stNsChatSyncing) return true;
         if (typeof globalThis.__stNsPendingFullLoad === 'function' && globalThis.__stNsPendingFullLoad()) return true;
+        if (globalThis.__stNsPreviewActive) return true;
+        if (globalThis.__stNsChatSettled === false && elapsed < 6000) return true;
         return false;
     };
 
     let unlockAudioAttached = false;
+    let bgVideoAudioUnlocked = false;
     const clearBlurFill = () => {
         const oldBlur = document.getElementById('st_ns_bg_blur_fill');
         if (oldBlur) oldBlur.remove();
     };
 
+    // P2：将当前帧预模糊为 64px 小图再拉伸铺满，替代整屏 CSS blur(24px) 的高昂 GPU 合成成本
+    const preblurSmallFrame = (src) => new Promise((resolve) => {
+        if (!src) { resolve(''); return; }
+        if (blurPreblurCache.has(src)) { resolve(blurPreblurCache.get(src)); return; }
+        try {
+            const img = new Image();
+            img.decoding = 'async';
+            img.onload = () => {
+                try {
+                    const w = 64;
+                    const h = Math.max(1, Math.round(w * (img.naturalHeight || 1) / Math.max(1, img.naturalWidth || 1)));
+                    const c = document.createElement('canvas');
+                    c.width = w;
+                    c.height = h;
+                    const ctx = c.getContext('2d');
+                    if (!ctx) { resolve(''); return; }
+                    ctx.filter = 'blur(6px)';
+                    ctx.drawImage(img, 0, 0, w, h);
+                    const out = c.toDataURL('image/jpeg', 0.72);
+                    if (blurPreblurCache.size > 6) blurPreblurCache.clear();
+                    blurPreblurCache.set(src, out || '');
+                    resolve(out || '');
+                } catch { resolve(''); }
+            };
+            img.onerror = () => resolve('');
+            img.src = src;
+        } catch { resolve(''); }
+    });
+
     const setBlurFill = (posterDataUrl) => {
         if (!posterDataUrl) {
+            lastBlurSource = '';
             clearBlurFill();
             return;
         }
@@ -7692,9 +11198,16 @@ function installAnimatedBgOptimizer() {
             img.alt = '';
             bg1.insertBefore(img, bg1.firstChild);
         }
-        if (img.src !== posterDataUrl) {
-            img.src = posterDataUrl;
-        }
+        lastBlurSource = posterDataUrl;
+        // P1：当前帧已就绪时直接复用，resize/重排不再抓帧或重设 src
+        if (img.dataset.stNsBlurSource === posterDataUrl && img.getAttribute('src')) return;
+        img.dataset.stNsBlurSource = posterDataUrl;
+        preblurSmallFrame(posterDataUrl).then((small) => {
+            if (!img.isConnected || lastBlurSource !== posterDataUrl) return;
+            const targetSrc = small || posterDataUrl;
+            if (img.getAttribute('src') !== targetSrc) img.setAttribute('src', targetSrc);
+            img.classList.toggle('is-preblurred', !!small);
+        });
     };
 
     const syncZeroBlurFlag = (mounted) => {
@@ -7750,6 +11263,8 @@ function installAnimatedBgOptimizer() {
 
     const prewarmNextVideoElement = (nextVideoUrl, nextItem = null) => {
         if (!nextVideoUrl) return;
+        // P3：生成中暂停预热，避免与当前视频抢占第二个硬解/带宽
+        if (isStGenerationActive() && settings.pausePrefetchDuringGen !== false) return;
         let nextEl = document.getElementById('st_ns_bg_video_next');
         if (nextEl && nextEl.getAttribute('src') === nextVideoUrl) return;
         if (nextEl) removeVideoNodeSafely(nextEl);
@@ -7771,11 +11286,11 @@ function installAnimatedBgOptimizer() {
             if (savedTime > 1 && Number.isFinite(nextEl.duration) && savedTime < nextEl.duration - 1.5) {
                 try { nextEl.currentTime = savedTime; } catch { /* ignore */ }
             }
-            if (nextEl.videoWidth > 0) applyVideoFitAndRotation(nextEl);
+            // P3：loadedmetadata 不再 fit/抓帧，只在 loadeddata 做一次布局且不抓帧（模糊帧等切主后再设）
         }, { once: true });
         nextEl.addEventListener('loadeddata', () => {
             nextEl.dataset.stNsPrewarmReady = '1';
-            if (nextEl.videoWidth > 0) applyVideoFitAndRotation(nextEl);
+            if (nextEl.videoWidth > 0) applyVideoFitAndRotation(nextEl, '', { skipGrab: true });
             // 静音预解码第一帧画面后立刻暂停，切换时 0ms 直接接管出画
             try {
                 const p = nextEl.play();
@@ -7881,26 +11396,39 @@ function installAnimatedBgOptimizer() {
                 } catch { /* ignore */ }
             };
 
-            let compSavedTime = getSavedProgressForPath(compKey);
+            // V2：恢复时间取 max(compCache.time, 进度表, poster meta)，避免崩溃/后台被杀后进度回退到很早位置
+            const progressSavedTime = getSavedProgressForPath(compKey);
+            let compSavedTime = progressSavedTime;
             const compCache = readPosterCache(COMP_POSTER_CACHE_LS_KEY);
+            let compMetaTime = 0;
+            let compMetaUpdatedAt = 0;
             if (compCache?.path === compKey && Number.isFinite(compCache.time) && compCache.time >= 0) {
-                compSavedTime = compCache.time;
-            } else {
-                try {
-                    const rawMeta = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
-                    if (rawMeta) {
-                        const meta = JSON.parse(rawMeta);
-                        if (meta?.path === compKey && Number.isFinite(meta.time) && meta.time >= 0) {
-                            compSavedTime = meta.time;
-                        }
-                    }
-                } catch { /* ignore */ }
+                compSavedTime = Math.max(compSavedTime, compCache.time);
             }
+            try {
+                const rawMeta = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
+                if (rawMeta) {
+                    const meta = JSON.parse(rawMeta);
+                    if (meta?.path === compKey && Number.isFinite(meta.time) && meta.time >= 0) {
+                        compMetaTime = meta.time;
+                        compMetaUpdatedAt = Number(meta.updatedAt) || 0;
+                        compSavedTime = Math.max(compSavedTime, meta.time);
+                    }
+                }
+            } catch { /* ignore */ }
+            const compProgressNewerThanPoster = progressSavedTime > 3 && (
+                !(compCache?.path === compKey && Number.isFinite(compCache.time)) || (progressSavedTime - compCache.time) > 3
+            );
 
             let compRestored = !(compSavedTime > 1);
             let compLastPersistAt = 0;
-            const captureCompanionPoster = () => {
+            let compLastCaptureAt = 0;
+            let compCaptureTimer = 0;
+            const captureCompanionPoster = (opts = {}) => {
                 if (!video.isConnected || video.readyState < 2 || getActivePlaylistMode() !== 'none') return;
+                const nowTs = Date.now();
+                if (!opts.force && nowTs - compLastCaptureAt < 1000) return;
+                compLastCaptureAt = nowTs;
                 const t = Math.max(0, Math.floor(video.currentTime || 0));
                 const frame = grabFrameFromVideoElement(video, 480, false);
                 if (!frame) return;
@@ -7911,7 +11439,7 @@ function installAnimatedBgOptimizer() {
                     name: compName,
                     time: t,
                     poster: safePoster,
-                    updatedAt: Date.now(),
+                    updatedAt: nowTs,
                 });
                 try {
                     localStorage.setItem(VIDEO_RESUME_POSTER_META_LS_KEY, JSON.stringify({
@@ -7919,7 +11447,7 @@ function installAnimatedBgOptimizer() {
                         path: compKey,
                         name: compName,
                         time: t,
-                        updatedAt: Date.now(),
+                        updatedAt: nowTs,
                     }));
                     localStorage.setItem(VIDEO_RESUME_PATH_LS_KEY, compKey);
                     if (compName) localStorage.setItem(VIDEO_RESUME_NAME_LS_KEY, compName);
@@ -7929,7 +11457,23 @@ function installAnimatedBgOptimizer() {
                     }
                 } catch { /* ignore */ }
                 setSavedProgressForPath(compKey, t, true);
-                savePoster(compKey, frame).catch(() => {});
+                savePoster(compKey, frame).then((shortUrl) => {
+                    if (typeof shortUrl === 'string' && shortUrl.startsWith('/api/')) {
+                        writeEffectiveBg({ mode: 'companion', posterKey: compKey, posterPath: compKey, time: t, posterRef: shortUrl });
+                        if (settings.videoResumePoster !== shortUrl) {
+                            settings.videoResumePoster = shortUrl;
+                            saveSettingsDebounced();
+                        }
+                    }
+                }).catch(() => {});
+                writeEffectiveBg({ mode: 'companion', posterKey: compKey, posterPath: compKey, time: t, posterRef: safePoster || frame });
+            };
+            const scheduleCompanionCapture = (delayMs = 900, force = false) => {
+                clearTimeout(compCaptureTimer);
+                compCaptureTimer = window.setTimeout(() => {
+                    compCaptureTimer = 0;
+                    captureCompanionPoster({ force });
+                }, delayMs);
             };
 
             video.onloadedmetadata = () => {
@@ -7949,9 +11493,22 @@ function installAnimatedBgOptimizer() {
                     localStorage.setItem(VIDEO_RESUME_PATH_LS_KEY, compKey);
                     localStorage.setItem(VIDEO_RESUME_TIME_LS_KEY, String(t));
                 } catch { /* ignore */ }
+                // V2：播放中每 30s 兜底刷新一次静止帧，与播放列表对齐
+                if (now - compLastCaptureAt >= 30000 && video.readyState >= 2 && !video.paused) {
+                    scheduleCompanionCapture(60, true);
+                }
             };
             video.onloadeddata = () => {
-                window.setTimeout(captureCompanionPoster, 900);
+                scheduleCompanionCapture(compProgressNewerThanPoster ? 300 : 900, compProgressNewerThanPoster);
+            };
+            video.onplaying = () => {
+                scheduleCompanionCapture(800, false);
+            };
+            video.onseeked = () => {
+                scheduleCompanionCapture(400, false);
+            };
+            video.onpause = () => {
+                scheduleCompanionCapture(80, true);
             };
             globalThis.__stNsActiveBeaconVideo = {
                 mode: 'companion',
@@ -7959,7 +11516,7 @@ function installAnimatedBgOptimizer() {
                 sid: '',
                 posterKey: compKey,
                 getTime: () => (video && Number.isFinite(video.currentTime) ? video.currentTime : 0),
-                captureOnHide: captureCompanionPoster,
+                captureOnHide: () => captureCompanionPoster({ force: true }),
             };
         } else if (!playlistMode) {
             video.onloadedmetadata = null;
@@ -7995,26 +11552,37 @@ function installAnimatedBgOptimizer() {
             video.style.zIndex = '';
         }
 
-        video.play().catch(() => {
-            // 浏览器阻止未交互前的有声自动播放时，先静音保证画面流畅播放，首次点击/按键后自动恢复声音
-            video.muted = true;
-            video.play().catch(() => {});
-            if (wantSound && !unlockAudioAttached) {
-                unlockAudioAttached = true;
-                const unlock = () => {
-                    unlockAudioAttached = false;
+        const installBgVideoAudioUnlock = () => {
+            if (unlockAudioAttached) return;
+            unlockAudioAttached = true;
+            const handler = (ev) => {
+                try {
+                    if (!settings.enabled || !settings.mp4BgSound) return;
+                    const tgt = ev?.target;
+                    if (tgt && typeof tgt.closest === 'function'
+                        && tgt.closest('#st_ns_player_bar, .st-ns-player-bar, #st_ns_pl_pop, button, input, textarea, select, a, .menu_button, .st-ns-pb-btn')) return;
                     const v = document.getElementById('st_ns_bg_video');
-                    if (v && settings.mp4BgSound) {
-                        v.muted = false;
-                        v.volume = Math.max(0, Math.min(1, Number(settings.mp4BgVolume) ?? 0.5));
-                        if (v.paused) v.play().catch(() => {});
-                    }
-                    document.removeEventListener('pointerdown', unlock, true);
-                    document.removeEventListener('keydown', unlock, true);
-                };
-                document.addEventListener('pointerdown', unlock, { capture: true, once: true, passive: true });
-                document.addEventListener('keydown', unlock, { capture: true, once: true, passive: true });
+                    if (!v) return;
+                    const targetVol = Math.max(0, Math.min(1, Number(settings.mp4BgVolume) ?? 0.5));
+                    if (Math.abs(v.volume - targetVol) > 0.001) v.volume = targetVol;
+                    if (v.muted) v.muted = false;
+                    if (v.paused && !v.ended) v.play().catch(() => {});
+                    bgVideoAudioUnlocked = true;
+                } catch { /* ignore */ }
+            };
+            // 手机端 pointerdown 早于“用户激活”生效，改为在抬手/点击/按键等已获得激活的时机恢复声音
+            for (const evt of ['pointerup', 'touchend', 'click', 'keydown']) {
+                document.addEventListener(evt, handler, { capture: true, passive: true });
             }
+            globalThis.__stNsBgAudioUnlockHandler = handler;
+        };
+        video.play().catch(() => {
+            // 浏览器阻止未交互前的有声自动播放时，先静音保证画面流畅播放，首次有效触摸/点击后自动恢复声音
+            if (!bgVideoAudioUnlocked) {
+                video.muted = true;
+                video.play().catch(() => {});
+            }
+            if (wantSound) installBgVideoAudioUnlock();
         });
     };
 
@@ -8024,6 +11592,11 @@ function installAnimatedBgOptimizer() {
         if (document.hidden) {
             v.pause();
         } else {
+            if (settings.enabled && settings.mp4BgSound) {
+                const targetVol = Math.max(0, Math.min(1, Number(settings.mp4BgVolume) ?? 0.5));
+                if (Math.abs(v.volume - targetVol) > 0.001) v.volume = targetVol;
+                if (bgVideoAudioUnlocked) v.muted = false;
+            }
             v.play().catch(() => {});
         }
     }, { passive: true });
@@ -8071,11 +11644,20 @@ function installAnimatedBgOptimizer() {
                     localStorage.removeItem(PLAYLIST_POSTER_LS_KEY);
                     localStorage.removeItem(PLAYLIST_POSTER_PATH_LS_KEY);
                 }
+                const effMode = resolveEffectiveBgMode();
+                const resolvedPath = posterPath || settings.videoResumePath || localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || '';
+                writeEffectiveBg({
+                    mode: effMode === 'native' && poster ? 'playlist' : effMode,
+                    posterKey: resolvedPath,
+                    posterPath: resolvedPath,
+                    posterRef: poster || '',
+                });
             } else {
                 delete document.documentElement.dataset.stNsPlaylistBoot;
                 document.documentElement.style.removeProperty('--st-ns-playlist-poster');
                 localStorage.removeItem(PLAYLIST_POSTER_LS_KEY);
                 localStorage.removeItem(PLAYLIST_POSTER_PATH_LS_KEY);
+                writeEffectiveBg({ mode: 'native', posterKey: '', posterPath: '', posterRef: '', time: 0 });
             }
         } catch { /* ignore */ }
     };
@@ -8195,7 +11777,10 @@ function installAnimatedBgOptimizer() {
         if (getActivePlaylistMode() !== 'none' && !playlistFallbackActive) {
             try {
                 const plCache = JSON.parse(localStorage.getItem(PL_POSTER_CACHE_LS_KEY) || 'null');
-                if (plCache?.poster) syncBootLock(true, plCache.poster, plCache.path || '');
+                const activePath = (() => { try { return localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || settings.videoResumePath || ''; } catch { return settings.videoResumePath || ''; } })();
+                if (plCache?.poster && (!activePath || !plCache.path || plCache.path === activePath)) {
+                    syncBootLock(true, plCache.poster, plCache.path || activePath);
+                }
             } catch { /* ignore */ }
             return;
         }
@@ -8517,7 +12102,10 @@ function installAnimatedBgOptimizer() {
         if (el) el.textContent = text;
     };
 
+    // P8：按扩展名缓存硬件解码探测结果，避免 addToPlaylist 逐项创建 <video> 探测
     const canHardwareDecodeExt = (ext) => {
+        const key = String(ext || '').toLowerCase();
+        if (decodeExtCache.has(key)) return decodeExtCache.get(key);
         const probe = document.createElement('video');
         const mimeMap = {
             '.mp4': 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
@@ -8525,13 +12113,22 @@ function installAnimatedBgOptimizer() {
             '.webm': 'video/webm; codecs="vp9, opus"',
             '.mov': 'video/quicktime',
         };
-        const mime = mimeMap[ext];
-        if (!mime) return false;
-        const basic = mime.split(';')[0];
-        return Boolean(probe.canPlayType(mime) || probe.canPlayType(basic));
+        const mime = mimeMap[key];
+        let result = false;
+        if (mime) {
+            const basic = mime.split(';')[0];
+            result = Boolean(probe.canPlayType(mime) || probe.canPlayType(basic));
+        }
+        decodeExtCache.set(key, result);
+        return result;
     };
 
-    const grabFrameFromVideoElement = (video, maxSide = 720, skipDark = false) => {
+    // P5：复用单个离屏 canvas；skipDark 先缩到 8×8 小画布再采样，避免整帧同步 GPU 回读
+    let grabCanvas = null;
+    let grabCtx = null;
+    let darkProbeCanvas = null;
+    let darkProbeCtx = null;
+    const grabFrameFromVideoElement = (video, maxSide = 720, skipDark = false, quality = 0.82) => {
         try {
             const w = video.videoWidth;
             const h = video.videoHeight;
@@ -8539,29 +12136,40 @@ function installAnimatedBgOptimizer() {
             const scale = Math.min(1, maxSide / Math.max(w, h));
             const cw = Math.max(1, Math.round(w * scale));
             const ch = Math.max(1, Math.round(h * scale));
-            const canvas = document.createElement('canvas');
-            canvas.width = cw;
-            canvas.height = ch;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) return null;
-            ctx.drawImage(video, 0, 0, cw, ch);
-            if (skipDark) {
-                const probe = ctx.getImageData(0, 0, Math.min(cw, 24), Math.min(ch, 24)).data;
-                let sum = 0;
-                const px = Math.max(1, probe.length / 4);
-                for (let i = 0; i < probe.length; i += 4) {
-                    sum += (probe[i] + probe[i + 1] + probe[i + 2]) / 3;
-                }
-                if (sum / px < 10) return null;
+            if (!grabCanvas) {
+                grabCanvas = document.createElement('canvas');
+                grabCtx = grabCanvas.getContext('2d');
             }
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+            if (!grabCtx) return null;
+            if (grabCanvas.width !== cw) grabCanvas.width = cw;
+            if (grabCanvas.height !== ch) grabCanvas.height = ch;
+            grabCtx.drawImage(video, 0, 0, cw, ch);
+            if (skipDark) {
+                if (!darkProbeCanvas) {
+                    darkProbeCanvas = document.createElement('canvas');
+                    darkProbeCanvas.width = 8;
+                    darkProbeCanvas.height = 8;
+                    darkProbeCtx = darkProbeCanvas.getContext('2d', { willReadFrequently: true });
+                }
+                if (darkProbeCtx) {
+                    darkProbeCtx.drawImage(grabCanvas, 0, 0, 8, 8);
+                    const probe = darkProbeCtx.getImageData(0, 0, 8, 8).data;
+                    let sum = 0;
+                    const px = Math.max(1, probe.length / 4);
+                    for (let i = 0; i < probe.length; i += 4) {
+                        sum += (probe[i] + probe[i + 1] + probe[i + 2]) / 3;
+                    }
+                    if (sum / px < 10) return null;
+                }
+            }
+            const dataUrl = grabCanvas.toDataURL('image/jpeg', quality);
             return dataUrl && dataUrl.startsWith('data:image/') ? dataUrl : null;
         } catch {
             return null;
         }
     };
 
-    const applyVideoFitAndRotation = (video, cachedPoster = '') => {
+    const applyVideoFitAndRotation = (video, cachedPoster = '', options = {}) => {
         if (!video) return 'ok';
         const vw = video.videoWidth || 0;
         const vh = video.videoHeight || 0;
@@ -8597,8 +12205,15 @@ function installAnimatedBgOptimizer() {
         // 不区分横竖向：contain 保证完整不裁切，哪边铺不满就模糊填充或黑边
         video.classList.add('is-contain');
         if (fitMode === 'blur_fill') {
-            const frame = cachedPoster || grabFrameFromVideoElement(video, 640);
-            if (frame) setBlurFill(frame);
+            const existingBlur = document.getElementById('st_ns_bg_blur_fill');
+            if (cachedPoster) {
+                setBlurFill(cachedPoster);
+            } else if (existingBlur && existingBlur.getAttribute('src')) {
+                // P1：已有当前帧模糊填充图时直接复用，不再抓帧
+            } else if (!options.skipGrab) {
+                const frame = grabFrameFromVideoElement(video, 640);
+                if (frame) setBlurFill(frame);
+            }
             const blurImg = document.getElementById('st_ns_bg_blur_fill');
             if (blurImg) {
                 if (shouldRotate) {
@@ -8617,11 +12232,17 @@ function installAnimatedBgOptimizer() {
         return 'ok';
     };
 
+    // P1：resize 防抖 150ms，并复用当前模糊帧（lastBlurSource），不重新抓帧
+    let resizeFitTimer = 0;
     window.addEventListener('resize', () => {
-        const vEl = document.getElementById('st_ns_bg_video');
-        if (vEl && vEl.videoWidth > 0) {
-            applyVideoFitAndRotation(vEl);
-        }
+        clearTimeout(resizeFitTimer);
+        resizeFitTimer = window.setTimeout(() => {
+            resizeFitTimer = 0;
+            const vEl = document.getElementById('st_ns_bg_video');
+            if (vEl && vEl.videoWidth > 0) {
+                applyVideoFitAndRotation(vEl, lastBlurSource || '');
+            }
+        }, 150);
     }, { passive: true });
 
     let currentPlayingItem = null;
@@ -8695,7 +12316,9 @@ function installAnimatedBgOptimizer() {
 
         const switchedVideo = settings.videoResumePath !== item.path;
         let hasCapturedCurrentPoster = false;
-        const currentPosterResumeKey = `playlist::${mode}::${item.path}`;
+        // V4：海报 key 追加文件身份（size/mtime，可取得时），同名文件被替换后旧海报不再命中
+        const itemIdentity = item.size > 0 ? `${item.size}${item.mtime ? `:${item.mtime}` : ''}` : '';
+        const currentPosterResumeKey = itemIdentity ? `playlist::${mode}::${item.path}::${itemIdentity}` : `playlist::${mode}::${item.path}`;
         let savedTime = getSavedProgressForPath(item.path);
         // 刷新恢复时严格以静止帧记录的绑定路径和时间节点为准，确保静止帧画面与播放文件/进度 100% 一致
         try {
@@ -8720,7 +12343,7 @@ function installAnimatedBgOptimizer() {
         if (switchedVideo) {
             const cachedOwnPoster = getPosterSync(currentPosterResumeKey);
             if (cachedOwnPoster) {
-                settings.videoResumePoster = cachedOwnPoster;
+                if (cachedOwnPoster.startsWith('/api/')) settings.videoResumePoster = cachedOwnPoster;
                 syncBootLock(true, cachedOwnPoster, item.path);
             }
         }
@@ -8736,7 +12359,7 @@ function installAnimatedBgOptimizer() {
                 if (vEl && vEl.readyState >= 2) {
                     const frame = grabFrameFromVideoElement(vEl, 480, false);
                     if (frame) {
-                        saveCurrentPosterFrame(frame);
+                        saveCurrentPosterFrame(frame, null, { persistSettings: true });
                     }
                 }
             },
@@ -8758,7 +12381,7 @@ function installAnimatedBgOptimizer() {
         };
 
         let posterCaptureTimer = 0;
-        const scheduleBackgroundPosterCapture = (skipDark = false, delayMs = 1100) => {
+        const scheduleBackgroundPosterCapture = (skipDark = false, delayMs = 1100, persistSettings = false) => {
             clearTimeout(posterCaptureTimer);
             posterCaptureTimer = window.setTimeout(() => {
                 if (runId !== smbRunId || getActivePlaylistMode() === 'none') return;
@@ -8767,7 +12390,7 @@ function installAnimatedBgOptimizer() {
                     const frame = grabFrameFromVideoElement(vEl, 480, skipDark)
                         || (skipDark ? grabFrameFromVideoElement(vEl, 480, false) : null);
                     if (frame) {
-                        saveCurrentPosterFrame(frame);
+                        saveCurrentPosterFrame(frame, null, { persistSettings });
                     } else if (settings.videoResumePath !== item.path) {
                         settings.videoResumePath = item.path;
                         saveSettingsDebounced();
@@ -8807,6 +12430,11 @@ function installAnimatedBgOptimizer() {
         vEl.onpause = () => {
             persistCurrentTime(true);
             globalThis.__stNsPlayerBar?.refresh?.();
+            // P4：暂停/隐藏/跳转稳定后补抓一帧并落盘设置（V7 减少 saveSettingsDebounced 次数）
+            if (vEl.readyState >= 2 && Date.now() - lastPosterCaptureAt > 1000) {
+                lastPosterCaptureAt = Date.now();
+                scheduleBackgroundPosterCapture(false, 80, true);
+            }
         };
         vEl.ontimeupdate = () => {
             persistCurrentTime(false);
@@ -8965,7 +12593,32 @@ function installAnimatedBgOptimizer() {
             runPrebufferGate();
         }
 
-        const saveCurrentPosterFrame = (frameUrl, capturedTime = null) => {
+        // V3：对同一帧 dataURL 降采样/降质量重编码（不重新 drawImage 视频）
+        const shrinkFrameForLs = (dataUrl) => new Promise((resolve) => {
+            try {
+                const img = new Image();
+                img.decoding = 'async';
+                img.onload = () => {
+                    try {
+                        const maxSide = 320;
+                        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+                        const cw = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+                        const ch = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+                        const c = document.createElement('canvas');
+                        c.width = cw;
+                        c.height = ch;
+                        const ctx = c.getContext('2d');
+                        if (!ctx) { resolve(''); return; }
+                        ctx.drawImage(img, 0, 0, cw, ch);
+                        resolve(c.toDataURL('image/jpeg', 0.6));
+                    } catch { resolve(''); }
+                };
+                img.onerror = () => resolve('');
+                img.src = dataUrl;
+            } catch { resolve(''); }
+        });
+
+        const saveCurrentPosterFrame = (frameUrl, capturedTime = null, options = {}) => {
             if (!frameUrl || runId !== smbRunId || getActivePlaylistMode() === 'none') return;
             hasCapturedCurrentPoster = true;
             const frameTime = Number.isFinite(capturedTime)
@@ -8980,13 +12633,10 @@ function installAnimatedBgOptimizer() {
                     updatedAt: Date.now(),
                 }));
             } catch { /* ignore */ }
-            // 超大 base64 同步压缩一个 480px 轻量版写入 localStorage，防止超限跳过导致残留下一个旧视频的静止帧
-            let lsPoster = frameUrl;
-            if (lsPoster.length > 240 * 1024) {
-                lsPoster = grabFrameFromVideoElement(vEl, 480, false) || '';
-            }
-            // 先即时把新帧贴到 #bg1 底层，避免等网络请求期间仍显示旧视频静止帧
-            if (lsPoster && lsPoster.length <= 240 * 1024) {
+
+            // V7：LS 只存轻量 poster（超限降采样），base64 不写入 settings
+            const applyLsPoster = (lsPoster) => {
+                if (!lsPoster || lsPoster.length > 240 * 1024) return;
                 syncBootLock(true, lsPoster, item.path);
                 try {
                     localStorage.setItem(PL_POSTER_CACHE_LS_KEY, JSON.stringify({
@@ -8998,24 +12648,56 @@ function installAnimatedBgOptimizer() {
                         updatedAt: Date.now(),
                     }));
                 } catch { /* ignore */ }
+                writeEffectiveBg({
+                    mode: 'playlist',
+                    posterKey: currentPosterResumeKey,
+                    posterPath: item.path,
+                    time: frameTime,
+                    posterRef: lsPoster,
+                });
+            };
+            if (frameUrl.length <= 240 * 1024) {
+                applyLsPoster(frameUrl);
+            } else {
+                // V3：只抓一次帧；超限时对同一帧降采样/降质量重编码，不重新 drawImage 视频
+                shrinkFrameForLs(frameUrl).then((small) => {
+                    if (runId !== smbRunId || getActivePlaylistMode() === 'none') return;
+                    if (small) applyLsPoster(small);
+                }).catch(() => {});
             }
-            isSelfMutating = true;
-            bg1.style.backgroundImage = `url("${frameUrl}")`;
-            window.setTimeout(() => { isSelfMutating = false; }, 0);
 
             savePoster(currentPosterResumeKey, frameUrl).then((shortUrl) => {
                 if (runId !== smbRunId || getActivePlaylistMode() === 'none') return;
-                const finalPoster = shortUrl || frameUrl;
+                const isShortUrl = typeof shortUrl === 'string' && shortUrl.startsWith('/api/');
+                const finalPoster = isShortUrl ? shortUrl : '';
+                const prevPoster = settings.videoResumePoster || '';
+                const switched = settings.videoResumePath !== item.path;
                 settings.videoResumePath = item.path;
-                settings.videoResumePoster = finalPoster;
-                const persistLsPoster = finalPoster.length <= 240 * 1024 ? finalPoster : lsPoster;
-                if (persistLsPoster && persistLsPoster.length <= 240 * 1024) {
-                    syncBootLock(true, persistLsPoster, item.path);
+                if (finalPoster && prevPoster !== finalPoster) {
+                    settings.videoResumePoster = finalPoster;
+                } else if (!isShortUrl && prevPoster.startsWith('data:')) {
+                    // V7：清理历史遗留的 base64 配置，避免 settings.json 膨胀
+                    settings.videoResumePoster = '';
                 }
-                isSelfMutating = true;
-                bg1.style.backgroundImage = `url("${finalPoster}")`;
-                window.setTimeout(() => { isSelfMutating = false; }, 0);
-                saveSettingsDebounced();
+                const posterChanged = (settings.videoResumePoster || '') !== prevPoster;
+                if (posterChanged || switched) {
+                    if (options.persistSettings || switched) saveSettingsDebounced();
+                }
+                if (finalPoster) {
+                    writeEffectiveBg({
+                        mode: 'playlist',
+                        posterKey: currentPosterResumeKey,
+                        posterPath: item.path,
+                        time: frameTime,
+                        posterRef: finalPoster,
+                    });
+                    // P6：只在服务端 URL 返回后设置一次 #bg1 背景；视频节点挂载中时跳过（视频本身在出画）
+                    if (!document.getElementById('st_ns_bg_video')) {
+                        isSelfMutating = true;
+                        bg1.style.backgroundImage = `url("${finalPoster}")`;
+                        window.setTimeout(() => { isSelfMutating = false; }, 0);
+                    }
+                }
             }).catch(() => {});
         };
 
@@ -9023,7 +12705,7 @@ function installAnimatedBgOptimizer() {
         const handleLoaded = () => {
             if (handledLoaded || runId !== smbRunId) return;
             handledLoaded = true;
-            const layoutResult = applyVideoFitAndRotation(vEl, '');
+            const layoutResult = applyVideoFitAndRotation(vEl, getPosterSync(currentPosterResumeKey) || '');
             if (layoutResult === 'skip') {
                 smbFailedPaths.add(item.path);
                 setSmbStatus(`跳过横向视频: ${item.name}`);
@@ -10060,7 +13742,7 @@ function installAnimatedBgOptimizer() {
         applyLandscapeMode: () => {
             const vEl = document.getElementById('st_ns_bg_video');
             if (vEl) {
-                const res = applyVideoFitAndRotation(vEl);
+                const res = applyVideoFitAndRotation(vEl, lastBlurSource || '');
                 if (res === 'skip') playNextOrPrev(1);
             }
         },
@@ -10098,31 +13780,61 @@ function installAnimatedBgOptimizer() {
 
     const activeModeOnBoot = getActivePlaylistMode();
     if (activeModeOnBoot !== 'none') {
-        // 启动时优先从播放列表独立静止帧缓存恢复，确保第 0ms 不闪原生壁纸
-        try {
-            const plCache = JSON.parse(localStorage.getItem(PL_POSTER_CACHE_LS_KEY) || 'null');
-            if (plCache?.poster) {
-                syncBootLock(true, plCache.poster, plCache.path || '');
-            }
-        } catch { /* ignore */ }
-        // 冷启动先接管主题背景并贴上次记住的局域网/本地视频首帧静图，完全不阻塞主线程；视频流与海报探测严禁在「正在初始化」遮罩未解开前抢占连接
-        applyPlaylistPosterToBg1();
+        const bootResumePathEarly = (() => {
+            try { return localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || settings.videoResumePath || ''; } catch { return settings.videoResumePath || ''; }
+        })();
+        // V5：播放列表为空/全部失效时启动不显示旧 playlist 海报，直接按原生背景处理（随后 playPlaylistLoop 会走 fallbackToNativeBg）
+        const bootActivePl = (() => { try { return getActivePlaylistObj(); } catch { return null; } })();
+        const bootPlEmpty = !bootActivePl || !Array.isArray(bootActivePl.items) || bootActivePl.items.length === 0;
+        if (bootPlEmpty) {
+            playlistFallbackActive = true;
+            syncBootLock(false);
+        } else {
+            // 启动时优先从播放列表独立静止帧缓存恢复，确保第 0ms 不闪原生壁纸；V5：校验 path 与当前续播路径一致
+            try {
+                const plCache = JSON.parse(localStorage.getItem(PL_POSTER_CACHE_LS_KEY) || 'null');
+                if (plCache?.poster && (!bootResumePathEarly || !plCache.path || plCache.path === bootResumePathEarly)) {
+                    syncBootLock(true, plCache.poster, plCache.path || bootResumePathEarly);
+                }
+            } catch { /* ignore */ }
+            // 冷启动先接管主题背景并贴上次记住的局域网/本地视频首帧静图，完全不阻塞主线程；视频流与海报探测严禁在「正在初始化」遮罩未解开前抢占连接
+            applyPlaylistPosterToBg1();
+        }
         const startVideoAfterReady = () => {
-            const bootResumePath = (() => {
-                try { return localStorage.getItem(VIDEO_RESUME_PATH_LS_KEY) || settings.videoResumePath || ''; } catch { return settings.videoResumePath || ''; }
-            })();
-            if (bootResumePath) {
-                fetch(`/api/plugins/st-native-smooth-server/latest-video-poster?userScope=${encodeURIComponent(USER_SCOPE_ID)}&path=${encodeURIComponent(bootResumePath)}`)
+            const bootResumePath = bootResumePathEarly;
+            if (bootResumePath && !bootPlEmpty) {
+                const localMeta = (() => {
+                    try {
+                        const raw = localStorage.getItem(VIDEO_RESUME_POSTER_META_LS_KEY);
+                        return raw ? JSON.parse(raw) : null;
+                    } catch { return null; }
+                })();
+                const localTime = (localMeta && localMeta.path === bootResumePath && Number.isFinite(localMeta.time) && localMeta.time > 0)
+                    ? localMeta.time
+                    : (Number(settings.videoResumeTime) || 0);
+                const localUpdatedAt = Number(localMeta?.updatedAt) || 0;
+                const qs = new URLSearchParams({ userScope: USER_SCOPE_ID, path: bootResumePath });
+                if (Number.isFinite(localTime) && localTime > 0) qs.set('time', String(localTime));
+                fetch(`/api/plugins/st-native-smooth-server/latest-video-poster?${qs.toString()}`)
                     .then((r) => (r.ok ? r.json() : null))
                     .then((d) => {
-                        if (d?.ok && d.entry?.posterUrl && d.entry.path === bootResumePath && getActivePlaylistMode() !== 'none') {
-                            settings.videoResumePoster = d.entry.posterUrl;
-                            syncBootLock(true, d.entry.posterUrl, bootResumePath);
-                            isSelfMutating = true;
-                            bg1.style.backgroundImage = `url("${d.entry.posterUrl}")`;
-                            window.setTimeout(() => { isSelfMutating = false; }, 0);
-                            saveSettingsDebounced();
+                        const entry = d?.entry;
+                        if (!d?.ok || !entry?.posterUrl || getActivePlaylistMode() === 'none') return;
+                        // V1：服务端海报必须与本地续播路径、时间点一致才采纳，防止旧时间戳海报覆盖新续播点
+                        if (entry.path !== bootResumePath) return;
+                        const entryTime = Number(entry.time);
+                        if (Number.isFinite(localTime) && localTime > 0 && Number.isFinite(entryTime)) {
+                            const timeOk = Math.abs(entryTime - localTime) <= 1.5;
+                            const newer = localUpdatedAt > 0 && Number(entry.updatedAt) >= localUpdatedAt;
+                            if (!timeOk && !newer) return;
                         }
+                        if (entry.mode && !['playlist', 'local', 'web', 'smb'].includes(String(entry.mode))) return;
+                        settings.videoResumePoster = entry.posterUrl;
+                        syncBootLock(true, entry.posterUrl, bootResumePath);
+                        isSelfMutating = true;
+                        bg1.style.backgroundImage = `url("${entry.posterUrl}")`;
+                        window.setTimeout(() => { isSelfMutating = false; }, 0);
+                        saveSettingsDebounced();
                     }).catch(() => {});
             }
             window.setTimeout(() => startSmbPlaylist(false), 600);
@@ -10803,6 +14515,7 @@ function installTopVideoPlayerBar() {
 }
 
 function installNativeBgCompanionTabs() {
+    if (!settings.enabled) return;
     if (globalThis.__stNsBgTabsInstalled) return;
     globalThis.__stNsBgTabsInstalled = true;
 
@@ -11003,8 +14716,12 @@ function installNativeBgCompanionTabs() {
             const cssUrl = isCustom ? `url("${bgfile}")` : `url("backgrounds/${encodeURIComponent(bgfile)}")`;
             const isComp = /\.(mp4|webm)$/i.test(bgfile);
             if (isComp) {
-                // 伴侣标签独立单选：阻止酒馆原生接管本次点击，绝不覆盖原生背景设置也不取消原生卡片选中
-                if (!e.target?.closest?.('.BGSampleDelete, .fa-trash, .bg_delete')) {
+                // 卡片右上角 ⋮ 菜单与菜单项（锁定/重命名/删除/加入文件夹）必须交还酒馆原生逻辑：
+                // 本监听位于 #Backgrounds 捕获阶段，一旦 stopImmediatePropagation，document 上的委托处理器就收不到事件，
+                // 导致视频卡片的 ⋮ 菜单无法展开、菜单项全部失效。
+                const inCardMenu = e.target?.closest?.('.mobile-only-menu-toggle, .jg-menu, .jg-button, .BGSampleDelete, .fa-trash, .bg_delete');
+                if (!inCardMenu) {
+                    // 伴侣标签独立单选：阻止酒馆原生接管本次点击，绝不覆盖原生背景设置也不取消原生卡片选中
                     e.preventDefault();
                     e.stopPropagation();
                     e.stopImmediatePropagation();
@@ -11060,6 +14777,7 @@ function init() {
     applyBodyFlags();
     // 同步提前注入 CSS 样式快照、设置首屏截断并安装 CDN 本地缓存与尾楼缓存拦截器
     applyCssSnapshotEarly();
+    installChatCompatBridge();
     applyLastChatPreviewEarly();
     applySmartTruncation();
     installCdnLocalCache();
@@ -11067,6 +14785,7 @@ function init() {
     installAutoRestoreLastChat();
     installAnimatedBgOptimizer();
     installEventStagger();
+    installHasSelectorOptimizer();
     installCssSnapshotLifecycle();
 
     let deferredBootDone = false;
@@ -11127,6 +14846,7 @@ function init() {
                 document.head.appendChild(petCss);
             }
             const pollAcuPet = () => {
+                if (!settings.enabled) return;
                 try {
                     const f = globalThis.AutoCardUpdaterAPI?.features?.get?.();
                     if (typeof f?.desktopPetEnabled === 'boolean') applyAcuPetFlag(!f.desktopPetEnabled);
