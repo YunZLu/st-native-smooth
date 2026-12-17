@@ -7,3 +7,5 @@ css-snapshot.json
 smb-cache-config.json
 pending-gen-jobs.json
 *.log
+pending-raw/
+chat-snapshots/

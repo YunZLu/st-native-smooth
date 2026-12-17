@@ -8,6 +8,10 @@ const { execFile } = require('node:child_process');
 const express = require('express');
 const sanitize = require('sanitize-filename');
 const { installStreamResume } = require('./stream-resume');
+const chatStore = require('./chat-store');
+
+const PLUGIN_BUILD = '0.7.0';
+const CAS_REQUIRE_BASE_DEFAULT = true;
 
 let streamResumeCtrl = null;
 
@@ -129,7 +133,7 @@ try{
   },true);
   setTimeout(function(){if(document.documentElement.dataset.stNsEarlyBootLock==='1')delete document.documentElement.dataset.stNsEarlyBootLock;if(document.documentElement.dataset.stNsAcuGate==='1')delete document.documentElement.dataset.stNsAcuGate;},22000);
 }catch(e){}
-try{if(uid&&localStorage.getItem(sk('st_ns_playlist_active_v1'))==='1'){var bp=localStorage.getItem(sk('st_ns_playlist_poster_v1'))||'';if(bp){document.documentElement.dataset.stNsPlaylistBoot='1';document.documentElement.style.setProperty('--st-ns-playlist-poster','url("'+bp+'")');}}}catch(e){}
+try{if(uid){var eb=null;try{var raweb=localStorage.getItem(sk('st_ns_effective_bg_v1'));if(raweb)eb=JSON.parse(raweb);}catch(e2){}if(eb&&typeof eb==='object'){if(eb.enabled!==false&&eb.mode&&eb.mode!=='native'){var rp=localStorage.getItem(sk('st_ns_video_resume_path_v1'))||'';var pok=!eb.posterPath||!rp||eb.posterPath===rp;if(pok){document.documentElement.dataset.stNsPlaylistBoot='1';document.documentElement.style.setProperty('--st-ns-playlist-poster',eb.posterRef?('url("'+eb.posterRef+'")'):'none');}}}else if(localStorage.getItem(sk('st_ns_playlist_active_v1'))==='1'){var bp=localStorage.getItem(sk('st_ns_playlist_poster_v1'))||'';if(bp){document.documentElement.dataset.stNsPlaylistBoot='1';document.documentElement.style.setProperty('--st-ns-playlist-poster','url("'+bp+'")');}}}}catch(e){}
 if(window.__stNsEarlyBootInstalled)return;window.__stNsEarlyBootInstalled=true;
 try{if(localStorage.getItem('st_ns_core_opt_v')!=='1'){localStorage.setItem('st_ns_core_opt_v','1');['/script.js','/scripts/extensions.js','/scripts/i18n.js','/scripts/system-messages.js'].forEach(function(cu){fetch(cu,{cache:'reload',credentials:'same-origin'}).catch(function(){});});}}catch(e){}
 try{
@@ -688,6 +692,37 @@ function getDisabledExtensionsSet(userHandle) {
     return disabledSet;
 }
 
+const extSettingsCacheByUser = new Map();
+
+/**
+ * 读取 st-native-smooth 扩展设置（data/<user>/settings.json → extension_settings['st-native-smooth']），按 mtime 缓存
+ */
+function getExtSettings(userHandle = 'default-user') {
+    const h = sanitize(String(userHandle || 'default-user').trim()) || 'default-user';
+    const settingsPath = path.join(process.cwd(), 'data', h, 'settings.json');
+    let mtimeMs = 0;
+    try {
+        mtimeMs = fs.statSync(settingsPath).mtimeMs || 0;
+    } catch {
+        return {};
+    }
+    const cached = extSettingsCacheByUser.get(h);
+    if (cached && cached.mtimeMs === mtimeMs) return cached.value;
+    let value = {};
+    try {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        const raw = parsed?.extension_settings?.['st-native-smooth'];
+        if (raw && typeof raw === 'object') value = raw;
+    } catch { /* ignore */ }
+    extSettingsCacheByUser.set(h, { mtimeMs, value });
+    return value;
+}
+
+function getChatSnapshotDir(userHandle = 'default-user') {
+    const h = sanitize(String(userHandle || 'default-user').trim()) || 'default-user';
+    return path.join(STATE_DIR, 'chat-snapshots', h);
+}
+
 function normalizeExtAssetUrl(extName, assetPath) {
     if (typeof assetPath !== 'string') return '';
     const raw = assetPath.trim();
@@ -813,7 +848,8 @@ function getRenderedHomePage(userHandle = 'default-user') {
     const userSnap = loadUserSsrSnapshot(h);
     const snapTs = userSnap?.updatedAt || 0;
     const extPreload = getExtensionPreloadMeta(h);
-    const cacheKey = `${h}:${cachedIndexStatMtime}:${snapTs}:${extPreload.sig}`;
+    const pluginEnabled = getExtSettings(h).enabled !== false;
+    const cacheKey = `${h}:${cachedIndexStatMtime}:${snapTs}:${extPreload.sig}:${pluginEnabled ? 'on' : 'off'}`;
     const existingCache = renderedHtmlByUser.get(h);
     if (existingCache && existingCache.key === cacheKey && existingCache.html) {
         return existingCache;
@@ -829,8 +865,8 @@ function getRenderedHomePage(userHandle = 'default-user') {
     let injectedCss = false;
     let headInject = '';
 
-    // 注入全量首屏与菜单页 SSR 样式（上限 1MB，由 gzip 预压缩极速下发）
-    if (userSnap && typeof userSnap.stylesCss === 'string' && userSnap.stylesCss.length > 0 && userSnap.stylesCss.length <= 1024 * 1024) {
+    // 注入全量首屏与菜单页 SSR 样式（上限 1MB，由 gzip 预压缩极速下发）；总开关关闭时不注入
+    if (pluginEnabled && userSnap && typeof userSnap.stylesCss === 'string' && userSnap.stylesCss.length > 0 && userSnap.stylesCss.length <= 1024 * 1024) {
         const ssrCssContent = buildSsrStyleContent(userSnap.rootVarsCss, userSnap.stylesCss);
         headInject += `<style id="st_ns_ssr_css">${ssrCssContent}</style>\n`;
         injectedCss = true;
@@ -849,7 +885,7 @@ function getRenderedHomePage(userHandle = 'default-user') {
         }
     }
 
-    headInject += `<style id="st_ns_playlist_boot_css">html[data-st-ns-early-boot-lock="1"] #send_but{opacity:0.42!important;filter:grayscale(0.5);cursor:not-allowed!important;pointer-events:auto!important;}html[data-st-ns-playlist-boot="1"] #bg1{background-image:var(--st-ns-playlist-poster,none)!important;background-color:#000!important;}html[data-st-ns-boot-preview="1"] #chat > .welcomePanel,html[data-st-ns-boot-preview="1"] .welcomePanel,html[data-st-ns-boot-preview="1"] #welcome_message,html[data-st-ns-boot-preview="1"] #right-nav-panel.openDrawer,html[data-st-ns-boot-preview="1"] #chat > .mes:has(.drawer-opener,.welcomePanel,.recentChats),html[data-st-ns-boot-preview="1"] #chat > .mes[ch_name="Assistant"],html[data-st-ns-boot-preview="1"] #chat > .mes:has(img[src*="st-logo"]){display:none!important;}html[data-st-ns-acu-gate="1"] .acu-desk-pet-layer,html[data-st-ns-acu-gate="1"] .acu-desk-pet,html[data-st-ns-acu-gate="1"] .acu-notice-bubble{display:none!important;}html[data-st-ns-hide-acu-pet="1"] .acu-desk-pet{display:none!important;}html[data-st-ns-qra="1"] #qr--bar > .qr--buttons:not(.qrq-wrapper-visible):not(.qrq-whitelisted-original),html[data-st-ns-qra="1"] #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-original):not(.qrq-wrapper-visible){display:none!important;}</style>\n${extPreload.linksHtml ? `${extPreload.linksHtml}\n` : ''}${extPreload.i18nScriptHtml ? `${extPreload.i18nScriptHtml}\n` : ''}${EARLY_BOOT_SCRIPT}\n`;
+    if (pluginEnabled) headInject += `<style id="st_ns_playlist_boot_css">html[data-st-ns-early-boot-lock="1"] #send_but{opacity:0.42!important;filter:grayscale(0.5);cursor:not-allowed!important;pointer-events:auto!important;}html[data-st-ns-playlist-boot="1"] #bg1{background-image:var(--st-ns-playlist-poster,none)!important;background-color:#000!important;}html[data-st-ns-boot-preview="1"] #chat > .welcomePanel,html[data-st-ns-boot-preview="1"] .welcomePanel,html[data-st-ns-boot-preview="1"] #welcome_message,html[data-st-ns-boot-preview="1"] #right-nav-panel.openDrawer,html[data-st-ns-boot-preview="1"] #chat > .mes:has(.drawer-opener,.welcomePanel,.recentChats),html[data-st-ns-boot-preview="1"] #chat > .mes[ch_name="Assistant"],html[data-st-ns-boot-preview="1"] #chat > .mes:has(img[src*="st-logo"]){display:none!important;}html[data-st-ns-acu-gate="1"] .acu-desk-pet-layer,html[data-st-ns-acu-gate="1"] .acu-desk-pet,html[data-st-ns-acu-gate="1"] .acu-notice-bubble{display:none!important;}html[data-st-ns-hide-acu-pet="1"] .acu-desk-pet{display:none!important;}html[data-st-ns-qra="1"] #qr--bar > .qr--buttons:not(.qrq-wrapper-visible):not(.qrq-whitelisted-original),html[data-st-ns-qra="1"] #qr--bar > div[id^="script_container_"]:not(.qrq-whitelisted-original):not(.qrq-wrapper-visible){display:none!important;}</style>\n${extPreload.linksHtml ? `${extPreload.linksHtml}\n` : ''}${extPreload.i18nScriptHtml ? `${extPreload.i18nScriptHtml}\n` : ''}${EARLY_BOOT_SCRIPT}\n`;
     html = html.replace('</head>', `${headInject}</head>`);
 
     let gzipBuf = null;
@@ -1210,6 +1246,10 @@ async function fastChatGetMiddleware(req, res, next) {
             if (gResolved) {
                 const gRev = getChatFileRevSync(gResolved.chatFilePath);
                 if (gRev) res.setHeader('X-ST-NS-Chat-Rev', gRev);
+                try {
+                    const gBase = await chatStore.getChatBaseHash(gResolved.chatFilePath);
+                    if (gBase?.baseHash) res.setHeader('X-ST-NS-Chat-Base', gBase.baseHash);
+                } catch { /* ignore */ }
             }
         }
         return next();
@@ -1232,6 +1272,11 @@ async function fastChatGetMiddleware(req, res, next) {
     if (fileRev) {
         res.setHeader('X-ST-NS-Chat-Rev', fileRev);
     }
+    // 内容哈希（baseHash）：任何调用方（酒馆/扩展）的读取都带，供后续保存做 CAS
+    try {
+        const baseInfo = await chatStore.getChatBaseHash(resolved.chatFilePath);
+        if (baseInfo?.baseHash) res.setHeader('X-ST-NS-Chat-Base', baseInfo.baseHash);
+    } catch { /* ignore */ }
 
     // 空文件直接返回 []
     if (stat.size === 0) {
@@ -1819,9 +1864,46 @@ async function chatSaveCliffGuardMiddleware(req, res, next) {
     const incomingMsgs = req.body.chat.slice(1);
     const incomingMsgCount = Math.max(0, incomingLen - 1);
     const forceSave = req.body?.force === true;
+    const clientBase = String(req.get('x-st-ns-chat-base') || '').trim();
+    const clientVersion = String(req.get('x-st-ns-client') || '').trim();
+    const snapshotDir = getChatSnapshotDir(userHandle);
+
+    // 创建模式：目标文件不存在 → 独占 wx 创建（无论 force 真假、无需 base），绝不覆盖已有文件
+    let stat = null;
     try {
-        const stat = await fs.promises.stat(resolved.chatFilePath);
-        if (stat.isFile() && stat.size > 0) {
+        stat = await fs.promises.stat(resolved.chatFilePath);
+        if (!stat.isFile()) stat = null;
+    } catch {
+        stat = null;
+    }
+    if (!stat) {
+        try {
+            const content = chatStore.serializeChatLines(req.body.chat);
+            const created = await chatStore.commitChatFile(resolved.chatFilePath, {
+                createOnly: true,
+                requireBase: false,
+                snapshot: false,
+                buildContent: () => content,
+            });
+            const newRev = getChatFileRevSync(resolved.chatFilePath);
+            if (newRev) res.setHeader('X-ST-NS-Chat-Rev', newRev);
+            res.setHeader('X-ST-NS-Chat-Base', created.baseHash);
+            return res.status(200).json({ ok: true, created: true, baseHash: created.baseHash, msgCount: created.msgCount });
+        } catch (err) {
+            if (err && err.code === 'file_exists') {
+                return res.status(409).json({
+                    error: 'file_exists',
+                    code: 'file_exists',
+                    message: '目标聊天文件已存在，已拒绝覆盖创建',
+                });
+            }
+            console.error('[st-native-smooth-server] 创建聊天文件失败:', err);
+            return res.status(500).json({ error: 'create_failed', message: '创建聊天文件失败' });
+        }
+    }
+
+    try {
+        if (stat.size > 0) {
             const buf = await fs.promises.readFile(resolved.chatFilePath);
             // 仅扫描换行记录每行起止偏移，不一次性 JSON.parse 全文件（大聊天 64MB+ 也很快）
             const lineStarts = [];
@@ -1848,14 +1930,12 @@ async function chatSaveCliffGuardMiddleware(req, res, next) {
                     return null;
                 }
             };
-            const blockSave = (code, message, logLine) => {
+            const blockSave = (code, message, logLine, extra = {}) => {
                 console.warn(logLine);
-                return res.status(409).json({ error: code, message });
+                return res.status(409).json({ error: code, code, message, ...extra });
             };
 
             // 规则 1a：尾部残片覆盖保护（与 force 无关，始终生效）
-            // 传入聊天恰好是磁盘聊天的"末尾后缀"且明显缩水（丢弃 >=2 楼，且传入 <=8 楼或丢弃过半）：
-            // 这是前端尾楼缓存/截断视图整份覆盖磁盘的典型特征（12-15 14:54 事故即 659 楼被 5 楼尾片覆盖）
             if (incomingMsgCount >= 2 && diskMsgCount >= 3) {
                 const dropped = diskMsgCount - incomingMsgCount;
                 const looksLikeTailSlice = dropped >= 2 && (incomingMsgCount <= 8 || dropped * 2 >= diskMsgCount);
@@ -1931,9 +2011,94 @@ async function chatSaveCliffGuardMiddleware(req, res, next) {
                 }
             }
 
-            // 规则 3：乐观锁 X-ST-NS-Chat-Rev 版本并发校验（防止跨端/旧页签拿着过期内存覆盖新进度）
-            // 仅 force:true（用户在酒馆完整性弹窗里确认覆盖）时跳过版本号校验，但仍受上面规则 1/2 约束
-            if (!forceSave) {
+            // 规则 4：刚定稿楼层防覆盖（服务端 /gen-finalize-message 刚写入带 st_ns_job_id 的尾楼，短时间内被旧页面/旧视图整份保存覆盖掉）
+            // 仅当传入聊天缺失该刚定稿楼层且为磁盘前缀（旧快照形态）时拦截；用户主动删楼（MESSAGE_DELETED 后携带 X-ST-NS-Tail-Delete: 1）放行
+            try {
+                const recentFinalized = streamResumeCtrl?.getRecentFinalizedInfo?.(resolved.chatFilePath) || null;
+                if (recentFinalized && incomingMsgCount >= 1 && incomingMsgCount < diskMsgCount) {
+                    const diskLastLine = parseDiskLine(lineCount - 1);
+                    const diskTailJobId = String(diskLastLine?.extra?.st_ns_job_id || '');
+                    if (diskTailJobId && diskTailJobId === String(recentFinalized.jobId || '')) {
+                        let incomingHasFinalized = false;
+                        for (let i = 0; i < incomingMsgs.length; i++) {
+                            if (String(incomingMsgs[i]?.extra?.st_ns_job_id || '') === diskTailJobId) {
+                                incomingHasFinalized = true;
+                                break;
+                            }
+                        }
+                        const allowTailDelete = String(req.get('x-st-ns-tail-delete') || '').trim() === '1';
+                        if (!incomingHasFinalized && !allowTailDelete) {
+                            let looksLikeStalePrefix = false;
+                            try {
+                                const diskAtIncomingLast = parseDiskLine(incomingMsgCount);
+                                looksLikeStalePrefix = Boolean(diskAtIncomingLast)
+                                    && JSON.stringify(diskAtIncomingLast) === JSON.stringify(incomingMsgs[incomingMsgs.length - 1]);
+                            } catch {
+                                looksLikeStalePrefix = false;
+                            }
+                            if (looksLikeStalePrefix) {
+                                return blockSave(
+                                    'finalized_overwrite_guard',
+                                    '检测到刚定稿的新楼层将被旧页面或旧视图覆盖，已拦截写入并同步最新内容',
+                                    `[st-native-smooth-server] 刚定稿楼层防覆盖已拦截 ${urlPath}: file=${resolved.chatFilePath} diskMsgs=${diskMsgCount} incomingMsgs=${incomingMsgCount} finalizedJob=${diskTailJobId}`,
+                                    { diskBase: chatStore.sha256Hex(buf), diskMsgCount, appendOnly: true, recentJobId: diskTailJobId },
+                                );
+                            }
+                        }
+                    }
+                }
+            } catch { /* ignore */ }
+
+            // 规则 3（v0.7）：内容哈希 CAS（X-ST-NS-Chat-Base）
+            // - 携带 base：必须等于磁盘当前内容哈希；不等时若传入内容哈希 == 磁盘哈希 → 幂等 200；否则 409 stale_base（force 不豁免）
+            // - 未携带 base：走旧 X-ST-NS-Chat-Rev 乐观锁（force 时跳过），保持旧客户端兼容
+            const diskBase = chatStore.sha256Hex(buf);
+            if (!clientBase && clientVersion === '2') {
+                // v2 客户端保存已存在文件必须携带 base（创建副本/新建文件目标不存在走上面的创建模式）
+                return res.status(409).json({
+                    error: 'stale_base',
+                    code: 'stale_base',
+                    message: '缺少内容哈希（baseHash），已拒绝覆盖已有聊天文件',
+                    diskBase,
+                    diskMsgCount,
+                    reason: 'base_missing',
+                });
+            }
+            if (clientBase) {
+                if (clientBase !== diskBase) {
+                    const incomingContent = chatStore.serializeChatLines(req.body.chat);
+                    const incomingHash = chatStore.sha256Hex(incomingContent);
+                    if (incomingHash === diskBase) {
+                        const idemRev = buildChatRevFromStat(stat);
+                        if (idemRev) res.setHeader('X-ST-NS-Chat-Rev', idemRev);
+                        res.setHeader('X-ST-NS-Chat-Base', diskBase);
+                        return res.status(200).json({ ok: true, idempotent: true, baseHash: diskBase, msgCount: diskMsgCount });
+                    }
+                    // 仅当传入聊天是磁盘聊天的严格前缀（磁盘只是多了尾部新消息）时标记 appendOnly，供前端静默合并
+                    let appendOnly = false;
+                    try {
+                        if (incomingMsgCount < diskMsgCount) {
+                            appendOnly = true;
+                            for (let i = 0; i < incomingMsgCount; i++) {
+                                const diskMsg = parseDiskLine(i + 1);
+                                if (!diskMsg || JSON.stringify(diskMsg) !== JSON.stringify(incomingMsgs[i])) {
+                                    appendOnly = false;
+                                    break;
+                                }
+                            }
+                        }
+                    } catch { appendOnly = false; }
+                    return res.status(409).json({
+                        error: 'stale_base',
+                        code: 'stale_base',
+                        message: '聊天记录已在其他页面或后端更新（内容哈希不一致），已拦截旧版本覆盖保存',
+                        diskBase,
+                        diskMsgCount,
+                        reason: 'base_mismatch',
+                        appendOnly,
+                    });
+                }
+            } else if (!forceSave) {
                 const clientRev = String(req.get('x-st-ns-chat-rev') || '').trim();
                 const diskRev = buildChatRevFromStat(stat);
                 if (clientRev && diskRev && clientRev !== diskRev) {
@@ -1944,26 +2109,47 @@ async function chatSaveCliffGuardMiddleware(req, res, next) {
                     );
                 }
             }
+        } else if (clientBase) {
+            // 空文件：磁盘内容哈希 = 空内容哈希；base 不一致则按 stale_base 处理
+            const emptyBase = chatStore.sha256Hex(Buffer.alloc(0));
+            if (clientBase !== emptyBase) {
+                const incomingHash = chatStore.sha256Hex(chatStore.serializeChatLines(req.body.chat));
+                if (incomingHash !== emptyBase) {
+                    return res.status(409).json({
+                        error: 'stale_base',
+                        code: 'stale_base',
+                        message: '聊天文件已被其他写入者改动，已拦截旧版本覆盖保存',
+                        diskBase: emptyBase,
+                        diskMsgCount: 0,
+                        reason: 'base_mismatch',
+                    });
+                }
+            }
         }
     } catch {
         // 文件不存在或不可读时不拦截
     }
 
-    // 写盘成功后在响应头回传最新 X-ST-NS-Chat-Rev，确保本页后续保存携带最新版本号
+    // 写盘成功后在响应头回传最新 X-ST-NS-Chat-Rev 与 X-ST-NS-Chat-Base，确保本页后续保存携带最新版本号与内容哈希
     const origJson = res.json.bind(res);
     const origSend = res.send.bind(res);
-    const attachNewRevHeader = () => {
+    const attachNewHeaders = () => {
         if (!res.headersSent && res.statusCode >= 200 && res.statusCode < 300) {
             const newRev = getChatFileRevSync(resolved.chatFilePath);
             if (newRev) res.setHeader('X-ST-NS-Chat-Rev', newRev);
+            try {
+                chatStore.invalidateBaseCache(resolved.chatFilePath);
+                const baseInfo = chatStore.getChatBaseHashSync(resolved.chatFilePath);
+                if (baseInfo?.baseHash) res.setHeader('X-ST-NS-Chat-Base', baseInfo.baseHash);
+            } catch { /* ignore */ }
         }
     };
     res.json = function (body) {
-        attachNewRevHeader();
+        attachNewHeaders();
         return origJson(body);
     };
     res.send = function (body) {
-        attachNewRevHeader();
+        attachNewHeaders();
         return origSend(body);
     };
 
@@ -1979,9 +2165,6 @@ async function chatSaveCliffGuardMiddleware(req, res, next) {
     return next();
 }
 
-/**
- * 将前置中间件注入 Express 4 的 _router.stack 合适位置
- */
 function ensureAppHooks(app) {
     if (hooksInstalled || !app || !app._router || !Array.isArray(app._router.stack)) {
         return hooksInstalled;
@@ -2046,6 +2229,9 @@ async function init(router, app) {
         streamResumeCtrl = installStreamResume(router, {
             resolveSafeChatFilePath,
             isPathUnderParent,
+            chatStore,
+            getChatSnapshotDir,
+            getReqUserHandle: (req) => String(req?.user?.profile?.handle || 'default-user').trim() || 'default-user',
         });
     }
 
@@ -2053,8 +2239,20 @@ async function init(router, app) {
         const active = ensureAppHooks(req.app);
         const uHandle = String(req.user?.profile?.handle || 'default-user').trim() || 'default-user';
         const userSnap = loadUserSsrSnapshot(uHandle);
+        const extSettings = getExtSettings(uHandle);
         res.json({
             ok: true,
+            build: PLUGIN_BUILD,
+            capabilities: {
+                cas: true,
+                chatRange: true,
+                creationMode: true,
+                snapshot: true,
+                previewOnlyHeader: true,
+                casRequireBase: extSettings.casRequireBase !== false,
+                previewRangeFetch: extSettings.previewRangeFetch !== false,
+                conflictDialog: extSettings.conflictDialog !== false,
+            },
             hooksInstalled: active,
             bgCacheEntries: bgCache.size,
             bgFoldersCacheEntries: bgFoldersCache.size,
@@ -2062,6 +2260,102 @@ async function init(router, app) {
             ssrSnapshotKB: userSnap?.stylesCss ? Math.round(userSnap.stylesCss.length / 1024) : 0,
             stats,
         });
+    });
+
+    // 冲突副本清理（问题 19）：只清理按“原名 - 冲突副本 #N - YYYYMMDD-HHmmss.jsonl”命名的副本文件，不触碰正常聊天
+    router.post('/conflict-copies/cleanup', express.json({ limit: '16kb' }), async (req, res) => {
+        if (!req.user) return res.status(401).json({ ok: false, error: 'Unauthorized' });
+        const body = req.body || {};
+        const rawDays = Number(body.olderThanDays);
+        const olderThanDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(3650, rawDays)) : 7;
+        const cutoffMs = Date.now() - olderThanDays * 24 * 60 * 60 * 1000;
+        const conflictCopyRe = / - 冲突副本 #\d+ - \d{8}-\d{6}\.jsonl$/i;
+        const dirs = [req.user?.directories?.chats, req.user?.directories?.groupChats]
+            .filter((d) => d && typeof d === 'string');
+        const deleted = [];
+        let kept = 0;
+        let scanned = 0;
+        for (const dir of dirs) {
+            let subDirs = [];
+            try { subDirs = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+            for (const ent of subDirs) {
+                const dirPath = ent.isDirectory() ? path.join(dir, ent.name) : dir;
+                let files = [];
+                try {
+                    if (ent.isDirectory()) {
+                        files = (await fs.promises.readdir(dirPath, { withFileTypes: true }))
+                            .filter((f) => f.isFile() && conflictCopyRe.test(f.name))
+                            .map((f) => path.join(dirPath, f.name));
+                    } else if (ent.isFile() && conflictCopyRe.test(ent.name)) {
+                        files = [path.join(dir, ent.name)];
+                    }
+                } catch { continue; }
+                for (const filePath of files) {
+                    scanned++;
+                    try {
+                        const st = await fs.promises.stat(filePath);
+                        if (st.mtimeMs <= cutoffMs) {
+                            await fs.promises.unlink(filePath);
+                            deleted.push(path.relative(dir, filePath));
+                        } else {
+                            kept++;
+                        }
+                    } catch { /* ignore */ }
+                }
+            }
+        }
+        res.json({ ok: true, olderThanDays, scanned, deletedCount: deleted.length, keptCount: kept, deleted: deleted.slice(0, 100) });
+    });
+
+    // 预览期按段取历史（只读）：返回 [start, end] 楼层的展示字段或原始对象，永不返回 header / 全量
+    router.post('/chat-range', express.json({ limit: '32kb' }), async (req, res) => {
+        if (!req.user) return res.status(401).json({ ok: false, error: 'Unauthorized' });
+        const body = req.body || {};
+        let resolved = null;
+        if (body.group_id) {
+            resolved = resolveSafeGroupChatFilePath(req, body.group_id);
+        } else {
+            resolved = resolveSafeChatFilePath(req, body.avatar_url, body.file_name);
+        }
+        if (!resolved) return res.status(400).json({ ok: false, error: 'Invalid chat path' });
+
+        const start = Number(body.start);
+        const end = Number(body.end);
+        if (!Number.isFinite(start) || !Number.isFinite(end)) {
+            return res.status(400).json({ ok: false, error: 'Invalid range' });
+        }
+        const slim = body.raw === true || body.raw === 1 || body.raw === '1' ? false : (body.slim !== false && body.slim !== 0 && body.slim !== '0');
+        try {
+            const baseInfo = await chatStore.getChatBaseHash(resolved.chatFilePath);
+            if (!baseInfo?.baseHash) return res.status(404).json({ ok: false, error: 'Chat not found' });
+            const range = await chatStore.readChatRange(resolved.chatFilePath, start, end, { slim });
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store, no-transform');
+            res.setHeader('X-ST-NS-Chat-Base', baseInfo.baseHash);
+            res.setHeader('X-ST-NS-Preview-Only', '1');
+            res.setHeader('Total-Count', String(range.totalCount));
+            res.setHeader('Range-Start', String(range.start));
+            res.setHeader('Range-End', String(range.end));
+            return res.json({
+                ok: true,
+                baseHash: baseInfo.baseHash,
+                start: range.start,
+                end: range.end,
+                totalCount: range.totalCount,
+                truncated: Boolean(range.truncated),
+                raw: !slim,
+                messages: range.messages,
+            });
+        } catch (err) {
+            if (err && err.code === 'range_too_large') {
+                return res.status(413).json({ ok: false, error: 'range_too_large', byteLen: err.byteLen });
+            }
+            if (err && (err.code === 'ENOENT' || err.code === 'not_a_file')) {
+                return res.status(404).json({ ok: false, error: 'Chat not found' });
+            }
+            console.error('[st-native-smooth-server] /chat-range 失败:', err);
+            return res.status(500).json({ ok: false, error: 'range_read_failed' });
+        }
     });
 
     // 极速零解析尾楼直出接口：仅 seek 读首行 + 尾 N 行原始 Buffer 直接拼接
@@ -2080,6 +2374,11 @@ async function init(router, app) {
             stats.chatTailHits++;
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             res.setHeader('X-ST-NS-Chat-Tail', 'ZERO-PARSE');
+            res.setHeader('X-ST-NS-Preview-Only', '1');
+            try {
+                const baseInfo = await chatStore.getChatBaseHash(resolved.chatFilePath);
+                if (baseInfo?.baseHash) res.setHeader('X-ST-NS-Chat-Base', baseInfo.baseHash);
+            } catch { /* ignore */ }
             if (isLoopbackReq(req)) {
                 res.setHeader('Cache-Control', 'no-store, no-transform');
                 res.setHeader('Content-Length', String(rawJsonBuf.length));
@@ -2185,7 +2484,8 @@ async function init(router, app) {
             const ext = m[1].toLowerCase() === 'png' ? 'png' : (m[1].toLowerCase() === 'webp' ? 'webp' : 'jpg');
             const fileName = `${hash}.${ext}`;
             fs.writeFileSync(path.join(BG_POSTER_DIR, fileName), Buffer.from(m[2], 'base64'));
-            return res.json({ ok: true, posterUrl: `/api/plugins/st-native-smooth-server/bg-poster/${fileName}` });
+            // V6：统一返回带 ?v=<updatedAt> 的短 URL，避免同一文件出现两个缓存键
+            return res.json({ ok: true, posterUrl: `/api/plugins/st-native-smooth-server/bg-poster/${fileName}?v=${Date.now()}` });
         } catch {
             return res.status(500).json({ ok: false, error: 'Save poster failed' });
         }
@@ -3794,6 +4094,8 @@ async function scanSmbVideos(cfg, recursive = true, scanId = '') {
                     const now = Date.now();
                     latestPostersMap[userScope] = {
                         path: videoPath,
+                        mode,
+                        posterKey,
                         time,
                         posterUrl: `/api/plugins/st-native-smooth-server/bg-poster/${fileName}?v=${now}`,
                         updatedAt: now,
@@ -3809,9 +4111,25 @@ async function scanSmbVideos(cfg, recursive = true, scanId = '') {
     router.get('/latest-video-poster', (req, res) => {
         const userScope = String(req.query.userScope || 'default-user').slice(0, 64);
         const videoPath = String(req.query.path || '');
+        const reqTimeRaw = req.query.time;
+        const reqTime = reqTimeRaw !== undefined && reqTimeRaw !== '' ? Number(reqTimeRaw) : null;
+        const reqMode = String(req.query.mode || '');
+        const reqPosterKey = String(req.query.posterKey || '');
         const entry = latestPostersMap[userScope] || null;
         if (!entry || !entry.posterUrl || (videoPath && entry.path !== videoPath)) {
             return res.json({ ok: true, hasFfmpeg, entry: null });
+        }
+        // V1：服务端海报必须与请求的续播时间点一致（±1.5s），旧时间戳海报直接拒绝，避免画面停在旧位置
+        if (reqTime !== null && Number.isFinite(reqTime) && Number.isFinite(Number(entry.time))) {
+            if (Math.abs(Number(entry.time) - reqTime) > 1.5) {
+                return res.json({ ok: true, hasFfmpeg, entry: null, stale: true, reason: 'time_mismatch' });
+            }
+        }
+        if (reqMode && entry.mode && String(entry.mode) !== reqMode) {
+            return res.json({ ok: true, hasFfmpeg, entry: null, stale: true, reason: 'mode_mismatch' });
+        }
+        if (reqPosterKey && entry.posterKey && String(entry.posterKey) !== reqPosterKey) {
+            return res.json({ ok: true, hasFfmpeg, entry: null, stale: true, reason: 'poster_key_mismatch' });
         }
         return res.json({ ok: true, hasFfmpeg, entry });
     });
