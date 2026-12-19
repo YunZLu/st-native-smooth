@@ -8206,6 +8206,68 @@ function deactivateOptimizers() {
 /**
  * 渲染扩展设置界面与实时性能监控
  */
+// 清理数据库插件（TavernDB ACU）累积的旧模板归档：每个隔离标签只保留最新 keepCount 份。
+// 只改 templateArchives；当前模板 template、混合算法状态 hybridAlgoModeByIsolationKey、
+// 填表模式 fillModeByIsolationKey、指导表 InternalSheetGuide 与聊天正文一律不碰。
+// 同步处理 chat_metadata 与消息上的同名字段镜像（shujuku 双写，两处都要改，否则下次保存会被写回）。
+function stNsCleanupAcuTemplateArchives(chatArr, meta, keepCount = 1) {
+    const result = { ok: false, reason: '', removed: 0, freedBytes: 0, keptSlots: 0 };
+    try {
+        const cfg = meta && typeof meta === 'object' ? meta.TavernDB_ACU_ScopedConfig : null;
+        if (!cfg || typeof cfg !== 'object') { result.reason = 'no-config'; return result; }
+        const slots = cfg.templateArchives;
+        if (!slots || typeof slots !== 'object' || Array.isArray(slots)) { result.reason = 'no-archives'; return result; }
+        const keep = Math.max(0, Math.floor(Number(keepCount) || 0));
+        const beforeBytes = new Blob([JSON.stringify(cfg)]).size;
+        const seen = new Set();
+        let totalArchives = 0;
+        let keepable = 0;
+        for (const key of Object.keys(slots)) {
+            const arr = Array.isArray(slots[key]) ? slots[key] : [];
+            totalArchives += arr.length;
+            keepable += Math.min(keep, arr.length);
+        }
+        if (totalArchives <= keepable) {
+            result.ok = true; result.reason = 'nothing-to-do'; result.keptSlots = keepable; return result;
+        }
+        const cleanContainer = (container, countStats) => {
+            if (!container || typeof container !== 'object' || seen.has(container)) return;
+            seen.add(container);
+            const slotObj = container.templateArchives;
+            if (!slotObj || typeof slotObj !== 'object' || Array.isArray(slotObj)) return;
+            for (const key of Object.keys(slotObj)) {
+                const arr = slotObj[key];
+                if (!Array.isArray(arr)) continue;
+                if (arr.length <= keep) { if (countStats) result.keptSlots += arr.length; continue; }
+                const sorted = arr.slice().sort((a, b) => (Number(b && b.archivedAt) || 0) - (Number(a && a.archivedAt) || 0));
+                const kept = keep > 0 ? sorted.slice(0, keep) : [];
+                if (countStats) {
+                    result.removed += arr.length - kept.length;
+                    result.keptSlots += kept.length;
+                }
+                if (kept.length > 0) slotObj[key] = kept;
+                else delete slotObj[key];
+            }
+            if (Object.keys(slotObj).length === 0) delete container.templateArchives;
+        };
+        cleanContainer(cfg, true);
+        if (Array.isArray(chatArr)) {
+            for (const msg of chatArr) {
+                if (msg && typeof msg === 'object' && Object.prototype.hasOwnProperty.call(msg, 'TavernDB_ACU_ScopedConfig')) {
+                    cleanContainer(msg.TavernDB_ACU_ScopedConfig, false);
+                }
+            }
+        }
+        const afterBytes = new Blob([JSON.stringify(cfg)]).size;
+        result.freedBytes = Math.max(0, beforeBytes - afterBytes);
+        result.ok = true;
+        return result;
+    } catch (err) {
+        result.reason = String(err && err.message || err);
+        return result;
+    }
+}
+
 function renderSettingsUi() {
     const container = document.getElementById('extensions_settings');
     if (!container || document.getElementById('st_native_smooth_settings')) return;
@@ -8314,6 +8376,10 @@ function renderSettingsUi() {
                     <button id="st_ns_cleanup_conflict_copies" type="button" class="menu_button">清理 7 天前的冲突副本</button>
                 </div>
                 <div class="st-ns-desc">只删除按“原名 - 冲突副本 #N - YYYYMMDD-HHmmss.jsonl”命名的副本文件，不会触碰正常聊天记录；点击后会先确认。</div>
+                <div class="st-ns-row">
+                    <button id="st_ns_cleanup_acu_archives" type="button" class="menu_button">清理数据库模板归档（保留最新 1 份）</button>
+                </div>
+                <div class="st-ns-desc">只删除数据库插件（TavernDB ACU）在 chat_metadata 与首楼消息里双写累积的历史模板归档 templateArchives，每个隔离标签只保留最新 1 份；当前生效模板、混合算法安全快照、填表模式与指导表均不改动，聊天正文与表格数据不受影响；点击后会先确认。</div>
                 <div class="st-ns-row">
                     <label for="st_ns_truncation_count">空闲预热完整楼层预算</label>
                     <select id="st_ns_truncation_count" class="text_pole" style="width: auto; min-width: 110px;">
@@ -10251,6 +10317,58 @@ function renderSettingsUi() {
             if (globalThis.toastr?.error) {
                 globalThis.toastr.error(`清理冲突副本失败：${err?.message || err}`, '酒馆伴侣');
             }
+        } finally {
+            btn.disabled = false;
+            btn.textContent = prev;
+        }
+    });
+    document.getElementById('st_ns_cleanup_acu_archives')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        if (globalThis.__stNsPreviewActive || globalThis.__stNsChatSyncing || pendingFullLoad) {
+            globalThis.toastr?.info?.('聊天仍在快速加载中，请等加载完成后再试', '酒馆伴侣', { timeOut: 3000 });
+            return;
+        }
+        if (!Array.isArray(chat) || chat.length === 0 || !chat_metadata || typeof chat_metadata !== 'object') {
+            globalThis.toastr?.warning?.('当前没有打开的聊天', '酒馆伴侣');
+            return;
+        }
+        const cfgProbe = chat_metadata.TavernDB_ACU_ScopedConfig;
+        const slotsProbe = cfgProbe && typeof cfgProbe === 'object' ? cfgProbe.templateArchives : null;
+        if (!slotsProbe || typeof slotsProbe !== 'object' || Array.isArray(slotsProbe)) {
+            globalThis.toastr?.info?.('当前聊天没有数据库模板归档', '酒馆伴侣');
+            return;
+        }
+        let totalArchives = 0;
+        let keepable = 0;
+        for (const k of Object.keys(slotsProbe)) {
+            const arr = Array.isArray(slotsProbe[k]) ? slotsProbe[k] : [];
+            totalArchives += arr.length;
+            keepable += Math.min(1, arr.length);
+        }
+        if (totalArchives <= keepable) {
+            globalThis.toastr?.info?.(`当前只有 ${totalArchives} 份模板归档，无需清理`, '酒馆伴侣', { timeOut: 3000 });
+            return;
+        }
+        const ok = typeof globalThis.confirm === 'function'
+            ? globalThis.confirm(`将删除 ${totalArchives - keepable} 份数据库旧模板归档（保留每个隔离标签最新 1 份），不会改动当前模板、混合算法状态、聊天正文和表格数据。确定继续？`)
+            : true;
+        if (!ok) return;
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '正在清理...';
+        try {
+            const res = stNsCleanupAcuTemplateArchives(chat, chat_metadata, 1);
+            if (!res.ok) throw new Error(res.reason || '清理失败');
+            if (res.removed <= 0) {
+                globalThis.toastr?.info?.('当前只有 1 份或没有模板归档，无需清理', '酒馆伴侣', { timeOut: 3000 });
+                return;
+            }
+            const saveFn = globalThis.SillyTavern?.getContext?.()?.saveChat;
+            if (typeof saveFn === 'function') await saveFn();
+            const freedMb = ((res.freedBytes * 2) / (1024 * 1024)).toFixed(1);
+            globalThis.toastr?.success?.(`已清理 ${res.removed} 份旧模板归档（保留最新 ${res.keptSlots} 份，聊天文件约减少 ${freedMb} MB）`, '酒馆伴侣', { timeOut: 4500 });
+        } catch (err) {
+            globalThis.toastr?.error?.(`清理数据库模板归档失败：${err?.message || err}`, '酒馆伴侣');
         } finally {
             btn.disabled = false;
             btn.textContent = prev;
