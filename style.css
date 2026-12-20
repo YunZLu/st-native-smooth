@@ -1907,3 +1907,24 @@ html[data-st-ns-anchor-manual="1"] #chat {
 #bg1 > img.st-ns-bg-blur-fill.is-preblurred.is-rotated {
     transform: translate(-50%, -50%) rotate(90deg) scale(1.06);
 }
+
+/* 聊天瘦身统计行：文字独占一行横向换行显示，按钮换到下一行靠右，避免被 width:100% 按钮挤成逐字竖排 */
+.st-ns-row.st-ns-slim-row {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    align-items: center;
+}
+.st-ns-row.st-ns-slim-row > #st_ns_slim_stats {
+    flex: 1 1 100%;
+    min-width: 0;
+    line-height: 1.45;
+    white-space: normal;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    text-align: left;
+}
+.st-ns-tab-pane > .st-ns-row.st-ns-slim-row > .menu_button {
+    width: 100% !important;
+    flex: 1 1 100% !important;
+    margin-left: 0 !important;
+}

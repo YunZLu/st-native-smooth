@@ -305,6 +305,11 @@ const DEFAULT_SETTINGS = {
     conflictDialog: true,
     // 插件主动拦截保存期间（尾楼缓存/后台同步/尾楼残片等保护窗口）屏蔽酒馆原生“聊天无法保存”红色报错提示
     hideSaveLockedErrorToast: true,
+    // 聊天瘦身：自动清理数据库插件在首楼重复写入的配置镜像与多余旧模板归档（不碰正文/变量/表格快照）
+    autoSlimChat: true,
+    autoSlimMinMB: 1,
+    // 极限瘦身：只保留继续聊天所需的当前状态，丢弃旧表格快照/旧 swipe 分支/旧变量快照（默认关闭，手动开启）
+    extremeSlimChat: false,
 };
 
 let settings = { ...DEFAULT_SETTINGS };
@@ -8268,6 +8273,427 @@ function stNsCleanupAcuTemplateArchives(chatArr, meta, keepCount = 1) {
     }
 }
 
+// ================= 聊天瘦身：清理数据库插件写入聊天的重复存档 =================
+// 只处理两类“纯冗余”数据，绝不触碰聊天正文 mes/swipes、变量 variables、extra、
+// 当前模板 template、指导表 InternalSheetGuide（头部）、表格数据快照 TavernDB_ACU_IsolatedData：
+// 1) 首楼消息里与 chat_metadata 同名且逐字相同的镜像副本（shujuku 旧版双写；读取时优先用头部，删掉不影响功能）
+// 2) templateArchives 里多余的旧模板归档（每个隔离标签只保留最新 1 份）
+const ST_NS_SLIM_MIRROR_FIELDS = ['TavernDB_ACU_ScopedConfig', 'TavernDB_ACU_InternalSheetGuide', 'TavernDB_ACU_TableHeaderGuide'];
+
+function stNsJsonSize(v) {
+    try { return new Blob([JSON.stringify(v)]).size; } catch { return 0; }
+}
+
+function stNsCanonicalJson(v) {
+    if (v === null || typeof v !== 'object') return JSON.stringify(v);
+    if (Array.isArray(v)) return '[' + v.map(stNsCanonicalJson).join(',') + ']';
+    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stNsCanonicalJson(v[k])).join(',') + '}';
+}
+
+function stNsJsonEqual(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    try {
+        if (JSON.stringify(a) === JSON.stringify(b)) return true;
+        // 键顺序不同但内容相同也算重复
+        return stNsCanonicalJson(a) === stNsCanonicalJson(b);
+    } catch { return false; }
+}
+
+function stNsSlimPreview(chatArr, meta) {
+    const out = { mirrorBytes: 0, archiveBytes: 0, archiveCount: 0, mirrorFields: [], totalBytes: 0 };
+    try {
+        if (!Array.isArray(chatArr) || chatArr.length === 0 || !meta || typeof meta !== 'object') return out;
+        const first = chatArr[0];
+        if (first && typeof first === 'object') {
+            for (const f of ST_NS_SLIM_MIRROR_FIELDS) {
+                if (!Object.prototype.hasOwnProperty.call(first, f)) continue;
+                const hv = meta[f];
+                if (hv && typeof hv === 'object' && stNsJsonEqual(first[f], hv)) {
+                    out.mirrorFields.push(f);
+                    out.mirrorBytes += stNsJsonSize(first[f]);
+                }
+            }
+        }
+        const cfg = meta.TavernDB_ACU_ScopedConfig;
+        const slots = cfg && typeof cfg === 'object' ? cfg.templateArchives : null;
+        if (slots && typeof slots === 'object' && !Array.isArray(slots)) {
+            for (const key of Object.keys(slots)) {
+                const arr = Array.isArray(slots[key]) ? slots[key] : [];
+                if (arr.length <= 1) continue;
+                const sorted = arr.slice().sort((a, b) => (Number(b && b.archivedAt) || 0) - (Number(a && a.archivedAt) || 0));
+                for (const old of sorted.slice(1)) {
+                    out.archiveBytes += stNsJsonSize(old);
+                    out.archiveCount += 1;
+                }
+            }
+        }
+        out.totalBytes = out.mirrorBytes + out.archiveBytes;
+    } catch { /* ignore */ }
+    return out;
+}
+
+function stNsSlimChatStorage(chatArr, meta, { keepArchives = 1 } = {}) {
+    const result = { ok: false, changed: false, reason: '', removedMirrors: 0, removedArchives: 0, freedBytes: 0, mirrorFields: [] };
+    try {
+        if (!Array.isArray(chatArr) || chatArr.length === 0 || !meta || typeof meta !== 'object') {
+            result.reason = 'no-chat';
+            return result;
+        }
+        // 1) 首楼镜像：仅当头部存在同名对象且内容完全一致时删除
+        const first = chatArr[0];
+        if (first && typeof first === 'object') {
+            for (const f of ST_NS_SLIM_MIRROR_FIELDS) {
+                if (!Object.prototype.hasOwnProperty.call(first, f)) continue;
+                const hv = meta[f];
+                if (hv && typeof hv === 'object' && stNsJsonEqual(first[f], hv)) {
+                    result.freedBytes += stNsJsonSize(first[f]);
+                    delete first[f];
+                    result.removedMirrors += 1;
+                    result.mirrorFields.push(f);
+                }
+            }
+        }
+        // 2) 旧模板归档：每个隔离标签只保留最新 keep 份（头部 + 仍存在的首楼镜像同步处理）
+        const keep = Math.max(0, Math.floor(Number(keepArchives) || 0));
+        const cleanContainer = (container) => {
+            if (!container || typeof container !== 'object') return;
+            const slots = container.templateArchives;
+            if (!slots || typeof slots !== 'object' || Array.isArray(slots)) return;
+            for (const key of Object.keys(slots)) {
+                const arr = slots[key];
+                if (!Array.isArray(arr) || arr.length <= keep) continue;
+                const sorted = arr.slice().sort((a, b) => (Number(b && b.archivedAt) || 0) - (Number(a && a.archivedAt) || 0));
+                const removed = sorted.slice(keep);
+                for (const old of removed) result.freedBytes += stNsJsonSize(old);
+                result.removedArchives += removed.length;
+                if (keep > 0) slots[key] = sorted.slice(0, keep);
+                else delete slots[key];
+            }
+            if (Object.keys(slots).length === 0) delete container.templateArchives;
+        };
+        cleanContainer(meta.TavernDB_ACU_ScopedConfig);
+        for (const msg of chatArr) {
+            if (msg && typeof msg === 'object' && msg.TavernDB_ACU_ScopedConfig) cleanContainer(msg.TavernDB_ACU_ScopedConfig);
+        }
+        result.changed = result.removedMirrors > 0 || result.removedArchives > 0;
+        result.ok = true;
+        return result;
+    } catch (err) {
+        result.reason = String(err && err.message || err);
+        return result;
+    }
+}
+
+// ============ 极限瘦身（只保留“能继续聊”的当前状态；不管旧分支/回退） ============
+// 在安全清理之外额外做三件事，仍然不碰正文 mes、当前模板、数据库当前数据、MVU 当前变量：
+// A) 数据库快照：只保留最新 full checkpoint 与最新一次“覆盖全部表”的 rebase 及之后的数据；
+//    夹在中间、已被后面整表 rebase 完全覆盖的旧帧整帧删除；最新 rebase 帧里被更晚 rebase 覆盖的单表事件删除。
+// B) 单分支楼层（swipes 只有 1 个且等于当前正文）：删除 swipes / swipe_info 副本，只保留 mes。
+//    多 swipe 的楼层保持原样（避免破坏 swipe 分支与 MVU 的逐 swipe 变量下标）。
+// C) 变量快照：超过 20KB 的逐层 variables 只保留最近 20 层，更早的恢复为 [{}]（当前 MVU 状态在最新楼层，不受影响）。
+function stNsExtremeSlimAnalyze(chatArr, meta) {
+    const out = { ok: false, reason: '', dropFrameIdx: [], dropEventMap: new Map(), swipeIdx: [], varIdx: [], freedBytes: 0 };
+    try {
+        if (!Array.isArray(chatArr) || chatArr.length === 0) { out.reason = 'no-chat'; return out; }
+        let freed = 0;
+        // ---- A. 数据库旧快照 ----
+        const frames = new Map();
+        for (let i = 0; i < chatArr.length; i++) {
+            const m = chatArr[i];
+            const iso = m && m.TavernDB_ACU_IsolatedData;
+            if (iso && typeof iso === 'object' && iso[''] && typeof iso[''] === 'object') frames.set(i, iso['']);
+        }
+        if (frames.size > 0) {
+            const fullIdx = [];
+            for (const [i, fr] of frames) {
+                const cp = fr.storageFrame && fr.storageFrame.checkpoint;
+                if (cp && cp.kind === 'full') fullIdx.push(i);
+            }
+            if (fullIdx.length > 0) {
+                const C = Math.max(...fullIdx);
+                const cpData = (frames.get(C).storageFrame.checkpoint.data) || {};
+                const sheetKeys = Object.keys(cpData).filter((k) => k.startsWith('sheet_'));
+                // 最新的“覆盖全部表”的 rebase 楼层
+                let R = -1;
+                const sortedIdx = [...frames.keys()].sort((a, b) => a - b);
+                for (const i of sortedIdx) {
+                    if (i <= C) continue;
+                    const ev = frames.get(i).storageFrame.sheetTimelineEvents || [];
+                    const keys = new Set(ev.map((e) => e && e.checkpoint && e.checkpoint.sheetKey).filter(Boolean));
+                    if (sheetKeys.length > 0 && sheetKeys.every((k) => keys.has(k))) R = i;
+                }
+                if (R > C) {
+                    const allowedSf = ['version', 'logEntries', 'headRevision', 'sheetTimelineEvents', 'summaryVectorIndexFrame', 'checkpoint', 'perSheetCheckpoints'];
+                    const drop = [];
+                    let safe = true;
+                    for (const i of sortedIdx) {
+                        if (i <= C || i >= R) continue;
+                        const fr = frames.get(i);
+                        if (fr.spv79TransitionCheckpoint || fr.compatTransitionCheckpoint) { safe = false; break; }
+                        const sf = fr.storageFrame || {};
+                        if (Object.keys(sf).some((k) => !allowedSf.includes(k))) { safe = false; break; }
+                        let okFrame = true;
+                        for (const le of sf.logEntries || []) {
+                            for (const k of [...(le.filledSheetKeys || []), ...(le.changedSheetKeys || [])]) {
+                                if (!sheetKeys.includes(k)) okFrame = false;
+                            }
+                            for (const op of le.operations || []) {
+                                if (op && op.sheetKey && !sheetKeys.includes(op.sheetKey)) okFrame = false;
+                            }
+                        }
+                        if (!okFrame) { safe = false; break; }
+                        drop.push(i);
+                    }
+                    if (safe) {
+                        out.dropFrameIdx = drop;
+                        for (const i of drop) freed += stNsJsonSize(chatArr[i].TavernDB_ACU_IsolatedData);
+                    }
+                    // 最新 rebase 之后：被更晚 rebase 覆盖的单表事件
+                    const latest = new Map();
+                    for (const i of sortedIdx) {
+                        for (const e of frames.get(i).storageFrame.sheetTimelineEvents || []) {
+                            const sk = e && e.checkpoint && e.checkpoint.sheetKey;
+                            if (sk) latest.set(sk, i);
+                        }
+                    }
+                    for (const i of sortedIdx) {
+                        if (i < R) continue;
+                        const ev = frames.get(i).storageFrame.sheetTimelineEvents || [];
+                        const dropOrd = new Set();
+                        for (const e of ev) {
+                            const sk = e && e.checkpoint && e.checkpoint.sheetKey;
+                            if (sk && (latest.get(sk) ?? i) > i) {
+                                dropOrd.add(e.ordinal);
+                                freed += stNsJsonSize(e);
+                            }
+                        }
+                        if (dropOrd.size > 0) out.dropEventMap.set(i, dropOrd);
+                    }
+                }
+            }
+        }
+        // ---- B. 单分支楼层的 swipes 副本 ----
+        for (let i = 0; i < chatArr.length; i++) {
+            const m = chatArr[i];
+            if (!m || typeof m !== 'object') continue;
+            const sw = m.swipes;
+            if (Array.isArray(sw) && sw.length === 1 && sw[0] === m.mes) {
+                out.swipeIdx.push(i);
+                freed += stNsJsonSize(sw) + stNsJsonSize(m.swipe_info || []);
+            }
+        }
+        // ---- C. 旧变量快照 ----
+        const varSizes = [];
+        for (let i = 0; i < chatArr.length; i++) {
+            const m = chatArr[i];
+            if (!m || typeof m !== 'object' || !m.variables) continue;
+            const sz = stNsJsonSize(m.variables);
+            if (sz > 20000) varSizes.push([i, sz]);
+        }
+        if (varSizes.length > 20) {
+            const dropVars = varSizes.slice(0, varSizes.length - 20);
+            out.varIdx = dropVars.map((x) => x[0]);
+            for (const [, sz] of dropVars) freed += Math.max(0, sz - 4);
+        }
+        out.freedBytes = freed;
+        out.ok = true;
+        return out;
+    } catch (err) {
+        out.reason = String(err && err.message || err);
+        return out;
+    }
+}
+
+function stNsExtremeSlimApply(chatArr, meta) {
+    const result = { ok: false, changed: false, reason: '', removedFrames: 0, removedEvents: 0, removedSwipes: 0, trimmedVars: 0, freedBytes: 0 };
+    const plan = stNsExtremeSlimAnalyze(chatArr, meta);
+    if (!plan.ok) { result.reason = plan.reason; return result; }
+    try {
+        for (const i of plan.dropFrameIdx) {
+            const m = chatArr[i];
+            if (m && m.TavernDB_ACU_IsolatedData) {
+                delete m.TavernDB_ACU_IsolatedData;
+                result.removedFrames += 1;
+            }
+        }
+        for (const [i, ordSet] of plan.dropEventMap) {
+            const m = chatArr[i];
+            const fr = m && m.TavernDB_ACU_IsolatedData && m.TavernDB_ACU_IsolatedData[''];
+            const sf = fr && fr.storageFrame;
+            if (!sf || !Array.isArray(sf.sheetTimelineEvents)) continue;
+            const before = sf.sheetTimelineEvents.length;
+            sf.sheetTimelineEvents = sf.sheetTimelineEvents.filter((e) => !ordSet.has(e && e.ordinal));
+            result.removedEvents += before - sf.sheetTimelineEvents.length;
+            // 清空后若该帧只剩空壳则删除整个字段
+            const hasCheckpoint = sf.checkpoint && sf.checkpoint.kind === 'full';
+            const hasEvents = Array.isArray(sf.sheetTimelineEvents) && sf.sheetTimelineEvents.length > 0;
+            const hasLogs = Array.isArray(sf.logEntries) && sf.logEntries.length > 0;
+            const hasPerSheet = sf.perSheetCheckpoints && Object.keys(sf.perSheetCheckpoints).length > 0;
+            const hasVector = sf.summaryVectorIndexFrame && Object.keys(sf.summaryVectorIndexFrame).length > 0;
+            if (!hasCheckpoint && !hasEvents && !hasLogs && !hasPerSheet && !hasVector) {
+                delete m.TavernDB_ACU_IsolatedData;
+                result.removedFrames += 1;
+            }
+        }
+        for (const i of plan.swipeIdx) {
+            const m = chatArr[i];
+            if (!m) continue;
+            delete m.swipes;
+            delete m.swipe_info;
+            if (m.swipe_id !== 0 && m.swipe_id !== undefined) m.swipe_id = 0;
+            result.removedSwipes += 1;
+        }
+        for (const i of plan.varIdx) {
+            const m = chatArr[i];
+            if (!m) continue;
+            m.variables = [{}];
+            result.trimmedVars += 1;
+        }
+        result.changed = result.removedFrames > 0 || result.removedEvents > 0 || result.removedSwipes > 0 || result.trimmedVars > 0;
+        result.freedBytes = plan.freedBytes;
+        result.ok = true;
+        return result;
+    } catch (err) {
+        result.reason = String(err && err.message || err);
+        return result;
+    }
+}
+
+function stNsSlimCanRun() {
+    try {
+        if (!settings.autoSlimChat) return false;
+        if (globalThis.__stNsPreviewActive || globalThis.__stNsChatSyncing || pendingFullLoad) return false;
+        if (typeof globalThis.__stNsChatSaveInFlight === 'function' && globalThis.__stNsChatSaveInFlight() > 0) return false;
+        // 只认酒馆真实 UI 状态（停止按钮可见 / 有流式消息）；__stNsGenerating 可能因插件漏发 ENDED 永久卡在 true
+        if (typeof isStGenerationActive === 'function' ? isStGenerationActive() : !!globalThis.__stNsGenerating) return false;
+        return Array.isArray(chat) && chat.length > 0 && !!chat_metadata && typeof chat_metadata === 'object';
+    } catch { return false; }
+}
+
+let stNsAutoSlimTimer = 0;
+let stNsAutoSlimRetry = 0;
+let stNsAutoSlimRunning = false;
+
+function stNsRefreshSlimStats() {
+    const el = document.getElementById('st_ns_slim_stats');
+    if (!el) return;
+    try {
+        if (!Array.isArray(chat) || chat.length === 0 || !chat_metadata) { el.textContent = '当前没有打开的聊天'; return; }
+        const p = stNsSlimPreview(chat, chat_metadata);
+        const parts = [];
+        if (p.mirrorFields.length) parts.push(`首楼重复镜像 ${p.mirrorFields.length} 项 ${(p.mirrorBytes / (1024 * 1024)).toFixed(1)} MB`);
+        if (p.archiveCount) parts.push(`旧模板归档 ${p.archiveCount} 份 ${(p.archiveBytes / (1024 * 1024)).toFixed(1)} MB`);
+        let text = p.totalBytes > 0
+            ? `可清理约 ${(p.totalBytes / (1024 * 1024)).toFixed(1)} MB（${parts.join(' + ')}）`
+            : '当前聊天没有可清理的重复副本/旧模板归档';
+        if (settings.extremeSlimChat) {
+            const ep = stNsExtremeSlimAnalyze(chat, chat_metadata);
+            if (ep.ok && ep.freedBytes > 0) text += `；极限模式可再清 ${(ep.freedBytes / (1024 * 1024)).toFixed(1)} MB`;
+        }
+        el.textContent = text;
+    } catch { el.textContent = ''; }
+}
+
+async function stNsAutoSlimNow({ manual = false, forceExtreme = false } = {}) {
+    if (stNsAutoSlimRunning) return null;
+    if (!manual && !stNsSlimCanRun()) return null;
+    const useExtreme = forceExtreme || settings.extremeSlimChat;
+    const preview = stNsSlimPreview(chat, chat_metadata);
+    const extPlan = useExtreme ? stNsExtremeSlimAnalyze(chat, chat_metadata) : null;
+    const totalBytes = preview.totalBytes + (extPlan && extPlan.ok ? extPlan.freedBytes : 0);
+    if (totalBytes <= 0) { stNsRefreshSlimStats(); return null; }
+    const minBytes = Math.max(1, Number(settings.autoSlimMinMB) || 1) * 1024 * 1024;
+    if (!manual && totalBytes < minBytes) return null;
+    stNsAutoSlimRunning = true;
+    try {
+        const res = stNsSlimChatStorage(chat, chat_metadata, { keepArchives: 1 });
+        const extRes = useExtreme ? stNsExtremeSlimApply(chat, chat_metadata) : null;
+        const changed = (res.ok && res.changed) || (extRes && extRes.changed);
+        if (!changed) return res;
+        const saveFn = globalThis.SillyTavern?.getContext?.()?.saveChat;
+        if (typeof saveFn === 'function') await saveFn();
+        const freed = (res.freedBytes || 0) + (extRes && extRes.freedBytes ? extRes.freedBytes : 0);
+        const freedMb = (freed / (1024 * 1024)).toFixed(1);
+        const bits = [];
+        if (res.removedMirrors) bits.push(`首楼镜像 ${res.removedMirrors} 项`);
+        if (res.removedArchives) bits.push(`旧模板归档 ${res.removedArchives} 份`);
+        if (extRes && extRes.changed) {
+            if (extRes.removedFrames) bits.push(`旧表格快照帧 ${extRes.removedFrames} 个`);
+            if (extRes.removedEvents) bits.push(`旧表快照事件 ${extRes.removedEvents} 条`);
+            if (extRes.removedSwipes) bits.push(`单分支 swipes 副本 ${extRes.removedSwipes} 楼`);
+            if (extRes.trimmedVars) bits.push(`旧变量快照 ${extRes.trimmedVars} 层`);
+        }
+        try {
+            globalThis.toastr?.success?.(
+                `已清理重复副本：${bits.join('、')}（约 ${freedMb} MB）`,
+                '酒馆伴侣 · 聊天瘦身',
+                { timeOut: 3800, preventDuplicates: true },
+            );
+        } catch { /* ignore */ }
+        stNsRefreshSlimStats();
+        return { ok: true, changed: true, freedBytes: freed, safe: res, extreme: extRes };
+    } catch (err) {
+        console.debug('[st-native-smooth] chat slim failed', err);
+        return null;
+    } finally {
+        stNsAutoSlimRunning = false;
+    }
+}
+
+function stNsAutoSlimAttempt() {
+    if (!settings.autoSlimChat) return;
+    if (!stNsSlimCanRun()) {
+        // 聊天仍在加载/保存/生成中：稍后重试（最多约 30 秒，之后交给定时巡检）
+        if (stNsAutoSlimRetry < 6) {
+            stNsAutoSlimRetry += 1;
+            stNsAutoSlimTimer = window.setTimeout(stNsAutoSlimAttempt, 5000);
+        }
+        return;
+    }
+    stNsAutoSlimRetry = 0;
+    stNsAutoSlimNow().catch(() => {});
+}
+
+function scheduleStNsAutoSlim(delay = 5000) {
+    if (!settings.autoSlimChat) return;
+    clearTimeout(stNsAutoSlimTimer);
+    stNsAutoSlimRetry = 0;
+    stNsAutoSlimTimer = window.setTimeout(stNsAutoSlimAttempt, delay);
+}
+
+function installAutoSlimChat() {
+    if (globalThis.__stNsAutoSlimInstalled) return;
+    globalThis.__stNsAutoSlimInstalled = true;
+    try {
+        eventSource.on(event_types.CHAT_CHANGED, () => scheduleStNsAutoSlim(6000));
+        eventSource.on(event_types.GENERATION_ENDED, () => scheduleStNsAutoSlim(5000));
+        eventSource.on(event_types.MESSAGE_RECEIVED, () => scheduleStNsAutoSlim(5000));
+        eventSource.on(event_types.MESSAGE_DELETED, () => scheduleStNsAutoSlim(4000));
+    } catch { /* ignore */ }
+    // 定时巡检：兜底处理插件稍后重新写回首楼镜像的情况
+    window.setInterval(() => {
+        try {
+            // 自愈：某些插件在启动/静默生成时只发 GENERATION_STARTED 不发 ENDED，会让 __stNsGenerating 永久卡在 true；
+            // 以酒馆真实 UI 状态（停止按钮/流式消息）为准纠正，避免后台预热/回填/清理被永久拦截
+            if (globalThis.__stNsGenerating && typeof isStGenerationActive === 'function' && !isStGenerationActive()
+                && !(typeof globalThis.__stNsChatSaveInFlight === 'function' && globalThis.__stNsChatSaveInFlight() > 0)) {
+                globalThis.__stNsGenerating = false;
+            }
+            if (!settings.autoSlimChat) return;
+            if (!stNsSlimCanRun()) return;
+            const minBytes = Math.max(1, Number(settings.autoSlimMinMB) || 1) * 1024 * 1024;
+            let total = stNsSlimPreview(chat, chat_metadata).totalBytes;
+            if (settings.extremeSlimChat) {
+                const ep = stNsExtremeSlimAnalyze(chat, chat_metadata);
+                if (ep.ok) total += ep.freedBytes;
+            }
+            if (total >= minBytes) stNsAutoSlimNow().catch(() => {});
+        } catch { /* ignore */ }
+    }, 60000);
+    window.setTimeout(() => scheduleStNsAutoSlim(3000), 8000);
+}
+
 function renderSettingsUi() {
     const container = document.getElementById('extensions_settings');
     if (!container || document.getElementById('st_native_smooth_settings')) return;
@@ -8380,6 +8806,23 @@ function renderSettingsUi() {
                     <button id="st_ns_cleanup_acu_archives" type="button" class="menu_button">清理数据库模板归档（保留最新 1 份）</button>
                 </div>
                 <div class="st-ns-desc">只删除数据库插件（TavernDB ACU）在 chat_metadata 与首楼消息里双写累积的历史模板归档 templateArchives，每个隔离标签只保留最新 1 份；当前生效模板、混合算法安全快照、填表模式与指导表均不改动，聊天正文与表格数据不受影响；点击后会先确认。</div>
+                <label class="checkbox_label">
+                    <input id="st_ns_auto_slim_chat" type="checkbox" ${settings.autoSlimChat ? 'checked' : ''} />
+                    <span>自动清理重复副本与旧模板归档（推荐）</span>
+                </label>
+                <div class="st-ns-desc"><b>名词说明：</b>① <b>首楼重复镜像</b>＝数据库插件把当前配置同时写进聊天头部和首楼消息，两份逐字相同；② <b>模板归档</b>＝切换模板/混合模式时插件存下的旧模板历史版本（templateArchives），不是当前模板；③ <b>表格快照</b>＝每层楼里数据库插件存的整表数据（IsolatedData），用于重建/回退表格。<br>本项只自动清理 ① 和 ②（②每个隔离标签保留最新 1 份）；不碰聊天正文、变量快照、当前模板、表格快照与数据库/MVU 状态。</div>
+                <div class="st-ns-row st-ns-slim-row">
+                    <span id="st_ns_slim_stats" style="font-size:12px;opacity:0.85;">正在统计可清理体积...</span>
+                    <button id="st_ns_slim_now" type="button" class="menu_button st-ns-btn-mini" style="margin-left:auto;">清理重复副本与旧模板归档</button>
+                </div>
+                <label class="checkbox_label">
+                    <input id="st_ns_extreme_slim_chat" type="checkbox" ${settings.extremeSlimChat ? 'checked' : ''} />
+                    <span>极限模式（只保留当前状态，丢弃旧分支/旧快照）</span>
+                </label>
+                <div class="st-ns-desc"><b>极限瘦身</b>＝在安全清理之外，再删三类“只用于回退”的历史数据：① <b>旧表格快照</b>（被后面整表快照完全覆盖的旧快照帧/单表事件，只留当前数据库状态需要的最新快照）；② <b>旧 swipe 分支</b>（只有单个分支的楼层，删掉 swipes/swipe_info 里重复存的一份正文）；③ <b>旧变量快照</b>（20 楼以前的 MVU variables 恢复成空，最近 20 楼保留）。<br>不会动每层正文、当前模板、数据库当前数据、MVU 当前变量，可继续正常聊天；代价：不能回退/重刷到旧楼层，也不能再切回旧 swipe 分支。开启后每次自动清理都会顺便保持精简。</div>
+                <div class="st-ns-row">
+                    <button id="st_ns_extreme_slim_now" type="button" class="menu_button st-ns-btn-mini">极限瘦身（清旧表格快照/旧分支/旧变量快照）</button>
+                </div>
                 <div class="st-ns-row">
                     <label for="st_ns_truncation_count">空闲预热完整楼层预算</label>
                     <select id="st_ns_truncation_count" class="text_pole" style="width: auto; min-width: 110px;">
@@ -9180,6 +9623,7 @@ function renderSettingsUi() {
             });
             if (targetTab === 'server') refreshServerStatus();
             if (targetTab === 'diag') renderActiveLogView();
+            if (targetTab === 'chat') stNsRefreshSlimStats();
         });
     });
 
@@ -10374,6 +10818,107 @@ function renderSettingsUi() {
             btn.textContent = prev;
         }
     });
+    document.getElementById('st_ns_slim_now')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        if (globalThis.__stNsPreviewActive || globalThis.__stNsChatSyncing || pendingFullLoad) {
+            globalThis.toastr?.info?.('聊天仍在快速加载中，请等加载完成后再试', '酒馆伴侣', { timeOut: 3000 });
+            return;
+        }
+        if (!Array.isArray(chat) || chat.length === 0 || !chat_metadata || typeof chat_metadata !== 'object') {
+            globalThis.toastr?.warning?.('当前没有打开的聊天', '酒馆伴侣');
+            return;
+        }
+        const probe = stNsSlimPreview(chat, chat_metadata);
+        if (probe.totalBytes <= 0) {
+            globalThis.toastr?.info?.('当前聊天没有可清理的重复存档', '酒馆伴侣', { timeOut: 3000 });
+            return;
+        }
+        const mb = (probe.totalBytes / (1024 * 1024)).toFixed(1);
+        const parts = [];
+        if (probe.mirrorFields.length) parts.push(`首楼重复镜像 ${probe.mirrorFields.length} 项（与头部逐字相同）`);
+        if (probe.archiveCount) parts.push(`旧模板归档 ${probe.archiveCount} 份（保留最新 1 份）`);
+        const ok = typeof globalThis.confirm === 'function'
+            ? globalThis.confirm(`将清理约 ${mb} MB 重复配置副本（不碰聊天正文、变量和表格快照）：\n${parts.map((x) => '· ' + x).join('\n')}\n\n说明：\n· 首楼重复镜像＝首楼消息里与聊天头部逐字相同的配置副本，删掉不影响数据库\n· 旧模板归档＝切换模板时存下的历史模板版本（templateArchives），每个隔离标签保留最新 1 份\n确定继续？`)
+            : true;
+        if (!ok) return;
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '正在清理...';
+        try {
+            if (typeof isStGenerationActive === 'function' ? isStGenerationActive() : !!globalThis.__stNsGenerating) {
+                globalThis.toastr?.info?.('正在生成回复，请等本轮结束后再清理', '酒馆伴侣', { timeOut: 3000 });
+                return;
+            }
+            const res = await stNsAutoSlimNow({ manual: true });
+            if (!res || !res.changed) {
+                globalThis.toastr?.info?.('当前聊天没有可清理的重复存档', '酒馆伴侣', { timeOut: 3000 });
+            }
+        } catch (err) {
+            globalThis.toastr?.error?.(`清理重复存档失败：${err?.message || err}`, '酒馆伴侣');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = prev;
+        }
+    });
+    document.getElementById('st_ns_extreme_slim_now')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        if (globalThis.__stNsPreviewActive || globalThis.__stNsChatSyncing || pendingFullLoad) {
+            globalThis.toastr?.info?.('聊天仍在快速加载中，请等加载完成后再试', '酒馆伴侣', { timeOut: 3000 });
+            return;
+        }
+        if (!Array.isArray(chat) || chat.length === 0 || !chat_metadata || typeof chat_metadata !== 'object') {
+            globalThis.toastr?.warning?.('当前没有打开的聊天', '酒馆伴侣');
+            return;
+        }
+        if (typeof isStGenerationActive === 'function' ? isStGenerationActive() : !!globalThis.__stNsGenerating) {
+            globalThis.toastr?.info?.('正在生成回复，请等本轮结束后再瘦身', '酒馆伴侣', { timeOut: 3000 });
+            return;
+        }
+        const plan = stNsExtremeSlimAnalyze(chat, chat_metadata);
+        const safe = stNsSlimPreview(chat, chat_metadata);
+        const extremeBytes = plan.ok ? plan.freedBytes : 0;
+        const totalBytes = extremeBytes + safe.totalBytes;
+        if (totalBytes <= 0) {
+            globalThis.toastr?.info?.('当前聊天已经很精简，没有可清理项', '酒馆伴侣', { timeOut: 3000 });
+            return;
+        }
+        const mb = (totalBytes / (1024 * 1024)).toFixed(1);
+        const evCount = [...plan.dropEventMap.values()].reduce((a, s) => a + s.size, 0);
+        const ok = typeof globalThis.confirm === 'function'
+            ? globalThis.confirm(`极限瘦身只保留继续聊天所需的当前状态，约可减少 ${mb} MB：\n\n【会删除】\n· 旧表格快照：${plan.dropFrameIdx.length} 个旧快照帧 + ${evCount} 条被覆盖的单表快照事件（数据库插件存在楼层里的旧版表格数据，已被后面的新快照完全覆盖，只保留当前数据库状态需要的最新快照）\n· 旧 swipe 分支：${plan.swipeIdx.length} 楼的 swipes 重复副本（只保留当前正文，删掉重复存的一份和旧分支）\n· 旧变量快照：${plan.varIdx.length} 层 20 楼以前的 MVU 变量快照（最近 20 楼保留）\n\n【不会动】\n每层正文 mes、当前模板、数据库当前数据、MVU 当前变量，可以继续正常聊天。\n\n【代价】\n不能回退/重刷到旧楼层，也不能再切回旧 swipe 分支。\n确定继续？`)
+            : true;
+        if (!ok) return;
+        // 开启极限模式：之后每次自动清理都会顺便保持精简
+        settings.extremeSlimChat = true;
+        const cb = document.getElementById('st_ns_extreme_slim_chat');
+        if (cb) cb.checked = true;
+        saveSettingsDebounced();
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '正在极限瘦身...';
+        try {
+            const res = await stNsAutoSlimNow({ manual: true, forceExtreme: true });
+            if (!res || !res.changed) {
+                globalThis.toastr?.info?.('当前聊天已经很精简，无需清理', '酒馆伴侣', { timeOut: 3000 });
+            }
+        } catch (err) {
+            globalThis.toastr?.error?.(`极限瘦身失败：${err?.message || err}`, '酒馆伴侣');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = prev;
+        }
+    });
+    document.getElementById('st_ns_extreme_slim_chat')?.addEventListener('change', (e) => {
+        settings.extremeSlimChat = !!e.currentTarget.checked;
+        saveSettingsDebounced();
+        if (settings.extremeSlimChat) scheduleStNsAutoSlim(1500);
+        stNsRefreshSlimStats();
+    });
+    bindCheckbox('st_ns_auto_slim_chat', 'autoSlimChat');
+    document.getElementById('st_ns_auto_slim_chat')?.addEventListener('change', () => {
+        if (settings.autoSlimChat) scheduleStNsAutoSlim(1500);
+        stNsRefreshSlimStats();
+    });
     bindCheckbox('st_ns_scroll_opt', 'scrollOpt');
     bindCheckbox('st_ns_typing_opt', 'typingOpt');
     bindCheckbox('st_ns_snappy', 'snappyUi');
@@ -10391,6 +10936,7 @@ function renderSettingsUi() {
     };
     document.querySelector('#st_native_smooth_settings .inline-drawer-toggle')?.addEventListener('click', () => {
         setTimeout(refreshCdnStatsUi, 60);
+        setTimeout(stNsRefreshSlimStats, 80);
     });
 
     document.getElementById('st_ns_clear_cdn_cache')?.addEventListener('click', async () => {
@@ -14940,6 +15486,11 @@ function init() {
             installStreamResumeClient(() => settings, { deferNetworkUntilAppReady: true });
         } catch (err) {
             console.error('[st-native-smooth] installStreamResumeClient error', err);
+        }
+        try {
+            installAutoSlimChat();
+        } catch (err) {
+            console.error('[st-native-smooth] installAutoSlimChat error', err);
         }
         if (globalThis.__stNsAppReadyFired) {
             window.setTimeout(runDeferredBoot, 0);
