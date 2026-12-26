@@ -6,6 +6,6 @@
     "js": "index.js",
     "css": "style.css",
     "author": "Antigravity",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "description": "针对移动端输入法卡顿、长聊天渲染卡顿、流式断点续传与视频背景提供实用优化与辅助。"
 }
